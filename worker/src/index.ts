@@ -34,9 +34,10 @@ import { handleIngest } from "./ingest";
 import { buildTimesheet } from "./report";
 import { handleManagerTimePolicy } from "./time-policy.js";
 import { breakStats } from "./break-stats";
-import { handleDuty, listDuty } from "./tzav8";
+import { handleDocument, payrollDocuments } from "./tzav8-documents";
+import { handleDuty, dutyDetails } from "./tzav8";
 import { handleManualSession } from "./manual-session";
-import { canMutateSessions, getSelfEditPermission, handleWorkerPermissions } from "./worker-permissions.js";
+import { dutyEnabled, canMutateSessions, getSelfEditPermission, handleWorkerPermissions } from "./worker-permissions.js";
 import { buildTeamOverview, parseSelection, sendTeamTimesheets } from "./team-overview";
 import { getEffectiveDelivery, getTeamDelivery, handleDeliverySettings } from "./delivery";
 import {
@@ -244,7 +245,8 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     const { report, projects, sessions, recordedDays } = await buildTimesheet({
       env, period, userId: user.id, timezone: schedule.timezone, scope: { kind: "personal" },
     });
-    return json({ ...report, projects, sessions, recordedDays, stats: breakStats(recordedDays) });
+    const documents = await payrollDocuments(env, user.id, report.tzav8 ?? []);
+    return json({ ...report, documents, projects, sessions, recordedDays, stats: breakStats(recordedDays) });
   }
 
   if (url.pathname === "/api/tracking") {
@@ -271,6 +273,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
       canEditTimes,
       canAddTimes: editPermission !== "none",
       editPermission,
+      tzav8Enabled: approved && await dutyEnabled(env, user.id),
     });
   }
 
@@ -453,12 +456,13 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     }
   }
 
-  if (url.pathname === "/api/tzav8") {
+  if (url.pathname === "/api/tzav8" || url.pathname === "/api/tzav8/document") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
     if (req.method !== "GET" && !(await rateLimitAllowDurable(env.DB, "tzav8:" + user.id, 60, 3600000))) {
       return json({ error: "Too many requests" }, 429);
     }
+    if (url.pathname === "/api/tzav8/document") return handleDocument(req, env, user.id);
     return handleDuty(req, env, user.id);
   }
 
@@ -708,7 +712,7 @@ async function handleDataExport(env: Env, user: SessionUser): Promise<Response> 
     /* migration not applied */
   }
   const body = {
-    tzav8: await listDuty(env, user.id),
+    tzav8: await dutyDetails(env, user.id),
     exportedAt: new Date().toISOString(),
     user: { id: user.id, email: user.email },
     sessions: sessions.results ?? [],

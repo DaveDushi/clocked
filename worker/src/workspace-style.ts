@@ -317,6 +317,12 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-dialog > p, .ws-dialog .sub { font-size:12px; color:var(--wsmuted); margin:0 0 14px; }
   .ws-dialog form label, .ws-dialog .field-label { margin:14px 0 7px; }
   .ws-dialog form input:not([type=checkbox]), .ws-dialog form select { width:100%; }
+  .ws-duty-range { border-top:1px solid var(--line); margin-top:18px; }
+  .ws-duty-upload { display:grid; gap:8px; }
+  .ws-duty-upload button { justify-self:start; }
+  .ws-duty-upload label, .ws-duty-upload input { min-width:0; }
+  .ws-duty-files { margin:14px 0; font-size:13px; overflow-wrap:anywhere; }
+  .ws-duty-files > div { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:8px; }
   #dutyForm .ws-actions-row { margin:0 0 14px; }
   #dutyForm label { flex:1 1 145px; min-width:0; }
   #dutyRanges .ws-actions-row { align-items:center; justify-content:space-between; }

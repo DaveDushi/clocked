@@ -1,5 +1,6 @@
 import { getEffectiveSessionScope, getTeamSessionScope } from "./team-scope.js";
 import type { Env } from "./types";
+import { payrollDocuments, readDocument, type DutyDocument } from "./tzav8-documents.js";
 import { sendEmail } from "./email-provider.js";
 import { buildTimesheet, formatHours, isWorkDay, type HoursReport } from "./report.js";
 import { reportPeriodTitle } from "./time.js";
@@ -122,6 +123,25 @@ function renderReportEmail(
   return { html, text };
 }
 
+type PayrollFile = { doc: DutyDocument; filename: string };
+const maxAttachments = 15 * 1024 * 1024;
+const tooLarge = "Attachments exceed 15 MB. Select fewer members or use smaller documents.";
+
+function payrollFiles(documents: DutyDocument[], employee: string): PayrollFile[] {
+  return documents.map((doc, i) => ({
+    doc, filename: [employee, "tzav8", doc.start, doc.end, doc.kind, i + 1].join("-") + "." + doc.filename.split(".").pop(),
+  }));
+}
+
+async function attachFiles(env: Env, files: PayrollFile[], attachments: { filename: string; content: Uint8Array; contentType: string }[]) {
+  const size = attachments.reduce((sum, file) => sum + file.content.length, 0);
+  if (files.length && size + files.reduce((sum, file) => sum + file.doc.size, 0) > maxAttachments) return false;
+  for (const { doc, filename } of files) {
+    attachments.push({ filename, content: await readDocument(env, doc), contentType: doc.mime });
+  }
+  return true;
+}
+
 export interface SendResult {
   ok: boolean;
   period: string;
@@ -174,16 +194,17 @@ export async function buildAndSendReport(
           text: `No sessions recorded for this period.\n\n${MARKETING_FOOTER_TEXT}`,
         };
 
+  const attachments = rows ? [{
+    content: new TextEncoder().encode(csv), filename: `clocked-${period}.csv`, contentType: "text/csv; charset=utf-8",
+  }] : [];
+  const files = payrollFiles(await payrollDocuments(env, userId, report.tzav8 ?? [], organizationId), "clocked");
+  if (!await attachFiles(env, files, attachments)) return { ok: false, period, rows, error: tooLarge };
   const sent = await sendEmail(env, {
     to,
     subject: `Hours — ${reportPeriodTitle(period)}`,
     html: body.html,
     text: body.text,
-    attachments: rows > 0 ? [{
-      content: new TextEncoder().encode(csv),
-      filename: `clocked-${period}.csv`,
-      contentType: "text/csv; charset=utf-8",
-    }] : undefined,
+    attachments: attachments.length ? attachments : undefined,
   });
   if (!sent.ok) return { ...sent, period, rows };
 
@@ -218,6 +239,7 @@ export async function buildTeamReport(
     return { ok: false, error: "selection includes someone outside your team" };
   }
   const format = await getTeamReportFormat(env, opts.organizationId);
+  const files: PayrollFile[] = [];
   const workbookMembers: WorkbookMember[] = [];
   const workbookFilename = `clocked-${period}-team.xlsx`;
   const title = `${organization.name} - ${reportPeriodTitle(period)}`;
@@ -235,6 +257,7 @@ export async function buildTeamReport(
       env, period, userId, timezone: opts.timezone, scope, organizationId: opts.organizationId, includeProjects: false,
     });
     const safeName = (member.name || member.email).normalize("NFKC").replace(/[^\p{L}\p{N}._-]+/gu, "-").slice(0, 80) || "member";
+    files.push(...payrollFiles(await payrollDocuments(env, userId, report.tzav8 ?? [], opts.organizationId), (summaries.length + 1) + "-" + safeName));
     if (format === "workbook") workbookMembers.push({ name: member.name, email: member.email, csv, report });
     const filename = format === "workbook" ? workbookFilename : csv ? `clocked-${period}-${summaries.length + 1}-${safeName}.csv` : null;
     if (filename) {
@@ -252,8 +275,10 @@ export async function buildTeamReport(
       contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
     previewFiles.push({ filename: workbookFilename, sheets: workbook.sheets });
   }
+  if (!await attachFiles(env, files, attachments)) return { ok: false, error: tooLarge };
+  for (const file of files) previewFiles.push({ filename: file.filename, sheets: [] });
   const explanation = (format === "workbook" ? "One Excel workbook is attached, with a Summary tab and a detailed tab for each employee." : "One CSV per member with recorded sessions or Tzav 8 days is attached.") +
-    " Members without sessions are listed below.";
+    " Members without sessions are listed below." + (files.length ? " Tzav 8 documents attached: " + files.length + "." : "");
   const text = [title, "", explanation, "", ...summaries.map((s) =>
     `${s.label}: ${s.hours}${s.hasSessions ? "" : " - No sessions recorded"}${s.filename ? ` - ${s.filename}` : ""}`), "", MARKETING_FOOTER_TEXT].join("\n");
   const html = `<html><body style="font-family:Arial,sans-serif;color:#111827"><h1>${esc(title)}</h1><p>${explanation}</p>` +

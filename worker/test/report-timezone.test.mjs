@@ -16,7 +16,7 @@ function envWithSessions(sessions) {
             return { results: [] };
           },
           async first() {
-            return { track_projects: 0 };
+            return sql.includes("track_projects") ? { track_projects: 0 } : null;
           },
         };
       },

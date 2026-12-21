@@ -305,22 +305,54 @@ function wsRender() {
 }
 
 // Team timesheets
+const dutyKinds = { notice: "Emergency service confirmation", completion: "Form 3010", other: "Other document" };
+function wsDutyFiles(files, owner = false) {
+  if (!files?.length) return "";
+  return "<div class='ws-duty-files'><strong>Payroll attachments</strong>" + files.map(file =>
+    "<div><a href='/api/tzav8/document?id=" + encodeURIComponent(file.id) + "' download>" +
+    wsEsc(dutyKinds[file.kind]) + " / " + wsEsc(file.filename) + "</a>" +
+    (owner ? "<button type='button' class='text-button' data-action='delete-document' data-id='" + wsEsc(file.id) + "'>Delete</button>" : "") + "</div>"
+  ).join("") + "</div>";
+}
+function wsDutyUpload(r) {
+  return wsDutyFiles(r.documents, true) +
+    "<form class='ws-duty-upload' data-start='" + r.start + "' data-end='" + r.end + "'>" +
+    "<label>Document type<select name='kind'>" + Object.entries(dutyKinds).map(([key, label]) =>
+      "<option value='" + key + "'>" + label + "</option>").join("") + "</select></label>" +
+    "<label>PDF, JPEG or PNG up to 5 MB<input type='file' name='file' accept='.pdf,.jpg,.jpeg,.png' required /></label>" +
+    "<small>Visible to your team managers and attached to matching timesheet emails, including scheduled emails. Check for sensitive details before uploading.</small>" +
+    "<button type='submit'>Upload document</button></form>";
+}
+$("dutyRanges").addEventListener("submit", event => {
+  event.preventDefault();
+  const form = event.target;
+  const file = form.elements.file.files[0];
+  if (!file || !file.size || file.size > 5 * 1024 * 1024) return wsFeedback("dutyMsg", "Choose a nonempty file up to 5 MB.", "err");
+  const query = new URLSearchParams({ start: form.dataset.start, end: form.dataset.end, kind: form.elements.kind.value, name: file.name });
+  wsDuty("POST", null, { query, file });
+});
 let dutyPending = false;
-async function wsDuty(method, range) {
+async function wsDuty(method, range, documentChange) {
   if (dutyPending) return;
   dutyPending = true;
   $("dutyForm").querySelector("button").disabled = true;
   wsFeedback("dutyMsg", method === "GET" ? "Loading dates..." : "Saving...", "pending");
   try {
-    const response = await api("/api/tzav8", { method, body: range ? JSON.stringify(range) : undefined });
+    if (documentChange) {
+      const change = await fetch("/api/tzav8/document?" + documentChange.query, {
+        method, body: documentChange.file, credentials: "same-origin",
+      });
+      if (!change.ok) throw new Error((await change.json()).error || "Could not update the document.");
+    }
+    const response = await api("/api/tzav8", { method: documentChange ? "GET" : method, body: range ? JSON.stringify(range) : undefined });
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Could not update reserve duty.");
     const labels = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
     $("dutyRanges").innerHTML = result.map(r =>
-      "<div class='ws-actions-row'><span>" + wsEsc(r.start) + " to " + wsEsc(r.end) +
+      "<section class='ws-duty-range'><div class='ws-actions-row'><span>" + wsEsc(r.start) + " to " + wsEsc(r.end) +
       "<br><small>" + r.weekdays.split("").map(n => labels[n]).join(", ") + "</small></span><button type='button' class='text-button' data-action='remove-duty' data-start='" + wsEsc(r.start) +
-      "' data-end='" + wsEsc(r.end) + "'>Remove</button></div>").join("");
-    wsFeedback("dutyMsg", method === "GET" ? "" : method === "POST" ? "Dates saved." : "Dates removed.", "ok");
+      "' data-end='" + wsEsc(r.end) + "'>Remove</button></div>" + wsDutyUpload(r) + "</section>").join("");
+    wsFeedback("dutyMsg", documentChange ? (method === "POST" ? "Document uploaded." : "Document deleted.") : method === "GET" ? "" : method === "POST" ? "Dates saved." : "Dates removed.", "ok");
     if (method !== "GET") {
       ws.annualKey = "";
       if (wsIsTeam()) { ws.memberKey = ""; await wsLoadOverview(true); }
@@ -343,7 +375,7 @@ function wsTeamHtml() {
   if (!ws.overview) return head + wsState("Loading team timesheets…", ws.overviewError, "reload");
   const stale = ws.overviewError ? "<p class='ws-feedback err' role='status'>" + wsEsc(ws.overviewError) + "</p>" : "";
   return head + stale +
-    "<div class='ws-toolbar'><div class='ws-toolbar-left'>" + wsMonthSelect() + dutyButton +
+    "<div class='ws-toolbar'><div class='ws-toolbar-left'>" + wsMonthSelect() + (ws.me.tzav8Enabled && wsPrimaryMembership(ws.me.orgs)?.organizationId === orgId ? dutyButton : "") +
     "<input type='search' class='ws-search' data-role='search' placeholder='Find a member' aria-label='Find a member' value='" + wsEsc(ws.query) + "' /></div>" +
     "<div class='ws-team-actions'><button type='button' data-action='toggle-all' id='wsViewAll' hidden>Collapse details</button>" +
     "<button type='button' class='primary' data-action='send-all' data-key='send-all'>Send all &#8599;</button></div></div>" +
@@ -445,7 +477,7 @@ function wsMemberDetail(m, inSheet) {
   const days = ws.page === "stats" ? wsWindowDays(m.days) : m.days;
   const collapse = !inSheet && ws.page !== "stats" ? "<button type='button' class='text-button' data-action='collapse-member' data-id='" + wsEsc(m.id) + "'>Collapse timesheet</button>" : "";
   return "<section class='ws-member-ledger' aria-label='" + wsEsc(m.name) + " recorded days'>" + (collapse ? "<div class='ws-inline-collapse'>" + collapse + "</div>" : "") +
-    (wsTimeAccounting(days) ? "<p class='ws-note'>" + wsEsc(wsTimeAccounting(days)) + ". Select a day to review.</p>" : "") + wsLedgerHtml(days, m.id, null, ws.page === "stats" ? [] : m.tzav8) + (ws.page === "stats" ? "" :
+    (ws.page === "stats" ? "" : wsDutyFiles(m.documents)) + (wsTimeAccounting(days) ? "<p class='ws-note'>" + wsEsc(wsTimeAccounting(days)) + ". Select a day to review.</p>" : "") + wsLedgerHtml(days, m.id, null, ws.page === "stats" ? [] : m.tzav8) + (ws.page === "stats" ? "" :
       "<div class='ws-detail-actions'><button type='button' class='text-button' data-action='member-settings' data-id='" + wsEsc(m.id) + "'>Member settings</button><button type='button' class='text-button' data-action='add-day' data-user='" + wsEsc(m.id) + "'>+ Add time</button>" + (days.length || m.tzav8?.length ? "<button type='button' class='text-button' data-action='preview' data-user='" + wsEsc(m.id) + "'>Preview CSV</button>" : "") + "</div>") + (collapse ? "<div class='ws-inline-collapse'>" + collapse + "</div>" : "") + "</section>";
 }
 
@@ -465,7 +497,7 @@ const dutyButton = "<button type='button' data-action='duty' data-key='duty'>My 
 function wsPersonalHtml() {
   const worker = ws.mode === "worker";
   const head = "<div class='ws-title'><div><h1>My timesheet</h1><p>" + wsEsc(ws.me.user.email) + "</p></div></div>";
-  const toolbar = "<div class='ws-toolbar'>" + wsMonthSelect() + dutyButton + (worker ? "" : "<button type='button' class='primary' data-action='personal-send' data-key='personal-send'>Send timesheet &#8599;</button>") + "</div>";
+  const toolbar = "<div class='ws-toolbar'>" + wsMonthSelect() + (ws.me.tzav8Enabled ? dutyButton : "") + (worker ? "" : "<button type='button' class='primary' data-action='personal-send' data-key='personal-send'>Send timesheet &#8599;</button>") + "</div>";
   if (!ws.personal) return head + toolbar + wsState("Loading your timesheet...", ws.personalError, "reload");
   const data = ws.personal;
   const days = data.recordedDays || [];
@@ -834,6 +866,7 @@ function wsRenderSendAll() {
     (excluded ? "<p class='sub'>" + excluded + " member" + (excluded === 1 ? " has" : "s have") + " no recorded time in this month and " + (excluded === 1 ? "is" : "are") + " excluded. Past time remains eligible even if tracking is off now.</p>" : "") +
     "<div class='ws-send-list'>" + (members.length ? members.map((m) => {
       const facts = wsModel.sendFacts(m, reference == null ? null : Math.round(reference));
+      if (m.documents?.length) facts.push("Payroll attachments: " + m.documents.length);
       if (m.tzav8?.length) facts.push("Tzav 8 days: " + m.tzav8.length);
       return "<div class='ws-send-row'><label class='ws-send-member'><input type='checkbox' data-send-member='" + wsEsc(m.id) + "'" + (ws.send.selected.has(m.id) ? " checked" : "") + " /><span><strong>" + wsEsc(m.name) + "</strong><small>" + m.stats.recordedDays + " recorded day" + (m.stats.recordedDays === 1 ? "" : "s") + "</small>" +
         facts.map((f) => "<small class='fact'>" + wsEsc(f) + "</small>").join("") + "</span><span class='mono'>" + wsModel.duration(m.stats.workedMinutes) + "</span></label>" +
@@ -904,7 +937,7 @@ function wsOpenPersonalSend(opener) {
   ws.send = { period: ws.period, sending: false, done: false };
   $("dlgSendBody").innerHTML = wsDialogHead("dlgSendTitle", "Send your timesheet") + wsPeriodNotice() +
     "<div class='ws-day-summary'><div>Worked time<strong>" + wsModel.duration(ws.personal.totalMinutes) + "</strong></div><div>Recorded days<strong>" + ws.personal.activeDays + "</strong></div>" + (ws.personal.tzav8?.length ? "<div>Tzav 8 days<strong>" + ws.personal.tzav8.length + "</strong></div>" : "") + "</div>" +
-    "<form id='personalSendForm'><div class='ws-recipients'><span>Recipients</span><strong id='sendRecipients'>Loading…</strong><button type='button' class='text-button' data-action='settings-delivery'>Change in Settings</button></div>" +
+    wsDutyFiles(ws.personal.documents) + "<form id='personalSendForm'><div class='ws-recipients'><span>Recipients</span><strong id='sendRecipients'>Loading…</strong><button type='button' class='text-button' data-action='settings-delivery'>Change in Settings</button></div>" +
     "<p class='sub'>The email includes a day-by-day CSV of " + wsEsc(wsModel.monthLabel(ws.period)) + ".</p>" +
     "<div id='sendMsg' class='ws-feedback' role='status'></div>" +
     "<div class='ws-actions-row split'><button type='button' data-action='preview' data-user=''>Preview CSV</button><div style='display:flex;gap:10px'><button type='button' data-close>Cancel</button><button type='submit' id='personalSendConfirm' class='primary' disabled>Send timesheet</button></div></div></form>";
@@ -957,7 +990,7 @@ async function wsOpenTeamPreview(opener) {
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Could not load the preview.");
     html = "<p class='sub'>" + data.files.length + " file" + (data.files.length === 1 ? "" : "s") + " in one email per recipient.</p>" +
-      data.files.map((file, fileIndex) => "<h3>" + wsEsc(file.filename) + "</h3><div class='ws-sheet-tabs' role='tablist' aria-label='" + wsEsc(file.filename) + " sheets'>" +
+      data.files.map((file, fileIndex) => !file.sheets.length ? "<p>Attachment / " + wsEsc(file.filename) + "</p>" : "<h3>" + wsEsc(file.filename) + "</h3><div class='ws-sheet-tabs' role='tablist' aria-label='" + wsEsc(file.filename) + " sheets'>" +
         file.sheets.map((sheet, i) => "<button type='button' role='tab' id='sheet-tab-" + fileIndex + "-" + i + "' aria-controls='sheet-panel-" + fileIndex + "-" + i + "' aria-selected='" + (i === 0) + "' data-action='preview-sheet' data-file='" + fileIndex + "' data-sheet='" + i + "'>" + wsEsc(sheet.name) + "</button>").join("") + "</div>" +
         file.sheets.map((sheet, i) => "<section role='tabpanel' id='sheet-panel-" + fileIndex + "-" + i + "' aria-labelledby='sheet-tab-" + fileIndex + "-" + i + "' data-preview-file='" + fileIndex + "' data-preview-sheet='" + i + "'" + (i ? " hidden" : "") + "><div class='pv-scroll'><table class='pv'><tbody>" +
           sheet.rows.map((row) => "<tr>" + row.map((value) => "<td" + (row.length === 1 ? " colspan='" + Math.max(...sheet.rows.map((r) => r.length)) + "'" : "") + ">" + wsEsc(value) + "</td>").join("") + "</tr>").join("") + "</tbody></table></div></section>").join("")).join("") +
@@ -1094,6 +1127,7 @@ async function wsLoadWorkerPermissions() {
     if (version !== workerPermissionsVersion) return;
     if (!response.ok) throw new Error(data.error || "Could not load worker permissions.");
     $("workerEditPermission").value = data.permission;
+    $("teamDutyEnabled").checked = !!data.tzav8Enabled;
     $("workerPermissionsFields").disabled = false; $("saveWorkerPermissions").disabled = false;
     wsFeedback("workerPermissionsMsg", "");
   } catch (error) { if (version === workerPermissionsVersion) wsFeedback("workerPermissionsMsg", error.message, "err"); }
@@ -1107,11 +1141,13 @@ $("workerPermissionsForm").onsubmit = async (event) => {
   wsFeedback("workerPermissionsMsg", "Saving...", "loading");
   try {
     const response = await api("/api/team/worker-permissions?organizationId=" + encodeURIComponent(organization), {
-      method: "POST", body: JSON.stringify({ permission: $("workerEditPermission").value })
+      method: "POST", body: JSON.stringify({ permission: $("workerEditPermission").value, tzav8Enabled: $("teamDutyEnabled").checked })
     });
     const data = await response.json();
     if (version !== workerPermissionsVersion) return;
     if (!response.ok) throw new Error(data.error || "Could not save worker permissions.");
+    if (wsPrimaryMembership(ws.me.orgs)?.organizationId === organization) ws.me.tzav8Enabled = !!data.tzav8Enabled;
+    ws.memberKey = ""; ws.annualKey = ""; await wsLoadOverview(true);
     wsFeedback("workerPermissionsMsg", "Saved. Workers will see the new controls when they reload.", "ok");
   } catch (error) { if (version === workerPermissionsVersion) wsFeedback("workerPermissionsMsg", error.message, "err"); }
   finally {
@@ -1379,8 +1415,11 @@ $("workspace").addEventListener("click", (event) => {
     $("dutyRanges").innerHTML = "";
     wsOpenDialog("dlgDuty", el);
     wsDuty("GET");
+  } else if (action === "delete-document") {
+    if (el.textContent === "Delete") el.textContent = "Confirm deletion";
+    else wsDuty("DELETE", null, { query: new URLSearchParams({ id: el.dataset.id }) });
   } else if (action === "remove-duty") {
-    if (el.textContent === "Remove") el.textContent = "Confirm removal";
+    if (el.textContent === "Remove") el.textContent = "Delete dates and documents?";
     else wsDuty("DELETE", { start: el.dataset.start, end: el.dataset.end });
   }
   else if (action === "add-day") wsOpenAddDay(el.dataset.user, el);

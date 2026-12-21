@@ -8,7 +8,7 @@ const script = html.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
 const between = (start, end) => script.slice(script.indexOf(start), script.indexOf(end, script.indexOf(start)));
 function personalView(permission, status, recorded = false) {
   const context = {
-    ws: { mode: "worker", period: "2026-09", me: { user: { email: "ana@example.test" }, editPermission: permission, tracking: { status } }, personal: { totalMinutes: recorded ? 480 : 0, recordedDays: recorded ? [{ breakMinutes: 30 }] : [], sessions: [] } },
+    ws: { mode: "worker", period: "2026-09", me: { user: { email: "ana@example.test" }, tzav8Enabled: true, editPermission: permission, tracking: { status } }, personal: { totalMinutes: recorded ? 480 : 0, recordedDays: recorded ? [{ breakMinutes: 30 }] : [], sessions: [] } },
     wsEsc: value => String(value), wsMonthSelect: () => "<select></select>",
     wsState: () => "loading", wsRecordedThrough: () => "September 2026 complete",
     wsModel: { monthLabel: () => "September 2026", duration: minutes => minutes + "m" },

@@ -300,6 +300,7 @@ test("manager tracking persists, requires a device and cannot be changed by a wo
 test("Tzav 8 counts scheduled days once alongside work, including duty-only team reports", async (t) => {
   const { env, session, sqlite } = fixture(t);
   const { handleDuty } = await import("../.tmp-test/tzav8.js");
+  sqlite.exec("INSERT INTO settings (key,value) VALUES ('org:team:tzav8','1')");
   const save = (start, end, user = "bob", method = "POST") =>
     handleDuty(request(method, { start, end }), env, user);
   sqlite.exec(`INSERT INTO org_settings (organizationId, mail_to, report_format) VALUES ('team', 'payroll@example.test', 'workbook');
@@ -334,4 +335,57 @@ test("Tzav 8 counts scheduled days once alongside work, including duty-only team
   assert.equal(book.Sheets.Carol.F6.v, 1);
   await save("2026-09-03", "2026-09-07", "bob", "DELETE");
   assert.deepEqual((await buildTimesheet(options)).report.tzav8, ["2026-09-06"]);
+});
+
+test("managers opt into Tzav 8 and only the worker and current team managers can fetch payroll files", async t => {
+  const { env, sqlite, emails } = fixture(t);
+  const { handleDuty } = await import("../.tmp-test/tzav8.js");
+  const { handleDocument } = await import("../.tmp-test/tzav8-documents.js");
+  const { handleWorkerPermissions } = await import("../.tmp-test/worker-permissions.js");
+  const { buildAndSendReport } = await import("../.tmp-test/email.js");
+  sqlite.exec(`UPDATE organization SET metadata = '{"plan":"team"}';
+    INSERT INTO org_settings (organizationId, mail_to, report_format) VALUES ('team', 'payroll@example.test', 'workbook')`);
+  const toggle = (actor, enabled) => handleWorkerPermissions(new Request("https://example.test/?organizationId=team", {
+    method: "POST", body: JSON.stringify({ permission: "none", tzav8Enabled: enabled }),
+  }), env, actor);
+  const dates = { start: "2026-09-01", end: "2026-09-03" };
+  const save = () => handleDuty(request("POST", dates), env, "bob");
+  assert.equal((await save()).status, 403);
+  assert.equal((await toggle("bob", true)).status, 403);
+  assert.equal((await toggle("alice", true)).status, 200);
+  assert.equal((await save()).status, 200);
+  const data = Buffer.concat([Buffer.from("%PDF-1.7"), Buffer.alloc(540000, 255)]);
+  const upload = (actor, kind, bytes = data) => handleDocument(new Request("https://example.test/?" +
+    new URLSearchParams({ ...dates, kind, name: "service.pdf" }), {
+      method: "POST", body: bytes, headers: { "content-length": String(bytes.length) },
+    }), env, actor);
+  assert.equal((await upload("carol", "notice")).status, 404);
+  assert.equal((await upload("bob", "notice", Buffer.from("fake"))).status, 400);
+  const { id } = await (await upload("bob", "notice")).json();
+  const second = await (await upload("bob", "completion")).json();
+  const file = (actor, method = "GET", key = id) => handleDocument(new Request("https://example.test/?id=" + key, { method }), env, actor);
+  for (const actor of ["bob", "alice"]) assert.deepEqual(Buffer.from(await (await file(actor)).arrayBuffer()), data);
+  for (const actor of ["carol", "outsider"]) assert.equal((await file(actor)).status, 404);
+  await file("alice", "DELETE");
+  const team = await buildTeamOverview(env, "team", "2026-09", "UTC");
+  assert.equal(team.members.find(m => m.id === "bob").documents.length, 2);
+  const options = { force: true, userIds: ["bob"], to: ["payroll@example.test"], timezone: "UTC", organizationId: "team" };
+  const preview = await buildTeamReport(env, "2026-09", options);
+  assert.equal(preview.previewFiles.length, 3);
+  assert.equal(preview.message.attachments.length, 3);
+  assert.deepEqual(Buffer.from(preview.message.attachments[1].content), data);
+  assert.equal((await buildTeamReport(env, "2026-10", options)).message.attachments.length, 1);
+  await buildAndSendReport(env, "2026-09", { ...options, userId: "bob" });
+  assert.equal(emails[0].attachments.length, 3);
+  await toggle("alice", false);
+  assert.equal((await file("alice")).status, 404);
+  assert.equal((await buildTeamReport(env, "2026-09", options)).message.attachments.length, 1);
+  await toggle("alice", true);
+  await file("bob", "DELETE", second.id);
+  assert.equal((await file("bob", "GET", second.id)).status, 404);
+  sqlite.exec("DELETE FROM member WHERE userId='bob'");
+  assert.equal((await file("alice")).status, 404);
+  assert.equal((await file("bob")).status, 200);
+  sqlite.exec("DELETE FROM tzav8 WHERE user_id='bob'");
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM tzav8_part").get().n, 0);
 });

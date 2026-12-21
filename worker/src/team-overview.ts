@@ -1,3 +1,5 @@
+import { teamDutyEnabled } from "./worker-permissions.js";
+import type { DutyDocument } from "./tzav8-documents.js";
 import { dutyDates, type DutyRange } from "./tzav8.js";
 import { trackingStatus, type TrackingStatus } from "./tracking.js";
 import { orgPlan } from "./plans.js";
@@ -36,6 +38,7 @@ export interface OverviewMember {
   stats: BreakStats;
   days: OverviewDay[];
   tzav8?: string[];
+  documents?: DutyDocument[];
   /** Sessions entered or edited in the dashboard this month. */
   enteredSessions: number;
 }
@@ -74,11 +77,17 @@ export async function buildTeamOverview(
       WHERE s.end_utc IS NOT NULL AND s.end_utc > ? AND s.start_utc < ?
       ORDER BY s.start_utc`,
   ).bind(organizationId, start.toISOString(), end.toISOString()).all<SessionRow>();
-  const ranges = await env.DB.prepare(
-    `SELECT t.* FROM tzav8 t JOIN member m ON m.userId = t.user_id
+  const ranges = await teamDutyEnabled(env, organizationId) ? await env.DB.prepare(
+    `SELECT t.* FROM tzav8 t JOIN member m ON m.userId = t.user_id AND m.id = t.membership_id
       WHERE m.organizationId = ? AND t.end >= ? AND t.start <= ?`,
   ).bind(organizationId, start.toISOString().slice(0, 10), end.toISOString().slice(0, 10))
-    .all<DutyRange & { user_id: string }>();
+    .all<DutyRange & { user_id: string }>() : { results: [] };
+  const documents = ranges.results.length ? (await env.DB.prepare(
+    `SELECT d.id, d.user_id, d.start, d.end, d.kind, d.filename, d.mime, d.size
+       FROM tzav8_document d JOIN member m ON m.id = d.membership_id AND m.userId = d.user_id
+       WHERE m.organizationId = ? AND d.end >= ? AND d.start <= ?`,
+  ).bind(organizationId, start.toISOString().slice(0, 10), end.toISOString().slice(0, 10))
+    .all<DutyDocument & { user_id: string }>()).results : [];
   const scopes = new Map((members.results ?? []).map((member) =>
     [member.id, membershipSessionScope({ ...member, plan: orgPlan(member.metadata) })] as const));
   const rowsByUser = new Map<string, SessionRow[]>();
@@ -99,7 +108,7 @@ export async function buildTeamOverview(
     const tzav8 = dutyDates(month.report.days.filter(day => day.date >= since),
       ranges.results.filter(range => range.user_id === member.id));
     return {
-      ...(tzav8.length ? { tzav8 } : {}),
+      ...(tzav8.length ? { tzav8, documents: documents.filter(d => d.user_id === member.id && tzav8.some(date => d.start <= date && date <= d.end)) } : {}),
       id: member.id, email: member.email, role: member.role,
       name: member.name || member.email,
       tracking: trackingStatus(member.tracking_preference !== "off", member.devices > 0),

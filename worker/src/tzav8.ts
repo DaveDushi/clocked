@@ -1,3 +1,6 @@
+import { dutyEnabled } from "./worker-permissions.js";
+import { getPrimaryMembership } from "./memberships.js";
+import { ownDocuments } from "./tzav8-documents.js";
 import type { Env } from "./types";
 import { effectiveWorkingHours } from "./working-hours.js";
 
@@ -16,27 +19,38 @@ function validDate(value: unknown): value is string {
   return Number.isFinite(date.getTime()) && date.toISOString().startsWith(value);
 }
 
-export async function listDuty(env: Env, userId: string) {
-  return (await env.DB.prepare("SELECT start, end, weekdays FROM tzav8 WHERE user_id = ? ORDER BY start DESC, end DESC")
-    .bind(userId).all<DutyRange>()).results;
+export async function listDuty(env: Env, userId: string, organizationId?: string) {
+  const membership = organizationId ? await env.DB.prepare("SELECT id FROM member WHERE userId = ? AND organizationId = ?").bind(userId, organizationId).first<{ id: string }>() : await getPrimaryMembership(env, userId);
+  if (organizationId && !membership) return [];
+  return (await env.DB.prepare("SELECT start, end, weekdays FROM tzav8 WHERE user_id = ? AND membership_id IS ? ORDER BY start DESC, end DESC")
+    .bind(userId, membership?.id ?? null).all<DutyRange>()).results;
+}
+
+export async function dutyDetails(env: Env, userId: string) {
+  const documents = await ownDocuments(env, userId);
+  return (await listDuty(env, userId)).map(range => ({
+    ...range, documents: documents.filter(d => d.start === range.start && d.end === range.end),
+  }));
 }
 
 export async function handleDuty(req: Request, env: Env, userId: string) {
-  if (req.method === "GET") return Response.json(await listDuty(env, userId));
+  if (!await dutyEnabled(env, userId)) return Response.json({ error: "Tzav 8 is disabled." }, { status: 403 });
+  if (req.method === "GET") return Response.json(await dutyDetails(env, userId), { headers: { "Cache-Control": "no-store" } });
   if (req.method !== "POST" && req.method !== "DELETE") return new Response(null, { status: 405 });
   const body = await req.json<{ start?: unknown; end?: unknown }>().catch(() => null);
   const start = body?.start, end = body?.end;
   if (!validDate(start) || !validDate(end) || end < start) {
     return Response.json({ error: "Choose valid dates with the end on or after the start." }, { status: 400 });
   }
+  const membershipId = (await getPrimaryMembership(env, userId))?.id ?? null;
   if (req.method === "DELETE") {
-    await env.DB.prepare("DELETE FROM tzav8 WHERE user_id = ? AND start = ? AND end = ?").bind(userId, start, end).run();
+    await env.DB.prepare("DELETE FROM tzav8 WHERE user_id = ? AND start = ? AND end = ? AND membership_id IS ?").bind(userId, start, end, membershipId).run();
   } else {
     // Preserve the workweek even if the employee's schedule changes later.
     const { schedule } = await effectiveWorkingHours(env, userId);
     const weekdays = schedule?.mode === "scheduled" ? schedule.days.join("") : "12345";
-    await env.DB.prepare("INSERT INTO tzav8 (user_id, start, end, weekdays) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING")
-      .bind(userId, start, end, weekdays).run();
+    await env.DB.prepare("INSERT INTO tzav8 (user_id, start, end, weekdays, membership_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
+      .bind(userId, start, end, weekdays, membershipId).run();
   }
-  return Response.json(await listDuty(env, userId));
+  return Response.json(await dutyDetails(env, userId));
 }

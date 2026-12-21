@@ -2,6 +2,7 @@ import { sessionInScope, type SessionScope } from "./team-scope.js";
 import type { Env } from "./types";
 import { DEFAULT_TIME_POLICY, getTimePolicy, type TimePolicy } from "./time-policy.js";
 import { projectTotalsForPeriod } from "./activity.js";
+import { dutyEnabled } from "./worker-permissions.js";
 import { dutyDates, listDuty } from "./tzav8.js";
 import { expandCalendarDays } from "./calendar-days.js";
 import {
@@ -497,7 +498,7 @@ export async function buildTimesheet({
     const date = `${joined.y}-${String(joined.m).padStart(2, "0")}-${String(joined.d).padStart(2, "0")}`;
     report.days = report.days.filter((day) => day.date >= date);
   }
-  const ranges = await listDuty(env, userId);
+  const ranges = await dutyEnabled(env, userId, organizationId) ? await listDuty(env, userId, organizationId) : [];
   const duty = dutyDates(report.days, ranges);
   if (duty.length) report.tzav8 = duty;
   for (const day of report.days) {

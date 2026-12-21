@@ -27,6 +27,7 @@ export const WORKSPACE_MARKUP = /* html */ `
     <div class="ws-dialog">
       <div class="ws-dialog-head"><h2 id="dlgDutyTitle">Tzav 8</h2><button type="button" class="text-button" data-close aria-label="Close">&times;</button></div>
       <p class="sub">Mark your workdays on reserve duty, including both dates. Hours you work during duty still count separately.</p>
+      <p class="hint">Save the full service period, then add supporting documents below. You can upload proof of active emergency service now and Form 3010 after release.</p>
       <form id="dutyForm">
         <div class="ws-actions-row">
           <label>Start date<input type="date" id="dutyStart" required /></label>
@@ -160,6 +161,10 @@ export const WORKSPACE_MARKUP = /* html */ `
                 <option value="none">None: no changes</option>
               </select>
               <p id="workerPermissionsHelp" class="hint">Applies to all workers in this team. Managers keep full access. Automatic time tracking continues with every option.</p>
+            </div>
+            <div class="ws-settings-field">
+              <label><input id="teamDutyEnabled" type="checkbox" /> Enable Tzav 8 reserve duty</label>
+              <p class="hint">Workers can record reserve duty and upload documents. Managers can download them. Matching documents go to all timesheet recipients, including on scheduled sends. Turning this off hides saved entries and stops including them in reports.</p>
             </div>
           </fieldset>
           <button id="saveWorkerPermissions" class="primary" type="submit" disabled>Save worker permissions</button>
