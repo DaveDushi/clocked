@@ -296,3 +296,42 @@ test("manager tracking persists, requires a device and cannot be changed by a wo
   sqlite.exec("DELETE FROM api_token WHERE userId = 'alice'");
   assert.equal((await getTracking(env, "alice")).status, "no_device");
 });
+
+test("Tzav 8 counts scheduled days once alongside work, including duty-only team reports", async (t) => {
+  const { env, session, sqlite } = fixture(t);
+  const { handleDuty } = await import("../.tmp-test/tzav8.js");
+  const save = (start, end, user = "bob", method = "POST") =>
+    handleDuty(request(method, { start, end }), env, user);
+  sqlite.exec(`INSERT INTO org_settings (organizationId, mail_to, report_format) VALUES ('team', 'payroll@example.test', 'workbook');
+    INSERT INTO member_working_hours VALUES ('m2', '{"mode":"scheduled","days":[7,1,2,3,4],"start":"09:00","end":"17:00"}')`);
+  assert.equal((await save("2026-02-30", "2026-03-02")).status, 400);
+  assert.equal((await save("2026-09-05", "2026-09-03")).status, 400);
+  await save("2026-09-03", "2026-09-07");
+  await save("2026-09-06", "2026-09-06");
+  await save("2026-09-03", "2026-09-07", "alice", "DELETE");
+  await save("2026-08-31", "2026-09-01", "carol");
+  session("work", "bob", "2026-09-06T10:00:00Z", "2026-09-06T12:00:00Z");
+  const options = { env, userId: "bob", period: "2026-09", scope: { kind: "personal" } };
+  const { report, csv } = await buildTimesheet(options);
+  assert.deepEqual(report.tzav8, ["2026-09-03", "2026-09-06", "2026-09-07"]);
+  assert.equal(report.totalMinutes, 120);
+  assert.equal(report.activeDays, 1);
+  assert.doesNotMatch(csv, /September 4, 2026/);
+  assert.equal(report.days[5].tzav8, true);
+  const weekly = await buildTimesheet({ ...options, period: "2026-08-31", scope: { kind: "team", since: "2026-09-05T00:00:00Z" } });
+  assert.deepEqual(weekly.report.tzav8, ["2026-09-06"]);
+  assert.match(csv, /September 3, 2026",Tzav 8,,,,1/);
+  assert.match(csv, /September 6, 2026",10:00,12:00,,2:00,1/);
+  assert.match(csv, /Total,2:00,3/);
+  const team = await buildTeamOverview(env, "team", "2026-09", "UTC");
+  assert.deepEqual(team.members.find(m => m.id === "bob").tzav8, report.tzav8);
+  assert.deepEqual(team.members.find(m => m.id === "carol").tzav8, ["2026-09-01"]);
+  const preview = await buildTeamReport(env, "2026-09", {
+    force: true, userIds: ["bob", "carol"], to: [], timezone: "UTC", organizationId: "team",
+  });
+  const book = read(preview.message.attachments[0].content, { type: "array" });
+  assert.equal(book.Sheets.Summary.H7.v, 4);
+  assert.equal(book.Sheets.Carol.F6.v, 1);
+  await save("2026-09-03", "2026-09-07", "bob", "DELETE");
+  assert.deepEqual((await buildTimesheet(options)).report.tzav8, ["2026-09-06"]);
+});

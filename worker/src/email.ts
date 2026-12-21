@@ -37,7 +37,7 @@ function renderReportEmail(
   const title = reportPeriodTitle(period);
   const total = formatHours(report.totalMinutes);
   const worked = report.activeDays;
-  const vacation = report.days.filter((d) => d.minutes === 0 && isWorkDay(d.date)).length;
+  const vacation = report.days.filter((d) => d.minutes === 0 && !d.tzav8 && !d.scheduledOff && isWorkDay(d.date)).length;
   const accounting = report.paidLunchMinutes === undefined ? "" :
     `Includes ${formatHours(report.paidLunchMinutes)} paid lunch. Regular hours: ${formatHours(report.totalMinutes - (report.overtimeMinutes ?? 0))}. Overtime: ${formatHours(report.overtimeMinutes ?? 0)}.`;
 
@@ -77,6 +77,7 @@ function renderReportEmail(
       <table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>
         ${tile(total, "Total hours")}
         ${tile(String(worked), worked === 1 ? "Day worked" : "Days worked")}
+        ${report.tzav8 ? tile(String(report.tzav8.length), "Tzav 8 days") : ""}
         ${tile(String(vacation), vacation === 1 ? "Vacation day" : "Vacation days")}
       </tr></table>
     </td></tr>
@@ -109,6 +110,7 @@ function renderReportEmail(
     `Total hours: ${total}`,
     ...(accounting ? [accounting] : []),
     `Days worked: ${worked}`,
+    ...(report.tzav8 ? [`Tzav 8 days: ${report.tzav8.length}`] : []),
     `Vacation days: ${vacation}`,
     ...textProjects,
     ``,
@@ -242,7 +244,7 @@ export async function buildTeamReport(
       }
       rows += csv.trimEnd().split("\n").length;
     }
-    summaries.push({ userId, label: `${member.name} <${member.email}>`, hours: formatHours(report.totalMinutes), filename, hasSessions: csv.length > 0 });
+    summaries.push({ userId, label: `${member.name} <${member.email}>`, hours: formatHours(report.totalMinutes) + (report.tzav8 ? " / Tzav 8 days: " + report.tzav8.length : ""), filename, hasSessions: csv.length > 0 });
   }
   if (workbookMembers.length) {
     const workbook = buildTeamWorkbook({ title, timezone: opts.timezone, members: workbookMembers });
@@ -250,7 +252,7 @@ export async function buildTeamReport(
       contentType: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" });
     previewFiles.push({ filename: workbookFilename, sheets: workbook.sheets });
   }
-  const explanation = (format === "workbook" ? "One Excel workbook is attached, with a Summary tab and a detailed tab for each employee." : "One CSV per member with recorded sessions is attached.") +
+  const explanation = (format === "workbook" ? "One Excel workbook is attached, with a Summary tab and a detailed tab for each employee." : "One CSV per member with recorded sessions or Tzav 8 days is attached.") +
     " Members without sessions are listed below.";
   const text = [title, "", explanation, "", ...summaries.map((s) =>
     `${s.label}: ${s.hours}${s.hasSessions ? "" : " - No sessions recorded"}${s.filename ? ` - ${s.filename}` : ""}`), "", MARKETING_FOOTER_TEXT].join("\n");

@@ -34,6 +34,7 @@ import { handleIngest } from "./ingest";
 import { buildTimesheet } from "./report";
 import { handleManagerTimePolicy } from "./time-policy.js";
 import { breakStats } from "./break-stats";
+import { handleDuty, listDuty } from "./tzav8";
 import { handleManualSession } from "./manual-session";
 import { canMutateSessions, getSelfEditPermission, handleWorkerPermissions } from "./worker-permissions.js";
 import { buildTeamOverview, parseSelection, sendTeamTimesheets } from "./team-overview";
@@ -452,6 +453,15 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     }
   }
 
+  if (url.pathname === "/api/tzav8") {
+    const user = await requireActiveUser(req, env);
+    if (user instanceof Response) return user;
+    if (req.method !== "GET" && !(await rateLimitAllowDurable(env.DB, "tzav8:" + user.id, 60, 3600000))) {
+      return json({ error: "Too many requests" }, 429);
+    }
+    return handleDuty(req, env, user.id);
+  }
+
   if (url.pathname === "/api/manual-session") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
@@ -698,6 +708,7 @@ async function handleDataExport(env: Env, user: SessionUser): Promise<Response> 
     /* migration not applied */
   }
   const body = {
+    tzav8: await listDuty(env, user.id),
     exportedAt: new Date().toISOString(),
     user: { id: user.id, email: user.email },
     sessions: sessions.results ?? [],
@@ -715,6 +726,7 @@ async function handleDataExport(env: Env, user: SessionUser): Promise<Response> 
 /** Wipe product data for a user (sessions, activity, tokens, settings). */
 async function deleteUserClockedData(env: Env, userId: string): Promise<void> {
   const steps = [
+    env.DB.prepare("DELETE FROM tzav8 WHERE user_id = ?").bind(userId),
     env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM api_token WHERE userId = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM user_settings WHERE userId = ?`).bind(userId),

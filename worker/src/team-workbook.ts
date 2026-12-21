@@ -16,11 +16,12 @@ export function buildTeamWorkbook({ title, timezone, members }: {
   title: string; timezone: string; members: WorkbookMember[];
 }): { content: Uint8Array; sheets: TeamSheetPreview[] } {
   const workbook = utils.book_new();
+  const hasDuty = members.some(m => m.report.tzav8?.length);
   const summary = utils.aoa_to_sheet([
     [title], ["Timezone", timezone], [],
-    ["Employee", "Email", "Worked hours", "Recorded days", "Paid lunch", "Overtime", "Status"],
+    ["Employee", "Email", "Worked hours", "Recorded days", "Paid lunch", "Overtime", "Status", ...(hasDuty ? ["Tzav 8 days"] : [])],
     ...members.map((m) => [m.name, m.email, duration(m.report.totalMinutes), m.report.activeDays,
-      duration(m.report.paidLunchMinutes ?? 0), duration(m.report.overtimeMinutes ?? 0), m.csv ? "Recorded" : "No sessions recorded"]),
+      duration(m.report.paidLunchMinutes ?? 0), duration(m.report.overtimeMinutes ?? 0), m.csv ? "Recorded" : "No sessions recorded", ...(hasDuty ? [m.report.tzav8?.length ?? 0] : [])]),
     ["Team total", "", duration(0), 0, duration(0), duration(0)],
   ]);
   const totalRow = members.length + 5;
@@ -33,8 +34,10 @@ export function buildTeamWorkbook({ title, timezone, members }: {
     summary[`${column}${totalRow}`] = { t: "n", v: value, f: members.length ? `SUM(${column}5:${column}${totalRow - 1})` : "0",
       ...(column !== "D" ? { z: "[h]:mm" } : {}) };
   }
-  summary["!cols"] = [{ wch: 28 }, { wch: 36 }, { wch: 18 }, { wch: 18 }, { wch: 16 }, { wch: 16 }, { wch: 24 }];
-  summary["!autofilter"] = { ref: `A4:G${totalRow - 1}` };
+  if (hasDuty) summary["H" + totalRow] = { t: "n", v: members.reduce((sum, m) => sum + (m.report.tzav8?.length ?? 0), 0),
+    f: members.length ? "SUM(H5:H" + (totalRow - 1) + ")" : "0" };
+  summary["!cols"] = [{ wch: 28 }, { wch: 36 }, { wch: 18 }, { wch: 18 }, { wch: 16 }, { wch: 16 }, { wch: 24 }, { wch: 16 }];
+  summary["!autofilter"] = { ref: `A4:${hasDuty ? "H" : "G"}${totalRow - 1}` };
   utils.book_append_sheet(workbook, summary, "Summary");
   const used = new Set(["summary", "history"]);
   for (const member of members) {
@@ -46,6 +49,7 @@ export function buildTeamWorkbook({ title, timezone, members }: {
     const rows = timesheetCsvRows(member.csv);
     const headers = rows[0] ?? ["Date", "Clock In", "Clock Out", "Breaks", "Hours Worked"];
     const data = rows.length ? rows.slice(1).map((row) => row.map((value, i) => {
+      if (headers[i] === "Tzav 8 days" && value) return Number(value);
       if (!["Hours Worked", "Paid Lunch", "Regular Hours", "Overtime"].includes(headers[i])) return value;
       const match = /^(\d+):(\d{2})$/.exec(value);
       return match ? duration(Number(match[1]) * 60 + Number(match[2])) : value;

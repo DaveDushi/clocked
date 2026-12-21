@@ -23,6 +23,21 @@ export const WORKSPACE_MARKUP = /* html */ `
   </nav>
   <main id="wsMain" class="ws-main" tabindex="-1"></main>
 
+  <dialog id="dlgDuty" aria-labelledby="dlgDutyTitle">
+    <div class="ws-dialog">
+      <div class="ws-dialog-head"><h2 id="dlgDutyTitle">Tzav 8</h2><button type="button" class="text-button" data-close aria-label="Close">&times;</button></div>
+      <p class="sub">Mark your workdays on reserve duty, including both dates. Hours you work during duty still count separately.</p>
+      <form id="dutyForm">
+        <div class="ws-actions-row">
+          <label>Start date<input type="date" id="dutyStart" required /></label>
+          <label>End date<input type="date" id="dutyEnd" required /></label>
+        </div>
+        <button type="submit" class="primary">Save dates</button>
+      </form>
+      <div id="dutyMsg" class="ws-feedback" role="status"></div>
+      <div id="dutyRanges"></div>
+    </div>
+  </dialog>
   <dialog id="dlgDay" aria-labelledby="dlgDayTitle"><div class="ws-dialog" id="dlgDayBody"></div></dialog>
   <dialog id="dlgEdit" aria-labelledby="dlgEditTitle"><div class="ws-dialog" id="dlgEditBody"></div></dialog>
   <dialog id="dlgSheet" class="ws-sheet" aria-labelledby="dlgSheetTitle"><div class="ws-dialog sheet" id="dlgSheetBody"></div></dialog>

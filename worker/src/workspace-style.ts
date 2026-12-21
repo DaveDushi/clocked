@@ -317,6 +317,9 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-dialog > p, .ws-dialog .sub { font-size:12px; color:var(--wsmuted); margin:0 0 14px; }
   .ws-dialog form label, .ws-dialog .field-label { margin:14px 0 7px; }
   .ws-dialog form input:not([type=checkbox]), .ws-dialog form select { width:100%; }
+  #dutyForm .ws-actions-row { margin:0 0 14px; }
+  #dutyForm label { flex:1 1 145px; min-width:0; }
+  #dutyRanges .ws-actions-row { align-items:center; justify-content:space-between; }
   .ws-actions-row { display:flex; justify-content:flex-end; gap:10px; margin-top:22px; flex-wrap:wrap; }
   .ws-actions-row.split { justify-content:space-between; }
   .ws-feedback { font-size:12px; margin-top:14px; min-height:0; }

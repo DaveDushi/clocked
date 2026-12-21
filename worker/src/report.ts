@@ -2,6 +2,7 @@ import { sessionInScope, type SessionScope } from "./team-scope.js";
 import type { Env } from "./types";
 import { DEFAULT_TIME_POLICY, getTimePolicy, type TimePolicy } from "./time-policy.js";
 import { projectTotalsForPeriod } from "./activity.js";
+import { dutyDates, listDuty } from "./tzav8.js";
 import { expandCalendarDays } from "./calendar-days.js";
 import {
   unionMinutes,
@@ -50,6 +51,8 @@ const MIN_BREAK_MS = 2 * 60 * 1000;
 
 export interface DayHours {
   date: string; // "YYYY-MM-DD" (local)
+  tzav8?: boolean;
+  scheduledOff?: boolean;
   label: string; // e.g. "Monday, June 29, 2026"
   minutes: number;
   paidLunchMinutes?: number;
@@ -84,6 +87,7 @@ export interface HoursReport {
   period: string; // YYYY-MM month or YYYY-MM-DD week start
   tz: string;
   days: DayHours[];
+  tzav8?: string[];
   activeDays: number;
   totalMinutes: number;
   paidLunchMinutes?: number;
@@ -493,9 +497,16 @@ export async function buildTimesheet({
     const date = `${joined.y}-${String(joined.m).padStart(2, "0")}-${String(joined.d).padStart(2, "0")}`;
     report.days = report.days.filter((day) => day.date >= date);
   }
+  const ranges = await listDuty(env, userId);
+  const duty = dutyDates(report.days, ranges);
+  if (duty.length) report.tzav8 = duty;
+  for (const day of report.days) {
+    if (duty.includes(day.date)) day.tzav8 = true;
+    else if (ranges.some(r => r.start <= day.date && day.date <= r.end)) day.scheduledOff = true;
+  }
   // Daily activity aggregates cannot separate personal and team work on the join day.
   const projects = includeProjects && scope.kind === "personal" ? await projectTotalsForPeriod(env, userId, period) : [];
-  return { report, sessions, recordedDays, projects, csv: renderCsv(report.days, spanByDate, projects, policy) };
+  return { report, sessions, recordedDays, projects, csv: renderCsv(report.days, spanByDate, projects, policy, duty) };
 }
 
 function renderCsv(
@@ -503,31 +514,34 @@ function renderCsv(
   spanByDate: Map<string, DaySpan>,
   projects: Timesheet["projects"],
   policy: TimePolicy,
+  duty: string[],
 ): string {
-  if (spanByDate.size === 0) return "";
+  if (spanByDate.size === 0 && !duty.length) return "";
 
   const breakdown = policy.paidLunchMinutes > 0 || policy.overtime.mode !== "disabled";
-  const lines = ["Date,Clock In,Clock Out,Breaks,Hours Worked" + (breakdown ? ",Paid Lunch,Regular Hours,Overtime" : "")];
+  const lines = ["Date,Clock In,Clock Out,Breaks,Hours Worked" + (breakdown ? ",Paid Lunch,Regular Hours,Overtime" : "") + (duty.length ? ",Tzav 8 days" : "")];
   let totalMinutes = 0;
   let totalLunch = 0;
   let totalOvertime = 0;
   for (const day of calendarDays) {
+    const onDuty = day.tzav8;
+    const marker = duty.length ? (onDuty ? ",1" : ",") : "";
     const span = spanByDate.get(day.date);
     if (span) {
       lines.push(
         `${csvField(day.label)},${formatHM(span.in, span.inTimezone)},${formatHM(span.out, span.outTimezone)},${csvField(span.breaks.join("; "))},${formatHours(span.minutes)}` +
-          (breakdown ? `,${formatHours(day.paidLunchMinutes ?? 0)},${formatHours(day.minutes - (day.overtimeMinutes ?? 0))},${formatHours(day.overtimeMinutes ?? 0)}` : ""),
+          (breakdown ? `,${formatHours(day.paidLunchMinutes ?? 0)},${formatHours(day.minutes - (day.overtimeMinutes ?? 0))},${formatHours(day.overtimeMinutes ?? 0)}` : "") + marker,
       );
       totalMinutes += span.minutes;
       totalLunch += day.paidLunchMinutes ?? 0;
       totalOvertime += day.overtimeMinutes ?? 0;
-    } else if (isWorkDay(day.date)) {
-      lines.push(`${csvField(day.label)},Vacation,,,` + (breakdown ? ",,," : ""));
+    } else if (onDuty || (!day.scheduledOff && isWorkDay(day.date))) {
+      lines.push(`${csvField(day.label)},${onDuty ? "Tzav 8" : "Vacation"},,,` + (breakdown ? ",,," : "") + marker);
     }
   }
 
-  lines.push(breakdown ? ",,,,,,," : ",,,,");
-  lines.push(`,,,Total,${formatHours(totalMinutes)}` + (breakdown ? `,${formatHours(totalLunch)},${formatHours(totalMinutes - totalOvertime)},${formatHours(totalOvertime)}` : ""));
+  lines.push((breakdown ? ",,,,,,," : ",,,,") + (duty.length ? "," : ""));
+  lines.push(`,,,Total,${formatHours(totalMinutes)}` + (breakdown ? `,${formatHours(totalLunch)},${formatHours(totalMinutes - totalOvertime)},${formatHours(totalOvertime)}` : "") + (duty.length ? "," + duty.length : ""));
 
   // Optional project summary from synced app aggregates (no titles/URLs).
   if (projects.length > 0) {

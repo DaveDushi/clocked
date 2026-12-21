@@ -47,3 +47,16 @@ test("empty worker months distinguish a missing connection, paused sync and an e
   assert.match(personalView("none", "tracking"), /Device connected and cloud sync enabled/);
   assert.doesNotMatch(personalView("none", "no_device", true), /Connect a device/);
 });
+
+test("workers with locked sessions can mark duty and see work alongside it", async () => {
+  assert.match(personalView("none", "tracking"), /data-action='duty'/);
+  const { createWorkspaceModel } = await import("../.tmp-test/workspace-model.js");
+  const context = { ws: { period: "2026-09" }, wsEsc: String, wsModel: createWorkspaceModel() };
+  runInNewContext(between("function wsLedgerHtml(", "function wsMemberDetail("), context);
+  const days = [{ date: "2026-09-01", start: "09:00", end: "11:00", minutes: 120, breakMinutes: 0 }];
+  const ledger = context.wsLedgerHtml(days, "", [], ["2026-09-01", "2026-09-02"]);
+  assert.match(ledger, /Tzav 8 days: 2/);
+  assert.match(ledger, /Tzav 8 \/ 09:00/);
+  assert.match(ledger, /data-date='2026-09-02'.*<strong>Tzav 8/);
+  assert.equal(days.length, 1);
+});
