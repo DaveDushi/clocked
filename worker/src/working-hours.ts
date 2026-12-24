@@ -1,5 +1,5 @@
 import type { Env } from "./types";
-import { getPrimaryMembership, isManagerOf } from "./memberships.js";
+import { getActiveMembership, isManagerOf } from "./memberships.js";
 
 export type WorkingHours =
   | { mode: "disabled" }
@@ -39,9 +39,9 @@ function storedHours(raw: string | null): WorkingHours | null {
   return raw === null ? null : parseWorkingHours(JSON.parse(raw));
 }
 
-/** Match report ownership: the primary membership supplies the desktop policy. */
+/** The selected team supplies the desktop policy. */
 export async function effectiveWorkingHours(env: Env, userId: string): Promise<EffectiveHours> {
-  const membership = await getPrimaryMembership(env, userId);
+  const membership = await getActiveMembership(env, userId);
   if (!membership) return { schedule: null, source: "personal", organizationName: null };
   const row = await env.DB.prepare(
     `SELECT o.name, oh.schedule AS team_schedule, mh.schedule AS member_schedule

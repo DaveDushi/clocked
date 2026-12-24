@@ -207,11 +207,14 @@ impl AppState {
         });
     }
 
-    fn open_timesheet(&self) {
+    fn open_timesheet(&self, work: bool) {
         let config = self.config.clone();
         let fallback = config.effective_worker_url().to_string();
         std::thread::spawn(move || {
-            let url = crate::sync::desktop_login_url(&config).unwrap_or(fallback);
+            let mut url = crate::sync::desktop_login_url(&config).unwrap_or(fallback);
+            if work {
+                url.push_str("#work");
+            }
             let _ = Command::new("xdg-open")
                 .arg(url)
                 .stdin(Stdio::null())
@@ -334,6 +337,7 @@ impl Ui {
         gtk::separator(menu);
         let pause = gtk::menu_item(menu, "Pause tracking", Some(on_pause), data);
         gtk::menu_item(menu, "Open timesheet", Some(on_timesheet), data);
+        gtk::menu_item(menu, "Working for...", Some(on_work), data);
         gtk::menu_item(menu, "Sync now", Some(on_sync), data);
         gtk::separator(menu);
         gtk::menu_item(menu, "Settings…", Some(on_settings), data);
@@ -463,8 +467,11 @@ callback!(on_pause, |app: &mut AppState| {
     app.refresh_ui();
     effects
 });
+callback!(on_work, |app: &mut AppState| {
+    app.open_timesheet(true);
+});
 callback!(on_timesheet, |app: &mut AppState| {
-    app.open_timesheet();
+    app.open_timesheet(false);
     Vec::new()
 });
 callback!(on_sync, |app: &mut AppState| {

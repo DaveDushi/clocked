@@ -1,5 +1,5 @@
 import type { Env } from "./types";
-import { getPrimaryMembership, isManagerOf } from "./memberships.js";
+import { getActiveMembership, isManagerOf } from "./memberships.js";
 
 export type InactivityPolicy = { timeout_secs: number; warning_secs: number };
 
@@ -22,7 +22,7 @@ async function teamPolicy(env: Env, orgId: string): Promise<InactivityPolicy | n
 }
 
 export async function effectiveInactivity(env: Env, userId: string): Promise<InactivityPolicy | null> {
-  const membership = await getPrimaryMembership(env, userId);
+  const membership = await getActiveMembership(env, userId);
   const policy = membership ? await teamPolicy(env, membership.organizationId) : null;
   return policy ? { timeout_secs: policy.timeout_secs, warning_secs: policy.warning_secs } : null;
 }

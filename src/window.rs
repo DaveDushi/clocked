@@ -60,6 +60,7 @@ const IDM_OPEN_TIMESHEET: usize = 105;
 const IDM_PAUSE: usize = 106;
 const IDM_SETTINGS: usize = 107;
 const IDM_DOWNLOAD_UPDATE: usize = 108;
+const IDM_WORK_TEAM: usize = 109;
 
 // Keep the tray short: a few project lines, at most one site line.
 const BREAKDOWN_MAX_ROWS: usize = 3;
@@ -329,6 +330,91 @@ fn prompt_away_after_hours(hwnd: HWND, minutes: i64) -> crate::desktop::AwayAnsw
     }
 }
 
+// Runs off the window thread so a slow connection never stalls time tracking.
+fn choose_work_team(cfg: &crate::config::Config) -> Result<(), Box<dyn std::error::Error>> {
+    #[derive(serde::Deserialize)]
+    struct Team {
+        id: String,
+        name: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct State {
+        teams: Vec<Team>,
+        active: String,
+    }
+    let url = format!(
+        "{}/desktop/work",
+        cfg.effective_worker_url().trim_end_matches('/')
+    );
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    let mut state: State = client
+        .get(&url)
+        .bearer_auth(&cfg.bearer_token)
+        .send()?
+        .error_for_status()?
+        .json()?;
+    state.teams.push(Team {
+        id: String::new(),
+        name: "Personal".into(),
+    });
+    let labels: Vec<_> = state
+        .teams
+        .iter()
+        .map(|team| {
+            let suffix = if team.id == state.active {
+                "\nCurrently active"
+            } else {
+                ""
+            };
+            to_wide(&format!(
+                "{}{suffix}",
+                team.name.replace(['\r', '\n', '\0'], " ")
+            ))
+        })
+        .collect();
+    let buttons: Vec<_> = labels
+        .iter()
+        .enumerate()
+        .map(|(i, label)| TASKDIALOG_BUTTON {
+            nButtonID: 100 + i as i32,
+            pszButtonText: PCWSTR(label.as_ptr()),
+        })
+        .collect();
+    let config = TASKDIALOGCONFIG {
+        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
+        dwFlags: TDF_USE_COMMAND_LINKS
+            | windows::Win32::UI::Controls::TDF_ALLOW_DIALOG_CANCELLATION,
+        pszWindowTitle: w!("clocked"),
+        pszMainInstruction: w!("Who are you working for?"),
+        pszContent: w!("Switch now on all devices. Past hours stay where they are."),
+        cButtons: buttons.len() as u32,
+        pButtons: buttons.as_ptr(),
+        ..Default::default()
+    };
+    let dialog = task_dialog_indirect().ok_or("Team dialog unavailable")?;
+    let mut clicked = 0;
+    unsafe {
+        dialog(
+            &config,
+            &mut clicked,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+        .ok()?
+    };
+    if let Some(team) = state.teams.get((clicked - 100) as usize) {
+        client
+            .post(url)
+            .bearer_auth(&cfg.bearer_token)
+            .json(&serde_json::json!({"action":"switch", "to":team.id, "expected":state.active}))
+            .send()?
+            .error_for_status()?;
+    }
+    Ok(())
+}
+
 fn prompt_reclaim(hwnd: HWND, minutes: i64) -> bool {
     let text = to_wide(&format!(
         "You were away for about {minutes} min with no keyboard or mouse activity.\n\n\
@@ -571,6 +657,7 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
 
     // —— Secondary (only when useful) ——
     if configured {
+        let _ = AppendMenuW(menu, MF_STRING, IDM_WORK_TEAM, w!("Working for..."));
         let _ = AppendMenuW(menu, MF_STRING, IDM_SYNC_NOW, w!("Sync now"));
     }
     // Always show updates: clickable to re-check, or opens download when one exists.
@@ -618,6 +705,14 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
             std::thread::spawn(move || {
                 let url = crate::sync::desktop_login_url(&cfg).unwrap_or(worker_url);
                 open_url(&url);
+            });
+        }
+        IDM_WORK_TEAM => {
+            let cfg = (*ptr).core.config.clone();
+            std::thread::spawn(move || {
+                if choose_work_team(&cfg).is_err() {
+                    MessageBoxW(None, w!("Could not confirm the active team. Check your connection and reopen Working for."), w!("clocked"), MB_ICONWARNING | MB_SETFOREGROUND);
+                }
             });
         }
         IDM_SYNC_NOW => (*ptr).do_sync_manual(),

@@ -202,7 +202,7 @@ fn menu_sync_now() {
     with_state(|app| app.sync_now());
 }
 fn menu_open_timesheet() {
-    with_state(|app| app.open_timesheet());
+    with_state(|app| app.open_timesheet(false));
 }
 fn menu_quit() {
     with_state(|app| app.quit());
@@ -315,6 +315,10 @@ mod imp {
             #[unsafe(method(menuTimesheet:))]
             fn menu_timesheet(&self, _s: Option<&AnyObject>) {
                 super::menu_open_timesheet();
+            }
+            #[unsafe(method(menuWork:))]
+            fn menu_work(&self, _s: Option<&AnyObject>) {
+                super::with_state(|app| app.open_timesheet(true));
             }
             #[unsafe(method(menuQuit:))]
             fn menu_quit(&self, _s: Option<&AnyObject>) {
@@ -455,6 +459,7 @@ mod imp {
             "Open timesheet",
             sel!(menuTimesheet:),
         );
+        add_item(&menu, mtm, controller, "Working for...", sel!(menuWork:));
         add_item(&menu, mtm, controller, "Sync now", sel!(menuSyncNow:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_item(

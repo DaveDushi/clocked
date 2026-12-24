@@ -59,7 +59,7 @@ function parseRecipients(raw: string | null): string[] {
   return [...new Set((raw ?? "").split(/[\n,]/).map((value) => value.trim()).filter(Boolean))];
 }
 
-/** Primary membership selects both recipients and schedule, including for cron. */
+/** Account settings use the primary membership. Cron sends separately for each team. */
 async function readDeliveries(
   env: Env,
   user: { userId: string; email: string } | null,
@@ -79,14 +79,14 @@ async function readDeliveries(
             CASE WHEN fm.organizationId IS NOT NULL THEN os.send_frequency ELSE us.send_frequency END AS send_frequency,
             manager_user.email AS manager_email
        FROM user u
-       LEFT JOIN first_membership fm ON fm.userId = u.id AND fm.position = 1
+       LEFT JOIN first_membership fm ON fm.userId = u.id AND ${user ? "fm.position = 1" : "(fm.position = 1 OR CASE WHEN json_valid(fm.metadata) THEN json_extract(fm.metadata, '$.plan') END IN ('team','teamplus','enterprise'))"}
        LEFT JOIN user_settings us ON us.userId = u.id
        LEFT JOIN org_settings os ON os.organizationId = fm.organizationId
        LEFT JOIN member manager ON manager.organizationId = fm.organizationId
          AND (manager.role LIKE '%owner%' OR manager.role LIKE '%admin%')
        LEFT JOIN user manager_user ON manager_user.id = manager.userId
        ${user ? "WHERE u.id = ?" : ""}
-       ORDER BY manager.createdAt`,
+       ORDER BY fm.position, manager.createdAt`,
   ).bind(...(user ? [user.userId, user.email, user.userId] : [null])).all<StoredDelivery & {
     id: string;
     email: string;
@@ -97,7 +97,8 @@ async function readDeliveries(
 
   const accounts = new Map<string, { delivery: AccountDelivery; managers: Set<string> }>();
   for (const row of result.results ?? []) {
-    let account = accounts.get(row.id);
+    const key = JSON.stringify([row.id,row.organizationId]);
+    let account = accounts.get(key);
     if (!account) {
       account = {
         delivery: {
@@ -110,7 +111,7 @@ async function readDeliveries(
         },
         managers: new Set(),
       };
-      accounts.set(row.id, account);
+      accounts.set(key, account);
     }
     if (row.manager_email) account.managers.add(row.manager_email);
   }

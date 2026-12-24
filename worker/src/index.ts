@@ -1,5 +1,6 @@
 import { getTracking, handleTracking } from "./tracking.js";
-import { getTeamSessionScope } from "./team-scope";
+import { handleWork, workState } from "./work-teams.js";
+import { changesFor, workScope, getTeamSessionScope } from "./team-scope";
 import { effectiveInactivity, handleManagerInactivity } from "./inactivity";
 import { checkAuth } from "./auth";
 import { makeAuth } from "./auth-server";
@@ -37,7 +38,7 @@ import { breakStats } from "./break-stats";
 import { handleDocument, payrollDocuments } from "./tzav8-documents";
 import { handleDuty, dutyDetails } from "./tzav8";
 import { handleManualSession } from "./manual-session";
-import { dutyEnabled, canMutateSessions, getSelfEditPermission, handleWorkerPermissions } from "./worker-permissions.js";
+import { dutyEnabled, getWorkerEditPermission, canMutateSessions, getSelfEditPermission, handleWorkerPermissions } from "./worker-permissions.js";
 import { buildTeamOverview, parseSelection, sendTeamTimesheets } from "./team-overview";
 import { getEffectiveDelivery, getTeamDelivery, handleDeliverySettings } from "./delivery";
 import {
@@ -236,16 +237,23 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     return revoked ? json({ ok: true }) : json({ error: "device token not found" }, 404);
   }
 
+  if (url.pathname === "/api/work") {
+    const user = await requireActiveUser(req, env);
+    if (user instanceof Response) return user;
+    if (!(await rateLimitAllowDurable(env.DB, "work:" + user.id, 60, 60000))) return json({error:"Too many requests"},429);
+    return handleWork(req,env,user.id);
+  }
+
   if (url.pathname === "/api/hours" && req.method === "GET") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
-    const { schedule } = await getEffectiveDelivery(env, { userId: user.id, email: user.email });
-    const period = resolvePeriod(url, schedule.timezone);
+    const options = await ownReport(env,user,url);
+    const period = resolvePeriod(url, options.timezone);
     if (!period) return json({ error: "invalid period" }, 400);
     const { report, projects, sessions, recordedDays } = await buildTimesheet({
-      env, period, userId: user.id, timezone: schedule.timezone, scope: { kind: "personal" },
+      env, period, userId: user.id, ...options,
     });
-    const documents = await payrollDocuments(env, user.id, report.tzav8 ?? []);
+    const documents = await payrollDocuments(env, user.id, report.tzav8 ?? [], options.organizationId);
     return json({ ...report, documents, projects, sessions, recordedDays, stats: breakStats(recordedDays) });
   }
 
@@ -268,6 +276,11 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
       user: { id: user.id, email: user.email, emailVerified: user.emailVerified, approved },
       operator: approved && isOperator(user),
       orgs,
+      work: approved ? await workState(env,user.id).then(async ({teams,active}) => ({
+        active, teams:await Promise.all(teams.map(async team => ({
+          ...team, permission:isManagerRole(team.role) ? "full" : await getWorkerEditPermission(env,team.id)
+        })))
+      })) : null,
       manager,
       tracking: approved ? await getTracking(env, user.id) : null,
       canEditTimes,
@@ -323,7 +336,10 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     const { schedule } = await getTeamDelivery(env, orgId);
     const period = resolvePeriod(url, schedule.timezone);
     if (!period) return json({ error: "invalid period" }, 400);
-    const scope = await getTeamSessionScope(env, targetId, orgId);
+    let scope = await getTeamSessionScope(env, targetId, orgId);
+    if (!scope && await env.DB.prepare("SELECT 1 FROM former_worker WHERE org=? AND user_id=?").bind(orgId,targetId).first()) {
+      scope = workScope(await changesFor(env,targetId),orgId);
+    }
     if (!scope) return json({ error: "user is not in your organization" }, 403);
     const { report, sessions, recordedDays, csv } = await buildTimesheet({
       env, period, userId: targetId, timezone: schedule.timezone, scope,
@@ -345,7 +361,10 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     const { schedule } = await getTeamDelivery(env, orgId);
     const period = resolvePeriod(url, schedule.timezone);
     if (!period) return json({ error: "invalid period" }, 400);
-    return json(await buildTeamOverview(env, orgId, period, schedule.timezone));
+    const former = await env.DB.prepare(
+      "SELECT u.id,u.name,u.email FROM former_worker f JOIN user u ON u.id=f.user_id WHERE f.org=? AND NOT EXISTS (SELECT 1 FROM member WHERE organizationId=f.org AND userId=f.user_id) ORDER BY u.name"
+    ).bind(orgId).all();
+    return json({...await buildTeamOverview(env, orgId, period, schedule.timezone), former:former.results});
   }
 
   // Send the reviewed selection of member timesheets to the team's recipients.
@@ -469,9 +488,13 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
   if (url.pathname === "/api/manual-session") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
-    // Authorize each operation against the worker's current team setting.
+    const {teams,active,changes} = await workState(env,user.id);
+    const selected = url.searchParams.get("work") ?? active;
+    const team = teams.find(t => t.id === selected);
+    if (selected && !team) return json({error:"Select a current team."},403);
+    const permission = team && !isManagerRole(team.role) ? await getWorkerEditPermission(env,team.id) : "full";
     if (req.method === "POST" || req.method === "PATCH" || req.method === "DELETE") {
-      if (!(await canSelfServiceEditTimes(env, user.id, req.method))) {
+      if (!canMutateSessions(permission,req.method)) {
         return json(
           { error: "your team manager controls timesheet adjustments" },
           403,
@@ -481,8 +504,9 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
         return json({ error: "too many requests" }, 429);
       }
     }
-    const { schedule } = await getEffectiveDelivery(env, { userId: user.id, email: user.email });
-    return handleManualSession(req, url, env, user.id, user.id, schedule.timezone, { kind: "personal" });
+    const { schedule } = team ? await getTeamDelivery(env,team.id)
+      : await getEffectiveDelivery(env, { userId: user.id, email: user.email });
+    return handleManualSession(req, url, env, user.id, user.id, schedule.timezone, workScope(changes,selected || null));
   }
 
   // Privacy: export this account's cloud data (sessions + activity aggregates).
@@ -523,11 +547,11 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
   if (req.method === "GET" && url.pathname === "/preview") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
-    const { schedule } = await getEffectiveDelivery(env, { userId: user.id, email: user.email });
-    const period = resolvePeriod(url, schedule.timezone);
+    const options = await ownReport(env,user,url);
+    const period = resolvePeriod(url, options.timezone);
     if (!period) return json({ error: "invalid period" }, 400);
     const { csv } = await buildTimesheet({
-      env, period, userId: user.id, timezone: schedule.timezone, scope: { kind: "personal" },
+      env, period, userId: user.id, ...options,
     });
     return new Response(csv, { status: 200, headers: { "content-type": "text/csv" } });
   }
@@ -556,6 +580,12 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     );
   }
 
+  if (url.pathname === "/desktop/work") {
+    const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i,"");
+    const userId = await userIdForToken(env,token);
+    if (!userId || !await isApproved(env,userId)) return json({error:"unauthorized"},401);
+    return handleWork(req,env,userId,true);
+  }
   // ---- Desktop-app (Bearer-token) API.
   if (req.method === "GET" && ["/desktop/working-hours", "/desktop/inactivity"].includes(url.pathname)) {
     const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
@@ -617,6 +647,16 @@ interface SessionUser {
   id: string;
   email: string;
   emailVerified: boolean;
+}
+
+async function ownReport(env: Env,user: SessionUser,url: URL) {
+  const selected = url.searchParams.get("work");
+  const work = selected === null ? null : await workState(env,user.id);
+  const organizationId = work?.teams.find(t=>t.id===selected)?.id;
+  const {schedule} = organizationId ? await getTeamDelivery(env,organizationId)
+    : await getEffectiveDelivery(env,{userId:user.id,email:user.email});
+  const scope = work ? workScope(work.changes,selected || null) : {kind:"personal" as const};
+  return {scope,organizationId,timezone:schedule.timezone};
 }
 
 /** The logged-in user from the better-auth session cookie, or null. */

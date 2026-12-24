@@ -132,14 +132,17 @@ impl AppState {
         self.apply_effects(effects);
     }
 
-    pub(crate) fn open_timesheet(&mut self) {
+    pub(crate) fn open_timesheet(&mut self, work: bool) {
         let config = self.core.config.clone();
         let fallback = config.effective_worker_url().to_string();
         if fallback.trim().is_empty() {
             return;
         }
         std::thread::spawn(move || {
-            let url = crate::sync::desktop_login_url(&config).unwrap_or(fallback);
+            let mut url = crate::sync::desktop_login_url(&config).unwrap_or(fallback);
+            if work {
+                url.push_str("#work");
+            }
             let _ = std::process::Command::new("open").arg(url).spawn();
         });
     }

@@ -18,10 +18,16 @@ Time attributed to projects through optional activity tracking. These totals are
 The recipients and monthly or weekly schedule used to send an account's timesheet. A team controls delivery for its members; a solo account controls its own delivery.
 
 **Primary membership**:
-The membership that determines an account's workspace, delivery settings, working hours, and permission to adjust timesheets. A team takes precedence over a legacy personal workspace. When an account belongs to several teams, its earliest team membership is primary.
+The default workspace and delivery settings for an account. A team takes precedence over a legacy personal workspace. The earliest team membership is primary. Managers can manage several teams independently.
+
+**Active team**:
+The team selected under Working for, or Personal. A switch applies across devices at the time the server records it. It sets the desktop working-hours and inactivity policies and assigns subsequent time. Switching does not end a membership.
+
+**Move hours**:
+Reassign one source's time from midnight on a selected local date, preserving other teams' intervals. The account holder reviews the hours and can optionally leave the source team. Previously sent reports are unchanged.
 
 **Manager**:
 A person whose membership in a team includes the owner or admin role. Manager authorization applies only to that team.
 
 **Shared timesheet**:
-The part of a member's timesheet a team can view, adjust, and send. It includes only sessions that started on or after the member joined that team. Earlier sessions remain in the member's personal history.
+The work assigned to one team. A switch splits overlapping recordings at the switch instant, including recordings uploaded later. Joining a second team shares no hours by itself. Earlier hours stay private unless explicitly moved. Former members' assigned time remains available to the team's managers as a CSV.

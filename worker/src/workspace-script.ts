@@ -21,8 +21,14 @@ const BREAK_NOTE = "Breaks are gaps of 2 minutes or more between recorded sessio
 function wsToday() { const now = new Date(); return { y: now.getFullYear(), m: now.getMonth() + 1, d: now.getDate() }; }
 function wsCurrentPeriod() { const t = wsToday(); return wsModel.period(t.y, t.m); }
 function wsIsTeam() { return ws.mode === "team"; }
-function wsCanEdit() { return ws.mode !== "worker" || ws.me.editPermission === "full"; }
-function wsCanAdd() { return wsCanEdit() || ws.me.editPermission === "add_only"; }
+function wsCanEdit() { return ws.mode !== "worker" || workPermission() === "full"; }
+function wsCanAdd() { return wsCanEdit() || workPermission() === "add_only"; }
+function workPermission() {
+  const work = ws.me.work;
+  if (!work) return ws.me.editPermission;
+  const team = ws.workFilter ?? work.active;
+  return team ? work.teams.find(t=>t.id === team)?.permission : "full";
+}
 function wsMembers() { return ws.page === "stats" && ws.annual && wsIsTeam() ? ws.annual.members : ws.overview ? ws.overview.members : []; }
 function wsMember(id) { return wsMembers().find((m) => m.id === id) || null; }
 function wsTrackingLabel(status) {
@@ -159,12 +165,89 @@ function wsRouteMessage(text, retry, team) {
   if (!team && !ws.personal && kind === "err") { ws.personalError = text; ws.personalRetry = retry; wsRender(); }
 }
 
+function workQuery(prefix) {
+  return ws.workFilter == null ? "" : prefix + "work=" + encodeURIComponent(ws.workFilter);
+}
+function workOptions(teams) {
+  return teams.concat([{id:"",name:"Personal"}]).map(t => "<option value='" + wsEsc(t.id) + "'>" + wsEsc(t.name) + "</option>").join("");
+}
+function showWork(me) {
+  const work = me.work;
+  wsShow("workBar", !!work?.teams.length);
+  ws.workFilter = null;
+  if (!work?.teams.length) return;
+  $("workOpen").textContent = "Working for " + (work.teams.find(t => t.id === work.active)?.name || "Personal");
+  $("workFilterLabel").hidden = wsIsTeam();
+  $("workFilter").innerHTML = "<option value='*'>All my hours</option>" + workOptions(work.teams);
+  const joined = joinedOrganization;
+  if (location.hash === "#work" || joined) {
+    history.replaceState({}, "", location.pathname + location.search);
+    $("workOpen").click();
+    if (joined && work.teams.some(t=>t.id === joined)) {
+      joinedOrganization = "";
+      $("workTarget").value = $("workTo").value = joined;
+      if (work.active === joined) $("workFrom").value = "";
+      resetMove();
+      $("workMsg").textContent = "You joined " + $("workTarget").selectedOptions[0].text + ". Choose a start date below if you need to move earlier hours.";
+      $("workHistory").open = true;
+    }
+  }
+}
+$("workFilter").onchange = () => {
+  ws.workFilter = $("workFilter").value === "*" ? null : $("workFilter").value;
+  ws.personal = null; ws.annualKey = ""; ws.annual = null;
+  personalView.clear(true); wsRender(); wsLoadPage();
+};
+let workRevision = "";
+function resetMove() {
+  workRevision = "";
+  $("workReview").textContent = "Review move";
+  $("workMsg").textContent = "";
+  const source = ws.me.work.teams.find(t => t.id === $("workFrom").value);
+  $("workLeave").disabled = !source || source.role.split(",").includes("owner");
+  $("workLeaveHint").hidden = !source || !$("workLeave").disabled;
+  if ($("workLeave").disabled) $("workLeave").checked = false;
+}
+$("workMove").oninput = resetMove;
+$("workOpen").onclick = () => {
+  const {teams,active} = ws.me.work;
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  for (const id of ["workTarget","workFrom","workTo"]) $(id).innerHTML = workOptions(teams);
+  $("workTarget").value = $("workFrom").value = active;
+  $("workTo").value = teams.find(t=>t.id !== active)?.id || "";
+  $("workDate").max = $("workDate").value = new Date().toLocaleDateString("sv-SE");
+  $("workZone").textContent = "From midnight in " + zone + ".";
+  $("workLeave").checked = false;
+  $("workHistory").open = false;
+  resetMove(); wsOpenDialog("dlgWork",$("workOpen"));
+};
+async function changeWork(body) {
+  $("workReview").disabled = $("workSwitch").disabled = true;
+  try {
+    const response = await api("/api/work",{method:"POST",body:JSON.stringify(body)});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || "Could not change teams.");
+    if (body.action !== "preview") { location.reload(); return; }
+    workRevision = data.revision;
+    const next = ws.me.work.teams.find(team => team.id === data.active)?.name || "Personal";
+    $("workMsg").textContent = "Move " + wsModel.duration(data.minutes) + " of synced time from " + $("workFrom").selectedOptions[0].text + " to " + $("workTo").selectedOptions[0].text + " starting " + body.date + (body.leave ? " and leave the previous team?" : " and keep current memberships?") + " Active afterward: " + next + ".";
+    $("workReview").textContent = "Confirm move";
+  } catch (e) { resetMove(); $("workMsg").textContent = e.message; }
+  finally { $("workReview").disabled = $("workSwitch").disabled = false; }
+}
+$("workSwitch").onclick = () => changeWork({action:"switch",to:$("workTarget").value,expected:ws.me.work.active});
+$("workMove").onsubmit = event => {
+  event.preventDefault();
+  changeWork({action:workRevision ? "apply" : "preview",revision:workRevision,from:$("workFrom").value,to:$("workTo").value,
+    date:$("workDate").value,zone:Intl.DateTimeFormat().resolvedOptions().timeZone,leave:$("workLeave").checked});
+};
+
 function wsLoadPage() {
   if (ws.page === "stats") return wsLoadYear();
   if (wsIsTeam()) return wsLoadOverview(false);
   return personalView.load({
     key: ws.me.user.id + ":" + ws.period, period: ws.period, label: ws.me.user.email,
-    hoursUrl: "/api/hours?period=" + ws.period, editUrl: "/api/manual-session"
+    hoursUrl: "/api/hours?period=" + ws.period + workQuery("&"), editUrl: "/api/manual-session" + workQuery("?")
   });
 }
 async function wsLoadYear(force) {
@@ -180,7 +263,7 @@ async function wsLoadYear(force) {
     const loaded = await Promise.allSettled(Array.from({ length: 3 }, async () => {
       while (next < months.length && version === ws.annualVersion) {
         const period = months[next++];
-        const response = await api(team ? "/api/team/overview?organizationId=" + encodeURIComponent(organization) + "&period=" + period : "/api/hours?period=" + period);
+        const response = await api(team ? "/api/team/overview?organizationId=" + encodeURIComponent(organization) + "&period=" + period : "/api/hours?period=" + period + workQuery("&"));
         if (!response.ok) throw new Error("Could not load year");
         results.push(await response.json());
       }
@@ -256,7 +339,7 @@ async function wsLoadPolicy() {
 // ---- URL state ----
 function wsSyncUrl() {
   const url = new URL(location.href);
-  if (wsIsTeam()) url.searchParams.set("team", orgId); else url.searchParams.delete("team");
+  if (wsIsTeam()) url.searchParams.set("team", orgId); else if (ws.me.work?.teams.length && !orgId) url.searchParams.set("team","@mine"); else url.searchParams.delete("team");
   url.searchParams.set("view", ws.page);
   url.searchParams.set("month", ws.period);
   if (ws.page === "stats") url.searchParams.set("year", ws.year); else url.searchParams.delete("year");
@@ -374,7 +457,10 @@ function wsTeamHtml() {
     "<button type='button' data-action='invite' data-key='invite'>+ Invite member</button></div>";
   if (!ws.overview) return head + wsState("Loading team timesheets…", ws.overviewError, "reload");
   const stale = ws.overviewError ? "<p class='ws-feedback err' role='status'>" + wsEsc(ws.overviewError) + "</p>" : "";
-  return head + stale +
+  const archive = ws.overview.former?.length ? "<details><summary>Former members</summary>" +
+    ws.overview.former.map(m => "<p><a download='timesheet.csv' href='/api/team/preview?organizationId=" + encodeURIComponent(orgId) +
+      "&amp;userId=" + encodeURIComponent(m.id) + "&amp;period=" + ws.period + "'>" + wsEsc(m.name || m.email) + " &middot; " + wsEsc(ws.period) + " CSV</a></p>").join("") + "</details>" : "";
+  return head + stale + archive +
     "<div class='ws-toolbar'><div class='ws-toolbar-left'>" + wsMonthSelect() + (ws.me.tzav8Enabled && wsPrimaryMembership(ws.me.orgs)?.organizationId === orgId ? dutyButton : "") +
     "<input type='search' class='ws-search' data-role='search' placeholder='Find a member' aria-label='Find a member' value='" + wsEsc(ws.query) + "' /></div>" +
     "<div class='ws-team-actions'><button type='button' data-action='toggle-all' id='wsViewAll' hidden>Collapse details</button>" +
@@ -693,7 +779,7 @@ function wsOpenDay(userId, date, opener) {
   } else if (!ws.personal || ws.personal.period !== date.slice(0, 7)) {
     const period = date.slice(0, 7);
     personalView.load({ key: ws.me.user.id + ":" + period, period, label: ws.me.user.email,
-      hoursUrl: "/api/hours?period=" + period, editUrl: "/api/manual-session" });
+      hoursUrl: "/api/hours?period=" + period + workQuery("&"), editUrl: "/api/manual-session" + workQuery("?") });
   }
   wsRefreshDay(true);
   wsOpenDialog("dlgDay", opener);
@@ -1006,7 +1092,7 @@ async function wsOpenPreview(userId, opener) {
   wsOpenDialog("dlgPreview", opener);
   const url = userId
     ? "/api/team/preview?organizationId=" + encodeURIComponent(orgId) + "&userId=" + encodeURIComponent(userId) + "&period=" + ws.period
-    : "/preview?period=" + ws.period;
+    : "/preview?period=" + ws.period + workQuery("&");
   let html;
   try {
     const response = await api(url);
@@ -1473,7 +1559,7 @@ async function startWorkspace(me, selectedTeam) {
   let rememberedTeam = "";
   try { rememberedTeam = localStorage.getItem(storageKey) || ""; } catch {}
   const requestedTeam = selectedTeam || params.get("team") || rememberedTeam;
-  const membership = memberships.find((item) => item.organizationId === requestedTeam) || wsPrimaryMembership(me.orgs || []);
+  const membership = requestedTeam === "@mine" && me.work?.teams.length ? null : memberships.find((item) => item.organizationId === requestedTeam) || wsPrimaryMembership(me.orgs || []);
   if (membership) {
     orgId = membership.organizationId; orgName = membership.name || ""; orgRole = membership.role || ""; orgPlanKey = membership.plan || "";
     orgCap = membership.cap || 0; memberCount = membership.memberCount || 1;
@@ -1484,7 +1570,7 @@ async function startWorkspace(me, selectedTeam) {
       ws.mode = "worker"; emailMode = "member"; canEditTimes = me.editPermission === "full";
     }
   } else {
-    ws.mode = "personal"; emailMode = "solo"; canEditTimes = true;
+    ws.mode = me.work?.teams.length ? "worker" : "personal"; emailMode = me.work?.teams.length ? "member" : "solo"; canEditTimes = true;
   }
   try {
     if (wsIsTeam()) localStorage.setItem(storageKey, orgId); else localStorage.removeItem(storageKey);
@@ -1501,11 +1587,14 @@ async function startWorkspace(me, selectedTeam) {
   ws.pending = []; ws.policy = undefined; ws.memberData = null; ws.memberKey = "";
   personalView.clear(true); memberView.clear(true);
   $("wsName").textContent = ws.mode === "personal" ? "Personal account" : orgName;
-  const switchable = memberships.length > 1;
+  const mine = me.work?.teams.length && memberships.some(m=>isManagerRoleC(m.role));
+  const switchable = memberships.length > 1 || !!mine;
   wsShow("wsName", !switchable); wsShow("wsTeamSwitch", switchable);
   $("wsTeam").innerHTML = memberships.map((item) => "<option value='" + wsEsc(item.organizationId) + "'>" +
     wsEsc(item.name) + " · " + (wsRoleTag(item.role) || "Worker") + "</option>").join("");
-  $("wsTeam").value = orgId;
+  if (mine) $("wsTeam").innerHTML += "<option value='@mine'>My hours</option>";
+  $("wsTeam").value = orgId || "@mine";
+
   $("wsSettings").setAttribute("aria-label", "Settings");
   $("settingsTeamTab").hidden = !(wsIsTeam() && isManagerRoleC(orgRole));
   wsShow("settingsTeamTab", !$("settingsTeamTab").hidden);
@@ -1517,6 +1606,7 @@ async function startWorkspace(me, selectedTeam) {
     operatorCard.classList.toggle("hidden", !me.operator);
   }
   $("workspace").classList.remove("hidden");
+  if (me.work) showWork(me);
   wsSyncUrl();
   wsRender();
   if (wsIsTeam()) { wsLoadPending(); wsLoadPolicy(); }

@@ -1,17 +1,57 @@
 import { orgPlan } from "./plans.js";
-import { getPrimaryMembership, normalizeMembershipDate } from "./memberships.js";
+import { getPrimaryMembership } from "./memberships.js";
 import type { Env } from "./types";
 
-export type SessionScope = { kind: "personal" } | { kind: "team"; since: string };
+export type SessionScope = { kind: "personal" } | { kind: "team"; since: string; windows?: WorkWindow[] };
 
-export function membershipSessionScope(member: { plan: string; role: string; createdAt: string | number }): SessionScope {
-  if (member.plan === "single" && member.role.split(",").includes("owner")) return { kind: "personal" };
-  try { return { kind: "team", since: normalizeMembershipDate(member.createdAt) }; }
-  catch { return { kind: "team", since: "9999-12-31T23:59:59.999Z" }; }
+export type Change = { at_ms: number; org: string | null; initial: number };
+type WorkWindow = { from: number; to: number; initial: boolean; carryUntil?: number };
+
+export async function changesFor(env: Env, userId: string) {
+  return (await env.DB.prepare("SELECT at_ms,org,initial FROM work_change WHERE user_id=? ORDER BY at_ms")
+    .bind(userId).all<Change>()).results;
 }
 
-export function sessionInScope(startUtc: string, scope: SessionScope): boolean {
-  return scope.kind === "personal" || Date.parse(startUtc) >= Date.parse(scope.since);
+export function workScope(changes: Change[], org: string | null): SessionScope {
+  const windows: WorkWindow[] = [];
+  if (!org) windows.push({from: 0, to: changes[0]?.at_ms ?? Infinity, initial: false});
+  changes.forEach((change, i) => {
+    if (change.org !== org) return;
+    const previous = windows.at(-1);
+    const to = changes[i+1]?.at_ms ?? Infinity;
+    if (previous && previous.to === change.at_ms) previous.to = to;
+    else windows.push({from:change.at_ms, to, initial:!!change.initial});
+  });
+  // First enrollment never shares a recording already in progress. Keep that
+  // recording with its previous owner until the next explicit switch.
+  const initial = changes.findIndex(c => c.initial === 1);
+  if (initial >= 0) {
+    const prior = windows.find(w => w.to === changes[initial].at_ms);
+    if (prior) prior.carryUntil = changes[initial + 1]?.at_ms ?? Infinity;
+  }
+  const since = new Date(windows[0]?.from ?? 253402300799999).toISOString();
+  if (windows.length === 1 && windows[0].initial && windows[0].to === Infinity) return {kind:"team", since};
+  return {kind:"team", since, windows};
+}
+
+export function sessionInScope(start: string, scope: SessionScope, end = start): boolean {
+  if (scope.kind === "personal") return true;
+  const a = Date.parse(start), b = Date.parse(end);
+  return scope.windows ? scope.windows.some(w => a >= w.from && a < w.to && b <= w.to)
+    : a >= Date.parse(scope.since);
+}
+
+export function scopedRows<T extends {start_utc:string; end_utc:string}>(rows: T[], scope: SessionScope): T[] {
+  if (scope.kind === "personal") return rows;
+  const windows = scope.windows;
+  if (!windows) return rows.filter(row => sessionInScope(row.start_utc, scope));
+  return rows.flatMap(row => {
+    const a = Date.parse(row.start_utc), b = Date.parse(row.end_utc);
+    return windows.flatMap(w => {
+      if (b <= w.from || a >= w.to || (w.initial && a < w.from)) return [];
+      return [{...row, start_utc: new Date(Math.max(a,w.from)).toISOString(), end_utc: new Date(Math.min(b,w.carryUntil ?? w.to)).toISOString()}];
+    });
+  });
 }
 
 export async function getTeamSessionScope(env: Env, userId: string, organizationId: string): Promise<SessionScope | null> {
@@ -19,10 +59,13 @@ export async function getTeamSessionScope(env: Env, userId: string, organization
     FROM member m JOIN organization o ON o.id = m.organizationId
     WHERE m.userId = ? AND m.organizationId = ?`)
     .bind(userId, organizationId).first<{ role: string; createdAt: string | number; metadata: string | null }>();
-  return member ? membershipSessionScope({ ...member, plan: orgPlan(member.metadata) }) : null;
+  if (!member) return null;
+  if (member.metadata && orgPlan(member.metadata) === "single" && member.role.split(",").includes("owner")) return {kind:"personal"};
+  return workScope(await changesFor(env,userId), organizationId);
 }
 
 export async function getEffectiveSessionScope(env: Env, userId: string): Promise<SessionScope> {
   const member = await getPrimaryMembership(env, userId);
-  return member ? membershipSessionScope(member) : { kind: "personal" };
+  if (!member) return {kind:"personal"};
+  return await getTeamSessionScope(env,userId,member.organizationId) ?? workScope([],member.organizationId);
 }

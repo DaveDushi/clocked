@@ -2,8 +2,7 @@ import { teamDutyEnabled } from "./worker-permissions.js";
 import type { DutyDocument } from "./tzav8-documents.js";
 import { dutyDates, type DutyRange } from "./tzav8.js";
 import { trackingStatus, type TrackingStatus } from "./tracking.js";
-import { orgPlan } from "./plans.js";
-import { membershipSessionScope, sessionInScope } from "./team-scope.js";
+import { workScope, scopedRows, type Change } from "./team-scope.js";
 import { breakStats, teamBreakStats, type BreakStats } from "./break-stats.js";
 import { getTeamDelivery } from "./delivery.js";
 import { buildAndSendTeamReport } from "./email.js";
@@ -88,15 +87,24 @@ export async function buildTeamOverview(
        WHERE m.organizationId = ? AND d.end >= ? AND d.start <= ?`,
   ).bind(organizationId, start.toISOString().slice(0, 10), end.toISOString().slice(0, 10))
     .all<DutyDocument & { user_id: string }>()).results : [];
-  const scopes = new Map((members.results ?? []).map((member) =>
-    [member.id, membershipSessionScope({ ...member, plan: orgPlan(member.metadata) })] as const));
+  const changes = await env.DB.prepare(
+    "SELECT c.* FROM work_change c JOIN member m ON m.userId=c.user_id WHERE m.organizationId=? ORDER BY c.at_ms"
+  ).bind(organizationId).all<Change & {user_id:string}>();
+  const byUser = new Map<string, Change[]>();
+  for (const change of changes.results) {
+    const list = byUser.get(change.user_id) ?? [];
+    list.push(change);
+    byUser.set(change.user_id,list);
+  }
+  const scopes = new Map(members.results.map(member =>
+    [member.id, workScope(byUser.get(member.id) ?? [], organizationId)] as const));
   const rowsByUser = new Map<string, SessionRow[]>();
   for (const row of sessions.results ?? []) {
     if (!row.user_id) continue;
     const scope = scopes.get(row.user_id);
-    if (!scope || !sessionInScope(row.start_utc, scope)) continue;
+    if (!scope) continue;
     const rows = rowsByUser.get(row.user_id) ?? [];
-    rows.push(row);
+    rows.push(...scopedRows([row], scope));
     rowsByUser.set(row.user_id, rows);
   }
 

@@ -1,4 +1,4 @@
-import { sessionInScope, type SessionScope } from "./team-scope.js";
+import { scopedRows, type SessionScope } from "./team-scope.js";
 import type { Env } from "./types";
 import { DEFAULT_TIME_POLICY, getTimePolicy, type TimePolicy } from "./time-policy.js";
 import { projectTotalsForPeriod } from "./activity.js";
@@ -492,7 +492,7 @@ export async function buildTimesheet({
     .all<SessionRow>();
 
   const { report, sessions, recordedDays, spanByDate } =
-    summarizeMonth((res.results ?? []).filter((row) => sessionInScope(row.start_utc, scope)), period, timezone, now, policy);
+    summarizeMonth(scopedRows(res.results ?? [], scope), period, timezone, now, policy);
   if (scope.kind === "team") {
     const joined = localYMD(new Date(scope.since), timezone);
     const date = `${joined.y}-${String(joined.m).padStart(2, "0")}-${String(joined.d).padStart(2, "0")}`;

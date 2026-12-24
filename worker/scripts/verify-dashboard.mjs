@@ -255,6 +255,16 @@ try {
     const settings = await (await api("supervisor", `/api/team/settings?organizationId=${team}`)).json();
     assert.deepEqual(settings.recipients, [recipient]);
     assert.equal((await api("supervisor", `/api/team/settings?organizationId=${team}`, settings)).status, 200);
+    const before = await (await api("supervisor", "/api/team/hours?organizationId=" + team + "&userId=" + worker + "&period=2026-09")).json();
+    assert.equal(before.totalMinutes, 0, "membership alone must not share another team's hours");
+    if (!cookies[worker]) await login(worker, worker + "@example.test");
+    const move = {from:"team", to:team, date:"2026-09-01", zone:"UTC", leave:false};
+    const preview = await (await api(worker, "/api/work", {...move, action:"preview"})).json();
+    assert.ok(preview.minutes > 0);
+    const applied = await api(worker, "/api/work", {...move, action:"apply",revision:preview.revision});
+    assert.equal(applied.status, 200, await applied.clone().text());
+    const old = await (await api("manager","/api/team/hours?organizationId=team&userId=" + worker + "&period=2026-09")).json();
+    assert.equal(old.totalMinutes,0);
     const hours = await (await api("supervisor", `/api/team/hours?organizationId=${team}&userId=${worker}&period=2026-09`)).json();
     const session = hours.sessions[0];
     const edited = await api("supervisor", `/api/team/manual-session?organizationId=${team}&userId=${worker}`, { id: session.id, date: session.date, start: "09:00", end: "10:00" }, "PATCH");

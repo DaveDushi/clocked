@@ -64,3 +64,15 @@ export async function getPrimaryMembership(env: Env, userId: string): Promise<Pr
   return { id: row.id, organizationId: row.organizationId, role: row.role, name: row.name,
     plan: orgPlan(row.metadata), createdAt: normalizeMembershipDate(row.createdAt) };
 }
+
+export async function getActiveMembership(env: Env, userId: string) {
+  const current = await env.DB.prepare("SELECT org FROM work_change WHERE user_id=? ORDER BY at_ms DESC LIMIT 1")
+    .bind(userId).first<{org:string|null}>();
+  if (!current) return getPrimaryMembership(env,userId);
+  if (!current.org) {
+    const legacy = await getPrimaryMembership(env,userId);
+    return legacy?.plan === "single" ? legacy : null;
+  }
+  return env.DB.prepare("SELECT m.id,m.organizationId,m.role,o.name FROM member m JOIN organization o ON o.id=m.organizationId WHERE m.userId=? AND m.organizationId=?")
+    .bind(userId,current.org).first<{id:string;organizationId:string;role:string;name:string}>();
+}

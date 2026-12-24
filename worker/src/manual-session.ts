@@ -80,9 +80,9 @@ export async function handleManualSession(
   if (req.method === "DELETE") {
     const id = typeof body.id === "string" ? body.id : "";
     if (!SESSION_ID.test(id)) return json({ error: "id required" }, 400);
-    const original = await env.DB.prepare("SELECT start_utc FROM sessions WHERE id = ? AND user_id = ? AND end_utc IS NOT NULL")
-      .bind(id, userId).first<{ start_utc: string }>();
-    if (!original || !sessionInScope(original.start_utc, scope)) return json({ error: "not found" }, 404);
+    const original = await env.DB.prepare("SELECT start_utc, end_utc FROM sessions WHERE id = ? AND user_id = ? AND end_utc IS NOT NULL")
+      .bind(id, userId).first<{ start_utc: string; end_utc: string }>();
+    if (!original || !sessionInScope(original.start_utc, scope, original.end_utc)) return json({ error: "not found" }, 404);
     // Any owned closed session — managers use this to drop bad desktop clockings.
     const res = await env.DB.prepare(
       `DELETE FROM sessions WHERE id = ? AND user_id = ? AND end_utc IS NOT NULL`,
@@ -109,7 +109,7 @@ export async function handleManualSession(
     const dayTimezone = await timezoneForLocalDate(env, userId, entry.date, timezone);
     const bounds = entryBounds(entry, dayTimezone);
     if (typeof bounds === "string") return json({ error: bounds }, 400);
-    if (!sessionInScope(bounds.start.toISOString(), scope)) return json({ error: "session predates team membership" }, 403);
+    if (!sessionInScope(bounds.start.toISOString(), scope, bounds.end.toISOString())) return json({ error: "Time must fall entirely within the selected work period." }, 403);
     await env.DB.prepare(
       `INSERT INTO sessions (id, start_utc, end_utc, start_reason, end_reason, timezone, user_id, edited_by)
        VALUES (?, ?, ?, 'manual', 'manual', ?, ?, ?)`,
@@ -125,16 +125,16 @@ export async function handleManualSession(
     const entry = parseEntry(body);
     if (!entry) return json({ error: "invalid date or time" }, 400);
     const original = await env.DB.prepare(
-      `SELECT id, timezone, replaces_id, start_utc FROM sessions WHERE id = ? AND user_id = ? AND end_utc IS NOT NULL`,
+      `SELECT id, timezone, replaces_id, start_utc, end_utc FROM sessions WHERE id = ? AND user_id = ? AND end_utc IS NOT NULL`,
     )
       .bind(id, userId)
-      .first<{ id: string; timezone: string | null; replaces_id: string | null; start_utc: string }>();
-    if (!original || !sessionInScope(original.start_utc, scope)) return json({ error: "not found" }, 404);
+      .first<{ id: string; timezone: string | null; replaces_id: string | null; start_utc: string; end_utc: string }>();
+    if (!original || !sessionInScope(original.start_utc, scope, original.end_utc)) return json({ error: "not found" }, 404);
     // Keep the timezone the session is shown in, so the edited times mean what the form showed.
     const sessionTimezone = validTimezoneOr(original.timezone, timezone);
     const bounds = entryBounds(entry, sessionTimezone);
     if (typeof bounds === "string") return json({ error: bounds }, 400);
-    if (!sessionInScope(bounds.start.toISOString(), scope)) return json({ error: "session predates team membership" }, 403);
+    if (!sessionInScope(bounds.start.toISOString(), scope, bounds.end.toISOString())) return json({ error: "Time must fall entirely within the selected work period." }, 403);
     const replacement = crypto.randomUUID();
     await env.DB.batch([
       env.DB.prepare(`DELETE FROM sessions WHERE id = ? AND user_id = ?`).bind(id, userId),

@@ -674,7 +674,7 @@ ${WORKSPACE_STYLE}
       <div id="teamInvitationDetails" class="hidden">
         <h3>Join <span id="teamInvitationName"></span>?</h3>
         <p>Your role will be <b id="teamInvitationRole"></b>.</p>
-        <p class="hint">Team managers can view, edit, and email reports of sessions that start after you join. Earlier sessions stay private. The team's timesheet delivery and working-hours policies will apply while this is your active team.</p>
+        <p class="hint">Joining keeps your other memberships. Earlier sessions stay private unless you move them. Managers can view, edit and email only hours assigned to this team. Choose Working for after joining to switch now or move earlier hours.</p>
         <button id="acceptTeamInvitation" type="button">Accept invitation</button>
       </div>
       <div id="invitationMsg" class="msg" role="status"></div>
@@ -1065,6 +1065,7 @@ function isManagerRoleC(role) {
 }
 function roleLabel(role) { return isManagerRoleC(role) ? "Manager" : "Worker"; }
 
+let invitedOrganization = "", joinedOrganization = "";
 async function acceptPendingInvite(acceptTeam = false) {
   const params = new URLSearchParams(location.search);
   const individual = params.get("individualInvitation");
@@ -1085,6 +1086,7 @@ async function acceptPendingInvite(acceptTeam = false) {
         return false;
       }
       $("teamInvitationName").textContent = invitation.organizationName;
+      invitedOrganization = invitation.organizationId || "";
       $("teamInvitationRole").textContent = roleLabel(invitation.role);
       $("teamInvitationDetails").classList.remove("hidden");
       $("retryInvitation").classList.add("hidden");
@@ -1103,6 +1105,7 @@ async function acceptPendingInvite(acceptTeam = false) {
     return false;
   }
   const url = new URL(location.href);
+  if (!individual) joinedOrganization = invitedOrganization;
   url.searchParams.delete(individual ? "individualInvitation" : "invitation");
   history.replaceState({}, "", url.pathname + url.search);
   return acceptPendingInvite();

@@ -21,6 +21,31 @@ export const WORKSPACE_MARKUP = /* html */ `
     <button type="button" data-page="timesheets">Timesheets</button>
     <button type="button" data-page="stats">Stats</button>
   </nav>
+  <div id="workBar" class="ws-toolbar hidden">
+    <button id="workOpen" type="button" aria-haspopup="dialog">Working for</button>
+    <label id="workFilterLabel">Show hours <select id="workFilter"></select></label>
+  </div>
+  <dialog id="dlgWork" aria-labelledby="workTitle">
+    <div class="ws-dialog">
+      <div class="ws-dialog-head"><h2 id="workTitle">Working for</h2><button type="button" data-close aria-label="Close">&times;</button></div>
+      <label for="workTarget">Active on all devices</label><select id="workTarget"></select>
+      <p class="sub">Switching now keeps your past hours and memberships. If you're clocked in, time from this moment goes to the new team.</p>
+      <div class="ws-actions-row"><button type="button" class="primary" id="workSwitch">Switch now</button></div>
+      <details id="workHistory"><summary>Move past hours or leave a team</summary>
+        <form id="workMove">
+          <label for="workFrom">From</label><select id="workFrom"></select>
+          <label for="workTo">To</label><select id="workTo"></select>
+          <label for="workDate">First day with the new team</label><input id="workDate" type="date" required>
+          <p class="sub" id="workZone"></p>
+          <label><input style="width:auto" type="checkbox" id="workLeave"> Leave the previous team after its last day</label>
+          <p id="workLeaveHint" class="sub" hidden>Transfer ownership before leaving this team. You can still move hours.</p>
+          <p class="sub">Only hours for the selected source from this date onward move. Earlier records stay with the previous team. Emails already delivered cannot be recalled.</p>
+          <div class="ws-actions-row"><button type="submit" id="workReview">Review move</button></div>
+        </form>
+      </details>
+      <div class="ws-feedback" id="workMsg" role="status"></div>
+    </div>
+  </dialog>
   <main id="wsMain" class="ws-main" tabindex="-1"></main>
 
   <dialog id="dlgDuty" aria-labelledby="dlgDutyTitle">

@@ -95,6 +95,13 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-title { display:flex; align-items:center; justify-content:space-between; gap:15px; margin-bottom:26px; }
   .ws-title .count { font-size:13px; color:var(--wsmuted); margin-left:10px; font-weight:400; letter-spacing:0; }
   .ws-title p { margin-top:5px; font-size:12px; color:var(--wsmuted); }
+  #workBar { padding:14px 22px; margin:0; border-bottom:1px solid var(--border); }
+  #workBar.hidden, #workFilterLabel[hidden] { display:none; }
+  #workBar button, #workBar select { max-width:100%; white-space:normal; overflow-wrap:anywhere; }
+  #workBar label { display:flex; align-items:center; gap:10px; flex-wrap:wrap; max-width:100%; }
+  #workHistory { border-top:1px solid var(--border); margin-top:18px; padding-top:16px; }
+  #workHistory summary { cursor:pointer; font-weight:500; }
+  #dlgWork .sub, #workMove label { margin-top:12px; line-height:1.5; }
   .ws-toolbar { display:flex; justify-content:space-between; align-items:center; gap:14px; margin-bottom:16px; flex-wrap:wrap; }
   .ws-toolbar-left, .ws-team-actions { display:flex; align-items:center; gap:12px; flex-wrap:wrap; }
   .ws-month { width:auto; max-width:100%; font:12px var(--mono) !important; padding:9px 10px !important; }
