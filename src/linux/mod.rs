@@ -469,6 +469,7 @@ callback!(on_pause, |app: &mut AppState| {
 });
 callback!(on_work, |app: &mut AppState| {
     app.open_timesheet(true);
+    Vec::new()
 });
 callback!(on_timesheet, |app: &mut AppState| {
     app.open_timesheet(false);
