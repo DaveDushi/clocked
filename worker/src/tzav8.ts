@@ -33,9 +33,18 @@ export async function dutyDetails(env: Env, userId: string) {
   }));
 }
 
+async function dutyWeekdays(env: Env, userId: string) {
+  const { schedule } = await effectiveWorkingHours(env, userId);
+  return schedule?.mode === "scheduled" ? schedule.days.join("") : "12345";
+}
+
 export async function handleDuty(req: Request, env: Env, userId: string) {
   if (!await dutyEnabled(env, userId)) return Response.json({ error: "Tzav 8 is disabled." }, { status: 403 });
-  if (req.method === "GET") return Response.json(await dutyDetails(env, userId), { headers: { "Cache-Control": "no-store" } });
+  if (req.method === "GET") {
+    const ranges = await dutyDetails(env, userId);
+    const data = new URL(req.url).searchParams.has("editor") ? { ranges, weekdays: await dutyWeekdays(env, userId) } : ranges;
+    return Response.json(data, { headers: { "Cache-Control": "no-store" } });
+  }
   if (req.method !== "POST" && req.method !== "DELETE") return new Response(null, { status: 405 });
   const body = await req.json<{ start?: unknown; end?: unknown }>().catch(() => null);
   const start = body?.start, end = body?.end;
@@ -47,8 +56,7 @@ export async function handleDuty(req: Request, env: Env, userId: string) {
     await env.DB.prepare("DELETE FROM tzav8 WHERE user_id = ? AND start = ? AND end = ? AND membership_id IS ?").bind(userId, start, end, membershipId).run();
   } else {
     // Preserve the workweek even if the employee's schedule changes later.
-    const { schedule } = await effectiveWorkingHours(env, userId);
-    const weekdays = schedule?.mode === "scheduled" ? schedule.days.join("") : "12345";
+    const weekdays = await dutyWeekdays(env, userId);
     await env.DB.prepare("INSERT INTO tzav8 (user_id, start, end, weekdays, membership_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
       .bind(userId, start, end, weekdays, membershipId).run();
   }

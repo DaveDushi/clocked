@@ -324,15 +324,67 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-dialog > p, .ws-dialog .sub { font-size:12px; color:var(--wsmuted); margin:0 0 14px; }
   .ws-dialog form label, .ws-dialog .field-label { margin:14px 0 7px; }
   .ws-dialog form input:not([type=checkbox]), .ws-dialog form select { width:100%; }
-  .ws-duty-range { border-top:1px solid var(--line); margin-top:18px; }
-  .ws-duty-upload { display:grid; gap:8px; }
-  .ws-duty-upload button { justify-self:start; }
-  .ws-duty-upload label, .ws-duty-upload input { min-width:0; }
+  #dlgDuty .ws-dialog { width:520px; border-color:#383838; }
+  #dlgDuty [hidden] { display:none!important; }
+  #dlgDuty .ws-dialog-head { padding:22px 0 18px; }
+  #dlgDuty h2 { font-size:20px; letter-spacing:-.5px; }
+  #dutyFields { min-width:0; border:0; margin:0; padding:0; }
+  #dutyDates, #dutyHistory { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+  #dutyHistory { grid-template-columns:minmax(0,1fr) auto; gap:8px; }
+  #dutyDates label { margin:0; font-weight:500; font-size:13px; }
+  #dutyDates input, #dutyHistory select { height:42px; background-color:var(--bg); color-scheme:dark; border-color:#414141; }
+  #dutyDates input::-webkit-calendar-picker-indicator { filter:none; }
+  #dutyHistory select { padding-right:32px; }
+  #dutyDates input { margin-top:6px; display:block; }
+  #dutySummary, .duty-hint, .duty-share, #dutyFiles small { color:var(--wsmuted); font-size:12px; line-height:1.5; }
+  #dutySummary { margin:9px 0 19px; }
+  #dutySummary strong { color:var(--amber); font-weight:500; }
+  #dutyMsg { overflow-wrap:anywhere; }
+  #dlgDuty h3 { display:flex; gap:8px; align-items:baseline; font-size:15px; font-weight:600; margin:0 0 8px; }
+  #dlgDuty h3 span { font-size:12px; font-weight:400; color:var(--wsmuted); }
+  #dutyFiles { border-block:1px solid var(--border); }
+  #dlgDuty .duty-hint { display:flex; flex-wrap:wrap; justify-content:space-between; gap:5px; }
+  #dlgDuty .duty-hint a { color:var(--amber); }
+  .duty-label { display:flex; align-items:center; gap:3px; }
+  #dutyFiles .duty-info { width:30px; height:30px; min-height:30px; padding:0; margin:-4px 0; border:0; border-radius:50%; color:var(--wsmuted); cursor:help; }
+  #dutyFiles .duty-info:hover, #dutyFiles .duty-info:focus-visible, #dutyFiles .duty-info:has(+ .duty-tip:not([hidden])) { color:var(--amber); background:#30281c; }
+  .duty-tip { position:absolute; z-index:6; bottom:calc(100% - 5px); width:min(292px,100%); background:#292929; color:#f4f4f4; padding:12px 14px; border:1px solid #494949; border-radius:10px; box-shadow:0 6px 20px #0006; font-size:13px; font-weight:400; line-height:1.55; }
+  .duty-tip::after { content:""; position:absolute; left:var(--pointer); bottom:-6px; width:10px; height:10px; transform:translateX(-50%) rotate(45deg); background:inherit; border-right:inherit; border-bottom:inherit; }
+  .duty-tip.below { top:calc(100% - 5px); bottom:auto; }
+  .duty-tip.below::after { top:-6px; bottom:auto; transform:translateX(-50%) rotate(225deg); }
+  #dlgDuty .duty-footer { position:sticky; bottom:0; padding:10px 0; background:var(--panel); }
+  .duty-row, .duty-file, .duty-footer, .ws-duty-files > div { display:flex; align-items:center; gap:12px; justify-content:space-between; }
+  .duty-row { position:relative; padding:13px 0; font-size:14px; font-weight:500; }
+  .duty-row:not(:first-child) { border-top:1px solid var(--border); }
+  #dutyFiles small { display:block; margin-top:2px; font-weight:400; }
+  #dutyFiles button { flex-shrink:0; min-height:36px; }
+  .duty-file { font-size:13px; padding-bottom:8px; overflow-wrap:anywhere; }
+  .duty-file a, .ws-duty-files a { color:var(--amber); text-decoration:underline; text-underline-offset:3px; }
   .ws-duty-files { margin:14px 0; font-size:13px; overflow-wrap:anywhere; }
-  .ws-duty-files > div { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-top:8px; }
-  #dutyForm .ws-actions-row { margin:0 0 14px; }
-  #dutyForm label { flex:1 1 145px; min-width:0; }
-  #dutyRanges .ws-actions-row { align-items:center; justify-content:space-between; }
+  .ws-duty-files > div { margin-top:8px; }
+  #dlgDuty .duty-hint { margin:9px 0 17px; }
+  .duty-share { display:flex; gap:9px; align-items:flex-start; padding:12px; border-radius:8px; background:var(--bg); color:#c2c2c2; }
+  .duty-share svg { width:16px; flex:none; margin-top:1px; }
+  .duty-footer { margin-top:20px; justify-content:flex-end; }
+  #dutyRemove { margin-right:auto; color:var(--wsmuted); }
+  #dutyRemove:hover { color:var(--err); }
+  #dutySave { min-height:40px; padding-inline:20px; }
+  #dutyMsg:empty { display:none; }
+  @media(max-width:480px) {
+    #dlgDuty .ws-dialog-head { padding:14px 0 12px; }
+    #dutySummary { margin:7px 0 12px; }
+    #dlgDuty .duty-hint { margin:7px 0 12px; }
+    #dlgDuty .duty-footer { margin-top:12px; }
+    #dlgDuty .duty-share { padding:9px; }
+    #dutyDates { gap:8px; }
+    #dutyDates input, #dutyHistory select { padding:6px; font-size:13px; }
+    #dutyHistory { grid-template-columns:minmax(0,1fr) auto; }
+    #dutyHistory select { padding-right:26px; background-position:right 6px center; }
+    #dutyNew { padding:6px 8px; }
+    .duty-row { padding-block:8px; }
+    #dlgDuty .ws-dialog { padding-inline:16px; }
+    #dutyFiles button { min-height:40px; }
+  }
   .ws-actions-row { display:flex; justify-content:flex-end; gap:10px; margin-top:22px; flex-wrap:wrap; }
   .ws-actions-row.split { justify-content:space-between; }
   .ws-feedback { font-size:12px; margin-top:14px; min-height:0; }

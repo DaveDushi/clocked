@@ -388,70 +388,228 @@ function wsRender() {
 }
 
 // Team timesheets
-const dutyKinds = { notice: "Emergency service confirmation", completion: "Form 3010", other: "Other document" };
-function wsDutyFiles(files, owner = false) {
+const dutyKinds = { callup: "Call-up order", notice: "Emergency service confirmation", completion: "Form 3010", other: "Other document" };
+function wsDutyFiles(files) {
   if (!files?.length) return "";
   return "<div class='ws-duty-files'><strong>Payroll attachments</strong>" + files.map(file =>
     "<div><a href='/api/tzav8/document?id=" + encodeURIComponent(file.id) + "' download>" +
-    wsEsc(dutyKinds[file.kind]) + " / " + wsEsc(file.filename) + "</a>" +
-    (owner ? "<button type='button' class='text-button' data-action='delete-document' data-id='" + wsEsc(file.id) + "'>Delete</button>" : "") + "</div>"
+    wsEsc(dutyKinds[file.kind]) + " / " + wsEsc(file.filename) + "</a></div>"
   ).join("") + "</div>";
 }
-function wsDutyUpload(r) {
-  return wsDutyFiles(r.documents, true) +
-    "<form class='ws-duty-upload' data-start='" + r.start + "' data-end='" + r.end + "'>" +
-    "<label>Document type<select name='kind'>" + Object.entries(dutyKinds).map(([key, label]) =>
-      "<option value='" + key + "'>" + label + "</option>").join("") + "</select></label>" +
-    "<label>PDF, JPEG or PNG up to 5 MB<input type='file' name='file' accept='.pdf,.jpg,.jpeg,.png' required /></label>" +
-    "<small>Visible to your team managers and attached to matching timesheet emails, including scheduled emails. Check for sensitive details before uploading.</small>" +
-    "<button type='submit'>Upload document</button></form>";
-}
-$("dutyRanges").addEventListener("submit", event => {
-  event.preventDefault();
-  const form = event.target;
-  const file = form.elements.file.files[0];
-  if (!file || !file.size || file.size > 5 * 1024 * 1024) return wsFeedback("dutyMsg", "Choose a nonempty file up to 5 MB.", "err");
-  const query = new URLSearchParams({ start: form.dataset.start, end: form.dataset.end, kind: form.elements.kind.value, name: file.name });
-  wsDuty("POST", null, { query, file });
-});
-let dutyPending = false;
-async function wsDuty(method, range, documentChange) {
-  if (dutyPending) return;
-  dutyPending = true;
-  $("dutyForm").querySelector("button").disabled = true;
-  wsFeedback("dutyMsg", method === "GET" ? "Loading dates..." : "Saving...", "pending");
-  try {
-    if (documentChange) {
-      const change = await fetch("/api/tzav8/document?" + documentChange.query, {
-        method, body: documentChange.file, credentials: "same-origin",
-      });
-      if (!change.ok) throw new Error((await change.json()).error || "Could not update the document.");
+const dutyEditor = (() => {
+  const form = $("dutyForm"), fields = $("dutyFields"), picker = $("dutyPick");
+  const start = $("dutyStart"), end = $("dutyEnd"), period = $("dutyPeriod");
+  const hints = { callup: "Before service · <bdi>צו קריאה</bdi>", notice: "During service · <bdi>אישור שמ״פ חירום</bdi>", completion: "After release · <bdi>טופס 3010</bdi>", other: "" };
+  const instructions = {
+    callup: "Use the order your unit sent you. If you need another copy, contact your unit. This shows planned dates only.",
+    notice: "Sign in to the IDF reserves portal. Under My call-ups (<bdi>הזימונים שלי</bdi>), choose <bdi>אישור שמ״פ חירום</bdi> to download proof of active service.",
+    completion: "After release, select <bdi>טופס 3010</bdi> in the IDF reserves portal. Enter your actual service dates, then download the certificate.",
+    other: "Ask payroll which supporting document they need. Upload only the requested file. Clocked does not file a National Insurance claim.",
+  };
+  function help(key, label) {
+    const id = "duty-tip-" + key;
+    return "<button type='button' class='duty-info' aria-label='Help with " + label + "' aria-describedby='" + id + "'>" +
+      "<svg width='16' height='16' viewBox='0 0 20 20' fill='none' stroke='currentColor' stroke-width='1.6' stroke-linecap='round' aria-hidden='true'><circle cx='10' cy='10' r='8'/><path d='M10 9.5v4M10 6.4v.2'/></svg></button>" +
+      "<span class='duty-tip' role='tooltip' id='" + id + "' hidden>" + instructions[key] + "</span>";
+  }
+  let activeHelp = null;
+  function hideHelp() {
+    if (!activeHelp) return;
+    activeHelp.nextElementSibling.hidden = true;
+    activeHelp = null;
+  }
+  function showHelp(button) {
+    hideHelp();
+    activeHelp = button;
+    const tip = button.nextElementSibling;
+    tip.hidden = false;
+    const row = button.closest(".duty-row").getBoundingClientRect();
+    const icon = button.getBoundingClientRect();
+    const center = icon.left + icon.width / 2 - row.left;
+    const left = Math.max(0, Math.min(center - tip.offsetWidth / 2, row.width - tip.offsetWidth));
+    tip.style.left = left + "px";
+    tip.style.setProperty("--pointer", center - left + "px");
+    tip.classList.toggle("below", icon.top - tip.offsetHeight < form.getBoundingClientRect().top + form.parentElement.scrollTop);
+  }
+  $("dutyFiles").onpointerover = event => {
+    const button = event.target.closest(".duty-info");
+    if (button && event.pointerType === "mouse" && button !== activeHelp) showHelp(button);
+  };
+  $("dutyFiles").onpointerout = event => {
+    if (activeHelp && event.pointerType === "mouse" && !activeHelp.closest(".duty-row").contains(event.relatedTarget)) hideHelp();
+  };
+  $("dutyFiles").onfocusin = event => {
+    if (event.target.matches(".duty-info:focus-visible")) showHelp(event.target);
+  };
+  $("dutyFiles").onfocusout = hideHelp;
+  $("dlgDuty").onpointerdown = event => {
+    if (!event.target.closest(".duty-info, .duty-tip")) hideHelp();
+  };
+  $("dlgDuty").onkeydown = event => {
+    if (activeHelp && event.key === "Escape") { event.preventDefault(); event.stopPropagation(); hideHelp(); }
+  };
+  const dates = new Intl.DateTimeFormat("en-GB", { day:"numeric", month:"short", year:"numeric", timeZone:"UTC" });
+  let ranges = [], current = null, queued = [], kind, workweek = "", busy = false;
+  function message(text, style) {
+    wsFeedback("dutyMsg", text, style);
+    if (text && style !== "pending") $("dutyMsg").scrollIntoView({ block:"nearest" });
+  }
+  function summary() {
+    const days = current?.weekdays || workweek;
+    const from = current ? Date.parse(current.start) : start.valueAsNumber;
+    const to = current ? Date.parse(current.end) : end.valueAsNumber;
+    const length = 1 + (to - from) / 86400000;
+    const caption = $("dutySummary");
+    caption.textContent = "Only workdays are marked. Hours worked count separately.";
+    if (!(length > 0) || !days) return;
+    const first = new Date(from).getUTCDay();
+    let count = Math.floor(length / 7) * days.length;
+    for (let i = 0; i < length % 7; i++) {
+      if (days.includes(String((first + i) % 7 || 7))) count++;
     }
-    const response = await api("/api/tzav8", { method: documentChange ? "GET" : method, body: range ? JSON.stringify(range) : undefined });
+    caption.innerHTML = "<strong>" + count + (count === 1 ? " workday" : " workdays") + "</strong> in this period. Hours worked count separately.";
+  }
+  function files() {
+    hideHelp();
+    $("dutyFiles").innerHTML = Object.entries(dutyKinds).map(([key, label]) => {
+      const saved = (current?.documents || []).filter(d => d.kind === key);
+      const pending = queued.filter(d => d.kind === key);
+      const hint = hints[key];
+      return "<div class='duty-row'><div><div class='duty-label'>" + label + help(key, label) + "</div>" + (hint ? "<small>" + hint + "</small>" : "") +
+        "</div><button type='button' data-pick='" + key + "' aria-label='Add " + label + "'>+ Add</button></div>" +
+        saved.map(d => "<div class='duty-file'><a download href='/api/tzav8/document?id=" + encodeURIComponent(d.id) + "'>" + wsEsc(d.filename) +
+          "</a><button type='button' class='text-button' data-delete='" + wsEsc(d.id) + "'>Delete</button></div>").join("") +
+        pending.map(d => "<div class='duty-file'><span>" + wsEsc(d.file.name) +
+          "<small>Ready to upload</small></span><button type='button' class='text-button' data-drop='" + queued.indexOf(d) + "'>Remove</button></div>").join("");
+    }).join("");
+    $("dutySave").textContent = !current ? "Save period" : queued.length ? "Upload " + queued.length + (queued.length === 1 ? " file" : " files") : "Done";
+    $("dutyBack").hidden = !!current && !queued.length;
+    $("dutyRemove").hidden = !current || !!queued.length;
+    $("dutyNew").disabled = period.disabled = !!queued.length;
+  }
+  function show(range) {
+    current = range || null;
+    $("dutyHistory").hidden = !current;
+    $("dutyDates").hidden = !!current;
+    start.disabled = end.disabled = !!current;
+    start.value = end.value = end.min = "";
+    period.innerHTML = ranges.map((r, i) => "<option value='" + i + "'>" + dates.formatRange(new Date(r.start), new Date(r.end)) + "</option>").join("");
+    period.value = String(ranges.indexOf(current));
+    summary(); files();
+  }
+  async function request(path, options) {
+    const response = await fetch("/api/tzav8" + path, options);
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Could not update reserve duty.");
-    const labels = ["", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-    $("dutyRanges").innerHTML = result.map(r =>
-      "<section class='ws-duty-range'><div class='ws-actions-row'><span>" + wsEsc(r.start) + " to " + wsEsc(r.end) +
-      "<br><small>" + r.weekdays.split("").map(n => labels[n]).join(", ") + "</small></span><button type='button' class='text-button' data-action='remove-duty' data-start='" + wsEsc(r.start) +
-      "' data-end='" + wsEsc(r.end) + "'>Remove</button></div>" + wsDutyUpload(r) + "</section>").join("");
-    wsFeedback("dutyMsg", documentChange ? (method === "POST" ? "Document uploaded." : "Document deleted.") : method === "GET" ? "" : method === "POST" ? "Dates saved." : "Dates removed.", "ok");
-    if (method !== "GET") {
-      ws.annualKey = "";
-      if (wsIsTeam()) { ws.memberKey = ""; await wsLoadOverview(true); }
-      else await wsLoadPage();
+    return result;
+  }
+  async function run(task) {
+    if (busy) return;
+    busy = fields.disabled = true;
+    message("Please wait...", "pending");
+    let changed = false;
+    try {
+      const notice = await task(() => { changed = true; });
+      message(notice, "ok");
+    } catch (error) {
+      message((changed ? "Saved changes so far. " : "") + error.message, "err");
+    } finally {
+      busy = fields.disabled = false;
+      if (changed) {
+        ws.annualKey = "";
+        if (wsIsTeam()) { ws.memberKey = ""; wsLoadOverview(true); }
+        else wsLoadPage();
+      }
     }
-  } catch (error) { wsFeedback("dutyMsg", error.message, "err"); }
-  finally { dutyPending = false; $("dutyForm").querySelector("button").disabled = false; }
-}
-$("dutyStart").addEventListener("change", () => {
-  $("dutyEnd").min = $("dutyStart").value;
-  if ($("dutyEnd").value < $("dutyStart").value) $("dutyEnd").value = $("dutyStart").value;
-});
-$("dutyForm").addEventListener("submit", event => {
-  event.preventDefault();
-  wsDuty("POST", { start: $("dutyStart").value, end: $("dutyEnd").value });
-});
+  }
+  function mutate(method, range) {
+    return request("", { method, headers:{"content-type":"application/json"}, body:JSON.stringify({start:range.start,end:range.end}) });
+  }
+  start.onchange = () => {
+    end.min = start.value;
+    if (end.value < start.value) end.value = start.value;
+    summary();
+  };
+  end.onchange = summary;
+  period.onchange = () => { message(""); show(ranges[Number(period.value)]); };
+  $("dutyNew").onclick = () => { message(""); show(null); start.focus(); };
+  $("dutyBack").onclick = () => {
+    queued = []; message("");
+    if (ranges.length) show(current || ranges[0]); else wsCloseDialog("dlgDuty");
+  };
+  $("dutyRemove").onclick = () => {
+    if (!confirm("Delete this period and all its documents? Worked hours will stay on your timesheet.")) return;
+    run(async changed => {
+      ranges = await mutate("DELETE", current);
+      changed(); show(ranges[0]); return "Period deleted.";
+    });
+  };
+  $("dutyFiles").onclick = event => {
+    const button = event.target.closest("button");
+    if (!button) return;
+    const action = button.dataset;
+    if (button.classList?.contains("duty-info")) {
+      if (activeHelp === button && event.pointerType === "touch") hideHelp();
+      else showHelp(button);
+      return;
+    }
+    if (action.pick) { kind = action.pick; picker.value = ""; picker.click(); }
+    if (action.drop !== undefined) { queued.splice(Number(action.drop), 1); message(""); files(); }
+    if (action.delete && confirm("Delete this document from Clocked? Previously sent copies will remain with recipients.")) {
+      run(async changed => {
+        await request("/document?id=" + encodeURIComponent(action.delete), {method:"DELETE"});
+        changed(); current.documents = current.documents.filter(d => d.id !== action.delete);
+        files(); return "Document deleted.";
+      });
+    }
+  };
+  picker.onchange = () => {
+    const file = picker.files[0];
+    if (!file) return;
+    if (!/\.(pdf|png|jpe?g)$/i.test(file.name)) return message("Choose a PDF, JPG or PNG file.", "err");
+    if (!file.size || file.size > 5242880) return message("Choose a nonempty file up to 5 MB.", "err");
+    if (queued.some(d => d.kind === kind && d.file.name === file.name && d.file.size === file.size && d.file.lastModified === file.lastModified)) {
+      return message("This file is already ready to upload.", "err");
+    }
+    queued.push({ kind, file }); message(""); files();
+  };
+  form.onsubmit = event => {
+    event.preventDefault();
+    if (current && !queued.length) return wsCloseDialog("dlgDuty");
+    run(async changed => {
+      const uploading = queued.length;
+      if (!current) message("Saving dates...", "pending");
+      if (!current) {
+        const range = { start:start.value, end:end.value };
+        ranges = await mutate("POST", range);
+        const saved = ranges.find(r => r.start === range.start && r.end === range.end);
+        if (!saved) throw new Error("Could not find the saved period.");
+        changed(); show(saved);
+      }
+      while (queued.length) {
+        const { kind, file } = queued[0];
+        message("Uploading " + file.name + "...", "pending");
+        const query = new URLSearchParams({start:current.start,end:current.end,kind,name:file.name});
+        const { id } = await request("/document?" + query, {method:"POST",body:file});
+        changed(); current.documents.push({id, kind, filename:file.name}); queued.shift(); files();
+      }
+      return uploading ? "All files uploaded." : "Period saved.";
+    });
+  };
+  return opener => {
+    if (busy) { wsOpenDialog("dlgDuty", opener); return; }
+    queued = []; ranges = []; workweek = ""; show(null);
+    $("dlgDuty").querySelector(".ws-dialog").scrollTop = 0;
+    $("dutySharing").textContent = (ws.mode === "personal" ? "" : "Managers can download files. ") + "All timesheet recipients receive them with matching reports, including scheduled emails.";
+    wsOpenDialog("dlgDuty", opener);
+    run(async () => {
+      const data = await request("?editor=1");
+      ranges = data.ranges; workweek = data.weekdays;
+      show(ranges.find(r => r.start.slice(0,7) <= ws.period && r.end.slice(0,7) >= ws.period) || ranges[0]);
+      return "";
+    }).then(() => { if ($("dlgDuty").open) (current ? period : start).focus({preventScroll:true}); });
+  };
+})();
 function wsTeamHtml() {
   const head = "<div class='ws-title'><h1>Team<span class='count'>" + (ws.overview ? ws.overview.members.length + " member" + (ws.overview.members.length === 1 ? "" : "s") : "") + "</span></h1>" +
     "<button type='button' data-action='invite' data-key='invite'>+ Invite member</button></div>";
@@ -1495,19 +1653,7 @@ $("workspace").addEventListener("click", (event) => {
   else if (action === "edit-session") wsOpenEdit(el.dataset.id, el);
   else if (action === "add-session") wsOpenEdit("", el);
   else if (action === "work-gap") wsOpenEdit("", el, { start: el.dataset.start, end: el.dataset.end });
-  else if (action === "duty") {
-    $("dutyForm").reset();
-    $("dutyEnd").min = "";
-    $("dutyRanges").innerHTML = "";
-    wsOpenDialog("dlgDuty", el);
-    wsDuty("GET");
-  } else if (action === "delete-document") {
-    if (el.textContent === "Delete") el.textContent = "Confirm deletion";
-    else wsDuty("DELETE", null, { query: new URLSearchParams({ id: el.dataset.id }) });
-  } else if (action === "remove-duty") {
-    if (el.textContent === "Remove") el.textContent = "Delete dates and documents?";
-    else wsDuty("DELETE", { start: el.dataset.start, end: el.dataset.end });
-  }
+  else if (action === "duty") dutyEditor(el);
   else if (action === "add-day") wsOpenAddDay(el.dataset.user, el);
   else if (action === "remove-session") wsRemoveSession(el);
   else if (action === "settings-delivery") wsOpenSettings(el, "setDelivery");

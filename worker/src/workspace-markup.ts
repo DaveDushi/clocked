@@ -50,18 +50,31 @@ export const WORKSPACE_MARKUP = /* html */ `
 
   <dialog id="dlgDuty" aria-labelledby="dlgDutyTitle">
     <div class="ws-dialog">
-      <div class="ws-dialog-head"><h2 id="dlgDutyTitle">Tzav 8</h2><button type="button" class="text-button" data-close aria-label="Close">&times;</button></div>
-      <p class="sub">Mark your workdays on reserve duty, including both dates. Hours you work during duty still count separately.</p>
-      <p class="hint">Save the full service period, then add supporting documents below. You can upload proof of active emergency service now and Form 3010 after release.</p>
+      <div class="ws-dialog-head"><h2 id="dlgDutyTitle">Tzav 8 reserve duty</h2><button type="button" class="text-button" data-close aria-label="Close">&times;</button></div>
       <form id="dutyForm">
-        <div class="ws-actions-row">
-          <label>Start date<input type="date" id="dutyStart" required /></label>
-          <label>End date<input type="date" id="dutyEnd" required /></label>
-        </div>
-        <button type="submit" class="primary">Save dates</button>
+        <fieldset id="dutyFields">
+          <div id="dutyHistory" hidden>
+            <select id="dutyPeriod" aria-label="Saved duty period"></select>
+            <button type="button" id="dutyNew">+ New period</button>
+          </div>
+          <div id="dutyDates">
+            <label>Start date<input type="date" id="dutyStart" required /></label>
+            <label>End date<input type="date" id="dutyEnd" required /></label>
+          </div>
+          <p id="dutySummary"></p>
+          <h3>Documents <span>Optional</span></h3>
+          <div id="dutyFiles"></div>
+          <input type="file" hidden id="dutyPick" accept=".pdf,.jpg,.jpeg,.png" />
+          <p class="duty-hint">PDF, JPG or PNG &middot; Up to 5 MB each <a href="https://www.miluim.idf.il/" target="_blank" rel="noopener noreferrer">IDF reserves portal &#8599;</a></p>
+          <div class="duty-share"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.65" aria-hidden="true"><rect x="4" y="10" width="16" height="12" rx="3"/><path d="M7 10V7a5 5 0 0 1 10 0v3M12 15v3"/></svg><span id="dutySharing"></span></div>
+          <div class="duty-footer">
+            <button type="button" id="dutyRemove" class="text-button">Delete period</button>
+            <button type="button" id="dutyBack" class="text-button">Cancel</button>
+            <button class="primary" id="dutySave">Save period</button>
+          </div>
+        </fieldset>
       </form>
       <div id="dutyMsg" class="ws-feedback" role="status"></div>
-      <div id="dutyRanges"></div>
     </div>
   </dialog>
   <dialog id="dlgDay" aria-labelledby="dlgDayTitle"><div class="ws-dialog" id="dlgDayBody"></div></dialog>

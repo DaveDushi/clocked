@@ -63,7 +63,7 @@ export async function handleDocument(req: Request, env: Env, userId: string) {
   }
   if (req.method !== "POST") return error("Unsupported method.", 405);
   const start = params.get("start"), end = params.get("end"), kind = params.get("kind");
-  if (!start || !end || !kind || !["notice", "completion", "other"].includes(kind)) return error("Choose a range and document type.");
+  if (!start || !end || !kind || !["callup", "notice", "completion", "other"].includes(kind)) return error("Choose a range and document type.");
   const membership = await getPrimaryMembership(env, userId);
   const range = await env.DB.prepare("SELECT 1 FROM tzav8 WHERE user_id = ? AND start = ? AND end = ? AND membership_id IS ?")
     .bind(userId, start, end, membership?.id ?? null).first();
