@@ -1,5 +1,6 @@
 import { scopedRows, type SessionScope } from "./team-scope.js";
 import type { Env } from "./types";
+import { isManagerRole } from "./memberships.js";
 import { DEFAULT_TIME_POLICY, getTimePolicy, type TimePolicy } from "./time-policy.js";
 import { projectTotalsForPeriod } from "./activity.js";
 import { dutyEnabled } from "./worker-permissions.js";
@@ -82,6 +83,8 @@ export interface RecordedDay {
   paidLunchMinutes?: number;
   overtimeMinutes?: number;
   longBreakCount?: number;
+  /** Length of a session of 14 hours or more that touches this day and no manager has checked. */
+  longSessionMinutes?: number;
 }
 
 export interface HoursReport {
@@ -100,6 +103,7 @@ function splitSessions(
   rows: readonly SessionRow[],
   period: string,
   fallbackTz: string,
+  ownApprover: boolean,
 ): { grouped: Map<string, LocalDayIntervals>; sessions: SessionSegment[] } {
   const sessions: SessionSegment[] = [];
   const byDay = new Map<string, LocalDayIntervals>();
@@ -154,6 +158,7 @@ function splitSessions(
         sessionEndUtc: new Date(rawEnd).toISOString(),
         entry: row.edited_by == null ? null : row.replaces_id == null ? "added" : "edited",
         editor: row.edited_by == null ? null : row.edited_by === row.user_id ? "self" : "other",
+        checked: row.edited_by != null && (row.edited_by !== row.user_id || ownApprover),
       });
       segStart = segEnd;
     }
@@ -184,7 +189,7 @@ export async function timezoneForLocalDate(
   const hour = 60 * 60 * 1000;
   const res = await env.DB.prepare(
     `SELECT start_utc, timezone FROM sessions
-      WHERE user_id = ? AND timezone IS NOT NULL AND COALESCE(start_reason, '') != 'manual'
+      WHERE user_id = ? AND timezone IS NOT NULL AND (COALESCE(start_reason, '') != 'manual' OR replaces_id IS NOT NULL)
         AND start_utc >= ? AND start_utc < ?
       ORDER BY start_utc`,
   )
@@ -202,7 +207,13 @@ export async function timezoneForLocalDate(
       return tz;
     }
   }
-  return fallback;
+  // Nothing recorded that day: the zone their computer last used beats the delivery setting.
+  const latest = await env.DB.prepare(
+    `SELECT timezone FROM sessions
+      WHERE user_id = ? AND timezone IS NOT NULL AND (COALESCE(start_reason, '') != 'manual' OR replaces_id IS NOT NULL)
+      ORDER BY start_utc DESC LIMIT 1`,
+  ).bind(userId).first<{ timezone: string }>();
+  return validTimezoneOr(latest?.timezone, fallback);
 }
 
 export function validTimezoneOr(timezone: string | null | undefined, fallback: string): string {
@@ -241,6 +252,17 @@ export interface SessionSegment {
   entry: "added" | "edited" | null;
   /** Who entered it: the account owner, or someone else (a team manager). */
   editor: "self" | "other" | null;
+  /** Saved by someone who may approve these hours, so its length is not questioned again. */
+  checked: boolean;
+}
+
+/** A single session this long usually means recording got stuck, so someone should check it. */
+export const LONG_SESSION_MINUTES = 14 * 60;
+
+/** Full length of a suspiciously long session nobody has checked yet, or 0. */
+function longSessionMinutes(session: SessionSegment): number {
+  const minutes = Math.round((Date.parse(session.sessionEndUtc) - Date.parse(session.sessionStartUtc)) / 60_000);
+  return minutes >= LONG_SESSION_MINUTES && !session.checked ? minutes : 0;
 }
 
 export interface SessionRow {
@@ -282,6 +304,19 @@ export function formatHours(minutes: number): string {
 export function isWorkDay(date: string): boolean {
   const dow = new Date(`${date}T00:00:00Z`).getUTCDay(); // 0 = Sun … 6 = Sat
   return dow >= 1 && dow <= 5;
+}
+
+/** Weekdays without recorded time, which the CSV and email list as Vacation. */
+export function vacationDates(days: readonly DayHours[]): string[] {
+  return days.filter((day) => day.minutes === 0 && !day.tzav8 && !day.scheduledOff && isWorkDay(day.date))
+    .map((day) => day.date);
+}
+
+/** Monday of the week that contains `date`. */
+export function weekStart(date: string): string {
+  const day = new Date(date + "T00:00:00Z");
+  day.setUTCDate(day.getUTCDate() - (day.getUTCDay() + 6) % 7);
+  return day.toISOString().slice(0, 10);
 }
 
 /** First clock-in, last clock-out, worked minutes, and between-session breaks
@@ -349,13 +384,15 @@ export function summarizeMonth(
   timezone: string,
   now: Date = new Date(),
   policy: TimePolicy = DEFAULT_TIME_POLICY,
+  /** The account answers to nobody else for these hours: no team, or a manager of it. */
+  ownApprover = false,
 ): MonthSummary {
   // Collapse each local day to the union of its sessions. This preserves real
   // gaps while ensuring overlapping sessions from multiple devices count once.
   const spanByDate = new Map<string, DaySpan>();
   const labelByDate = new Map<string, string>();
   const recordedDays: RecordedDay[] = [];
-  const { grouped, sessions } = splitSessions(rows, period, timezone);
+  const { grouped, sessions } = splitSessions(rows, period, timezone, ownApprover);
   for (const { date, label, intervals } of grouped.values()) {
     const merged = mergeZonedTimeIntervals(intervals);
     if (merged.length === 0) continue;
@@ -407,6 +444,10 @@ export function summarizeMonth(
     });
   }
   recordedDays.sort((a, b) => a.date.localeCompare(b.date));
+  for (const day of recordedDays) {
+    const longest = Math.max(0, ...sessions.filter((s) => s.date === day.date).map(longSessionMinutes));
+    if (longest) day.longSessionMinutes = longest;
+  }
 
   if (policy.overtime.mode !== "disabled") {
     const totals = new Map<string, number>();
@@ -453,10 +494,12 @@ export function summarizeMonth(
   return { report, sessions, recordedDays, spanByDate };
 }
 
-function weekStart(date: string): string {
-  const day = new Date(date + "T00:00:00Z");
-  day.setUTCDate(day.getUTCDate() - (day.getUTCDay() + 6) % 7);
-  return day.toISOString().slice(0, 10);
+async function approvesOwnHours(env: Env, userId: string, organizationId: string | undefined, rows: readonly SessionRow[]): Promise<boolean> {
+  if (!rows.some((row) => row.edited_by === userId)) return false;
+  const memberships = await env.DB.prepare("SELECT organizationId, role FROM member WHERE userId = ?")
+    .bind(userId).all<{ organizationId: string; role: string }>();
+  const relevant = memberships.results.filter((member) => !organizationId || member.organizationId === organizationId);
+  return relevant.every((member) => isManagerRole(member.role));
 }
 
 /** Load one account's month once; all presentations share the same day accounting. */
@@ -492,7 +535,7 @@ export async function buildTimesheet({
     .all<SessionRow>();
 
   const { report, sessions, recordedDays, spanByDate } =
-    summarizeMonth(scopedRows(res.results ?? [], scope), period, timezone, now, policy);
+    summarizeMonth(scopedRows(res.results ?? [], scope), period, timezone, now, policy, await approvesOwnHours(env, userId, organizationId, res.results ?? []));
   if (scope.kind === "team") {
     const joined = localYMD(new Date(scope.since), timezone);
     const date = `${joined.y}-${String(joined.m).padStart(2, "0")}-${String(joined.d).padStart(2, "0")}`;

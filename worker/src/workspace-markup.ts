@@ -18,13 +18,15 @@ export const WORKSPACE_MARKUP = /* html */ `
     </div>
   </header>
   <nav class="ws-nav" aria-label="Workspace pages">
-    <button type="button" data-page="timesheets">Timesheets</button>
+    <button type="button" id="wsGoTeam" class="hidden" data-action="go-team">Team</button>
+    <button type="button" id="wsHome" data-page="timesheets">Timesheets</button>
+    <button type="button" id="wsGoMine" class="hidden" data-action="go-mine">My timesheet</button>
     <button type="button" data-page="stats">Stats</button>
     <a id="wsYear" class="ws-year-link hidden" href="/year"></a>
   </nav>
   <div id="workBar" class="ws-toolbar hidden">
-    <button id="workOpen" type="button" aria-haspopup="dialog">Working for</button>
-    <label id="workFilterLabel">Show hours <select id="workFilter"></select></label>
+    <p>New time goes to <strong id="workActive"></strong> <button id="workOpen" class="text-button" type="button" aria-haspopup="dialog">Switch or move hours</button></p>
+    <label id="workFilterLabel">Show <select id="workFilter"></select></label>
   </div>
   <dialog id="dlgWork" aria-labelledby="workTitle">
     <div class="ws-dialog">
@@ -48,6 +50,7 @@ export const WORKSPACE_MARKUP = /* html */ `
     </div>
   </dialog>
   <main id="wsMain" class="ws-main" tabindex="-1"></main>
+  <div id="wsToast" class="ws-toast" role="status"></div>
 
   <dialog id="dlgDuty" aria-labelledby="dlgDutyTitle">
     <div class="ws-dialog">
@@ -82,13 +85,13 @@ export const WORKSPACE_MARKUP = /* html */ `
   <dialog id="dlgEdit" aria-labelledby="dlgEditTitle"><div class="ws-dialog" id="dlgEditBody"></div></dialog>
   <dialog id="dlgSheet" class="ws-sheet" aria-labelledby="dlgSheetTitle"><div class="ws-dialog sheet" id="dlgSheetBody"></div></dialog>
   <dialog id="dlgSend" aria-labelledby="dlgSendTitle"><div class="ws-dialog wide" id="dlgSendBody"></div></dialog>
-  <dialog id="dlgPreview" aria-labelledby="dlgPreviewTitle"><div class="ws-dialog wide" id="dlgPreviewBody"></div></dialog>
+  <dialog id="dlgPreview" aria-labelledby="dlgPreviewTitle"><div class="ws-dialog extra-wide" id="dlgPreviewBody"></div></dialog>
   <dialog id="dlgAccount" aria-labelledby="dlgAccountTitle"><div class="ws-dialog" id="dlgAccountBody"></div></dialog>
   <dialog id="dlgMember" aria-labelledby="dlgMemberTitle">
     <div class="ws-dialog ws-settings">
       <div class="ws-dialog-head"><h2 id="dlgMemberTitle">Member</h2><button type="button" class="text-button" data-close aria-label="Close">&times;</button></div>
       <p id="memberSettingsSub" class="sub"></p>
-      <details open><summary><span>Working hours<small id="memberHoursSummary">Team default unless you set hours for this person</small></span></summary><div class="body" id="memberHoursSlot"></div></details>
+      <details open><summary><span>Expected working hours<small id="memberHoursSummary">Team default unless you set hours for this person</small></span></summary><div class="body" id="memberHoursSlot"></div></details>
       <details id="memberRemoveSection"><summary><span>Remove from team<small>They keep their account and recorded time</small></span></summary>
         <div class="body"><p class="hint">Removing someone stops their timesheets from appearing here and in team delivery.</p>
           <button type="button" id="memberRemove" class="danger">Remove from team</button><div id="memberRemoveMsg" class="ws-feedback" role="status"></div></div></details>
@@ -102,11 +105,11 @@ export const WORKSPACE_MARKUP = /* html */ `
         <input id="inviteEmail" type="email" placeholder="name@company.com" required autocomplete="off" />
         <label for="inviteRole">Role</label>
         <select id="inviteRole"><option value="member">Worker</option><option value="admin">Manager</option></select>
-        <p class="sub" style="margin-top:10px">Workers see only their own hours. Managers can review and adjust everyone's hours without installing the desktop app or tracking their own time.</p>
+        <p class="sub" style="margin-top:10px">Workers see only their own hours. Managers see and correct everyone's, and do not have to record their own.</p>
         <div id="inviteMsg" class="ws-feedback" role="status"></div>
         <div id="inviteLinkBox" class="invitelink hidden">
           <input id="inviteLink" type="text" readonly aria-label="Invite link" />
-          <button id="copyInvite" type="button">Copy invite link</button>
+          <button id="copyInvite" type="button">Copy link</button>
         </div>
         <div class="ws-actions-row"><button type="button" data-close>Close</button><button id="inviteBtn" class="primary" type="submit">Send invitation</button></div>
       </form>
@@ -120,20 +123,20 @@ export const WORKSPACE_MARKUP = /* html */ `
       <div class="ws-dialog-head"><h2 id="dlgSettingsTitle">Settings</h2><button type="button" class="text-button" data-close aria-label="Close">&times;</button></div>
 
       <div class="ws-settings-tabs" role="tablist" aria-label="Settings scope">
-        <button id="settingsPersonalTab" type="button" role="tab" aria-controls="settingsPersonalPanel" aria-selected="true">Personal settings</button>
+        <button id="settingsPersonalTab" type="button" role="tab" aria-controls="settingsPersonalPanel" aria-selected="true">My settings</button>
         <button id="settingsTeamTab" class="hidden" hidden type="button" role="tab" aria-controls="settingsTeamPanel" aria-selected="false" tabindex="-1">Team settings</button>
       </div>
       <div id="settingsPersonalPanel" role="tabpanel" aria-labelledby="settingsPersonalTab"><div id="personalDeliverySlot"></div></div>
       <div id="settingsTeamPanel" role="tabpanel" aria-labelledby="settingsTeamTab" hidden><div id="teamDeliverySlot"></div></div>
-      <section id="managerTracking" hidden style="margin:20px 0">
+      <section id="managerTracking" hidden>
         <h3>My time tracking</h3>
         <p id="trackingStatus" role="status"></p>
         <label class="check"><input type="checkbox" id="trackMyTime"> Sync my recorded time</label>
-        <p class="hint">Requires a connected device. Turning this off pauses cloud sync for your time and project activity. The desktop app keeps local records; queued records sync when you turn tracking back on. Existing timesheets stay available.</p>
+        <p class="hint">Turn this off if you only manage the team. Your computer keeps its own record, and anything waiting syncs when you turn this back on.</p>
         <p id="trackingMsg" role="status" class="hint"></p>
       </section>
       <details id="setDelivery">
-        <summary><span id="emailTitle">Timesheet delivery</span></summary>
+        <summary><span><span id="emailTitle">Timesheet delivery</span><small>Who gets the timesheets, and when</small></span></summary>
         <div class="body">
           <p class="hint ws-settings-explainer" id="emailHint"></p>
           <div id="emailReadonly" class="hidden"></div>
@@ -165,7 +168,7 @@ export const WORKSPACE_MARKUP = /* html */ `
       </details>
 
       <details id="setWorkingHours" class="hidden">
-        <summary><span>Default working hours</span></summary>
+        <summary><span>Working hours<small>When people are expected to work, and when clocked asks before recording</small></span></summary>
         <div class="body" id="teamHoursSlot">
           <div id="workingHoursEditor">
             <div id="hoursTargetField"><label for="hoursTarget">Schedule for</label>
@@ -190,7 +193,7 @@ export const WORKSPACE_MARKUP = /* html */ `
       </details>
 
       <details id="setWorkerPermissions" class="hidden">
-        <summary><span>Worker timesheet permissions</span></summary>
+        <summary><span>What workers can change<small>Adding, editing and deleting their own time</small></span></summary>
         <form class="body" id="workerPermissionsForm">
           <fieldset id="workerPermissionsFields" disabled>
             <div class="ws-settings-field"><label for="workerEditPermission">Workers can change their own sessions</label>
@@ -212,7 +215,7 @@ export const WORKSPACE_MARKUP = /* html */ `
       </details>
 
       <details id="setTimePolicy" class="hidden">
-        <summary><span>Paid lunch and overtime</span></summary>
+        <summary><span>Lunch, breaks and overtime<small>How worked time is added up</small></span></summary>
         <form class="body" id="timePolicyForm">
           <fieldset id="timePolicyFields" disabled>
             <div class="ws-settings-field"><label for="paidLunchMinutes">Paid lunch allowance, minutes per day</label>
@@ -234,7 +237,8 @@ export const WORKSPACE_MARKUP = /* html */ `
             <div class="ws-settings-field" id="overtimeThresholdField" hidden><label for="overtimeThreshold">Overtime starts after worked hours per day</label>
               <input id="overtimeThreshold" type="number" min="0.25" max="24" step="0.25" value="8" required disabled />
             </div>
-            <p class="hint">Worked hours include paid lunch. Overtime is part of total worked hours. Weeks run Monday to Sunday. These rules apply to all team timesheets, including past periods.</p>
+            <p class="hint">Worked hours include paid lunch. Overtime is part of total worked hours. Weeks run Monday to Sunday. </p>
+            <p class="ws-notice">Saving recalculates every team timesheet, including past months that were already sent.</p>
           </fieldset>
           <button id="saveTimePolicy" class="primary" type="submit" disabled>Save lunch and overtime</button>
           <div id="timePolicyMsg" class="msg" role="status"></div>
@@ -266,35 +270,42 @@ export const WORKSPACE_MARKUP = /* html */ `
       </details>
 
       <details id="setDesktop">
-        <summary><span>Desktop app and devices</span></summary>
+        <summary><span>App and devices<small>Connect the computers that record your time</small></span></summary>
         <div class="body">
           <div id="verifyBanner" class="msg err hidden" role="status">
             Verify your email to create a sync token.
             <button id="resendVerify" type="button" style="margin-left:8px">Resend</button>
           </div>
+          <div id="tokenList" class="token-list" aria-label="Your devices"></div>
+          <ol>
+            <li>Install clocked on the computer you work on.</li>
+            <li>Click its icon near the clock and choose <b>Sign in</b>.</li>
+            <li>Come back here. The computer is listed once it is connected.</li>
+          </ol>
           <div class="setupbox">
-            <a class="btn" href="/download/mac">Download for macOS</a>
-            <a class="btn" href="/download/win">Download for Windows</a>
+            <a class="btn" href="/download/win">Windows</a>
+            <a class="btn" href="/download/mac">macOS</a>
+            <a class="btn" href="/download/linux">Linux</a>
             <a class="btn" href="/download/extension">Chrome extension</a>
           </div>
-          <p class="hint">In the desktop app, choose <b>Sign in</b> from the clocked icon menu. Your computer appears below once it is connected. Create a token only for the Chrome extension or to connect a computer by hand.</p>
-          <div class="ws-settings-field"><div class="ws-settings-label"><span class="field-label" id="tokenLabel">Newly created token</span><span class="ws-settings-help"><button type="button" aria-label="About device tokens" aria-describedby="tokenHelp">?</button><span id="tokenHelp" role="tooltip">Copy a new token now. It is shown once and grants access to your account. Keep it private.</span></span></div>
-          <div class="tokenbox">
-            <div id="token" class="token" title="Your Bearer token" aria-labelledby="tokenLabel">&middot;&middot;&middot;&middot;&middot;&middot;&middot;&middot;</div>
-            <button id="copyToken" type="button" disabled>Copy</button>
-          </div>
-          </div>
-          <div class="token-create">
-            <input id="tokenName" type="text" maxlength="64" placeholder="Device name, e.g. Personal laptop" autocomplete="off" aria-label="Device name" />
-            <button id="mintToken" class="primary" type="button">Add device</button>
-          </div>
-          <div id="tokenList" class="token-list" aria-label="Connected devices"></div>
+          <details class="ws-advanced"><summary><span>Connect with a token<small>Only for the Chrome extension, or a computer that cannot sign in</small></span></summary>
+            <div class="body">
+              <div class="token-create">
+                <input id="tokenName" type="text" maxlength="64" placeholder="Device name, e.g. Home laptop" autocomplete="off" aria-label="Device name" />
+                <button id="mintToken" type="button">Create token</button>
+              </div>
+              <div id="tokenReveal" class="hidden">
+                <span class="field-label" id="tokenLabel">Copy this token now. It is shown once and gives access to your account.</span>
+                <div class="tokenbox"><div id="token" class="token" aria-labelledby="tokenLabel"></div><button id="copyToken" type="button" disabled>Copy</button></div>
+              </div>
+            </div>
+          </details>
           <div id="tokenMsg" class="msg" role="status"></div>
         </div>
       </details>
 
       <details id="setPrivacy">
-        <summary><span>Privacy</span></summary>
+        <summary><span>Your data<small>Export or delete it</small></span></summary>
         <div class="body">
           <p class="hint">Deleting cloud data is permanent.</p>
           <div class="inline-actions">

@@ -7,10 +7,14 @@ import { dashboardResponse } from "../.tmp-test/dashboard.js";
 
 const model = createWorkspaceModel();
 
-test("year charts include every date once and preserve leap days and Sunday alignment", () => {
+test("year charts include every date once and preserve leap days and Monday alignment", () => {
   const regular = model.yearCalendar(2026);
   assert.equal(regular.dates.filter(Boolean).length, 365);
-  assert.equal(regular.dates[4], "2026-01-01");
+  assert.equal(regular.dates[3], "2026-01-01", "1 January 2026 is a Thursday, the fourth row");
+  assert.equal(regular.dates[4], "2026-01-02");
+  for (const [index, date] of regular.dates.entries()) {
+    if (date) assert.equal((new Date(date + "T00:00:00Z").getUTCDay() + 6) % 7, index % 7, date);
+  }
   assert.equal(regular.dates.filter(Boolean).at(-1), "2026-12-31");
   const leap = model.yearCalendar(2024);
   assert.equal(new Set(leap.dates.filter(Boolean)).size, 366);
@@ -38,12 +42,12 @@ test("weekly ledger and range totals sum their days and weight daily averages by
   assert.deepEqual(model.statsForDays([]), { workedMinutes: 0, breakMinutes: 0, breakCount: 0, recordedDays: 0, avgBreakMinutes: 0, breaksPerDay: 0 });
 });
 
-test("the default reporting month is the last complete month and months stay real", () => {
-  assert.equal(model.lastCompleteMonth({ y: 2026, m: 10 }), "2026-09");
-  assert.equal(model.lastCompleteMonth({ y: 2026, m: 1 }), "2025-12");
+test("the month list starts with the month in progress and months stay real", () => {
+  assert.equal(model.shiftPeriod("2026-01", -1), "2025-12");
+  assert.equal(model.shiftPeriod("2026-12", 1), "2027-01");
   const options = model.monthOptions({ y: 2026, m: 10 }, 3, "2026-09");
   assert.deepEqual(options.map((o) => [o.value, o.label, o.current]), [
-    ["2026-10", "October 2026 · in progress", true],
+    ["2026-10", "October 2026 (now)", true],
     ["2026-09", "September 2026", false],
     ["2026-08", "August 2026", false],
   ]);
@@ -146,4 +150,56 @@ test("the shipped workspace script parses and its model survives bundler name pr
   const embedded = runInNewContext("(" + bundled.toString() + ")")();
   assert.equal(embedded.duration(61), "1h 01m");
   assert.equal(embedded.dayEntries([], null).length, 0);
+});
+
+test("dates move across months, years and leap days", () => {
+  assert.equal(model.addDays("2026-12-31", 1), "2027-01-01");
+  assert.equal(model.addDays("2027-01-01", -1), "2026-12-31");
+  assert.equal(model.addDays("2028-02-28", 1), "2028-02-29");
+  assert.equal(model.addDays("2026-02-28", 1), "2026-03-01");
+  assert.equal(model.addDays("2026-10-02", 0), "2026-10-02");
+});
+
+test("missed weekdays leave out weekends, the last recorded day and today", () => {
+  assert.equal(model.missedWeekdays("2026-10-02", "2026-10-05"), 0, "Friday to Monday");
+  assert.equal(model.missedWeekdays("2026-10-02", "2026-10-06"), 1, "Monday was missed");
+  assert.equal(model.missedWeekdays("2026-09-28", "2026-10-02"), 3);
+  assert.equal(model.missedWeekdays("2026-12-31", "2027-01-05"), 2, "Friday and Monday across the year");
+  assert.equal(model.missedWeekdays("2026-10-05", "2026-10-05"), 0);
+  assert.equal(model.missedWeekdays("2026-10-06", "2026-10-05"), 0);
+  assert.equal(model.missedWeekdays("2020-01-01", "2026-10-05"), 60, "a very old date stops at the limit");
+});
+
+test("the next automatic email rolls over months and years and is never in the past", () => {
+  const monthly = (day, date, time = "05:59") => model.nextSend({ day, time: "06:00", weekly: false }, { date, time });
+  assert.equal(monthly(0, "2026-10-05"), null);
+  assert.deepEqual(monthly(5, "2026-10-04"), { date: "2026-10-05", period: "2026-09" });
+  assert.deepEqual(monthly(5, "2026-10-05"), { date: "2026-10-05", period: "2026-09" });
+  assert.deepEqual(monthly(5, "2026-10-05", "06:00"), { date: "2026-11-05", period: "2026-10" });
+  assert.deepEqual(monthly(5, "2026-12-06"), { date: "2027-01-05", period: "2026-12" });
+  assert.deepEqual(monthly(5, "2027-01-02"), { date: "2027-01-05", period: "2026-12" });
+});
+
+test("the last-day schedule fits each month's real length", () => {
+  const last = (date, time = "05:00") => model.nextSend({ day: 99, time: "06:00", weekly: false }, { date, time });
+  assert.deepEqual(last("2026-02-10"), { date: "2026-02-28", period: "2026-01" });
+  assert.deepEqual(last("2028-02-10"), { date: "2028-02-29", period: "2028-01" });
+  assert.deepEqual(last("2026-01-31", "07:00"), { date: "2026-02-28", period: "2026-01" });
+  assert.deepEqual(last("2026-12-31", "07:00"), { date: "2027-01-31", period: "2026-12" });
+});
+
+test("weekly emails use ISO weekdays and wait a full week once today's has gone", () => {
+  const weekly = (day, date, time = "05:00") => model.nextSend({ day, time: "06:00", weekly: true }, { date, time });
+  assert.deepEqual(weekly(1, "2026-10-02"), { date: "2026-10-05", period: "" });
+  assert.deepEqual(weekly(7, "2026-10-02"), { date: "2026-10-04", period: "" });
+  assert.deepEqual(weekly(5, "2026-10-02"), { date: "2026-10-02", period: "" });
+  assert.deepEqual(weekly(5, "2026-10-02", "06:00"), { date: "2026-10-09", period: "" });
+  assert.deepEqual(weekly(1, "2026-12-30"), { date: "2027-01-04", period: "" });
+});
+
+test("the day axis covers office hours and widens to whole hours for anything outside them", () => {
+  assert.deepEqual(model.axis([]), { from: 540, to: 1020 });
+  assert.deepEqual(model.axis([{ start: "10:00", end: "12:00" }, {}]), { from: 540, to: 1020 });
+  assert.deepEqual(model.axis([{ start: "07:40", end: "12:00" }, { start: "13:00", end: "18:05" }]), { from: 420, to: 1140 });
+  assert.deepEqual(model.axis([{ start: "22:00", end: "00:00" }]), { from: 540, to: 1440 });
 });

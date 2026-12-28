@@ -9,10 +9,10 @@ const between = (start, end) => script.slice(script.indexOf(start), script.index
 const makeMember = (id, tracking, recordedDays) => ({id,name:id,email:id+"@example.test",tracking,role:"member",days:[],enteredSessions:0,stats:{recordedDays,workedMinutes:recordedDays*60,breakMinutes:0,breaksPerDay:0,avgBreakMinutes:0}});
 function harness(members) {
   const elements = new Map();
-  const $ = id => { if (!elements.has(id)) elements.set(id, {innerHTML:"",textContent:"",listeners:{},addEventListener(type, listener){this.listeners[type]=listener;}}); return elements.get(id); };
+  const $ = id => { if (!elements.has(id)) elements.set(id, {innerHTML:"",textContent:"",className:"",focus(){},classList:{contains:name=>elements.get(id).className.split(" ").includes(name)},listeners:{},addEventListener(type, listener){this.listeners[type]=listener;}}); return elements.get(id); };
   const requests = [];
-  const context = { $, document:{querySelectorAll:()=>[]}, ws:{version:1,period:"2026-09",overview:{members},sort:"name",year:2026,policy:undefined}, orgId:"team", wsModel:createWorkspaceModel(), wsEsc:String, wsMembers:()=>members, wsDialogHead:()=>"", wsPeriodNotice:()=>"", wsOpenDialog(){},wsLoadRecipients:async()=>["payroll@example.test"],wsFeedback(){},api:async(url,options)=>{requests.push({url,body:JSON.parse(options.body)});return {json:async()=>({results:[],period:"2026-09",recipients:["payroll@example.test"]})};} };
-  runInNewContext(between("function wsReportMembers()", "function wsOpenPersonalSend("),context);
+  const context = { $, document:{querySelectorAll:()=>[]}, ws:{version:1,period:"2026-09",overview:{members},sort:"name",year:2026,policy:undefined}, orgId:"team", wsModel:createWorkspaceModel(), wsEsc:value=>String(value).replaceAll("<","&lt;"), wsMembers:()=>members, wsDialogHead:()=>"", wsPeriodNotice:()=>"", wsOpenDialog(){},wsLoadRecipients:async()=>["payroll@example.test"],api:async(url,options)=>{requests.push({url,body:JSON.parse(options.body)});return {json:async()=>({results:[],period:"2026-09",recipients:["payroll@example.test"]})};} };
+  runInNewContext(between("function wsPlural(", "/** One sentence on where")+between("function wsFeedback(", "// ---- data ----")+between("function wsReportMembers()", "function wsOpenPersonalSend("),context);
   return {context,$,requests};
 }
 test("report review and submission use only recorded timesheets while retaining nontracking history", async () => {
@@ -54,4 +54,47 @@ test("Stats keeps historical nontracking records and separates nontracking peopl
   assert.doesNotMatch(html,/data-id='no-history'/);
   assert.match(html,/<summary>Not tracking now: 1 member with no recorded time in this view/);
   assert.match(html,/<li>no-history <small>No device connected<\/small><\/li>/);
+});
+test("send review names vacation days, long sessions and earlier emails before anything is sent", () => {
+  const member={...makeMember("ana","tracking",2),vacation:["2026-09-03","2026-09-04","2026-09-07","2026-09-08","2026-09-09"],days:[{date:"2026-09-01",longSessionMinutes:900},{date:"2026-09-02",longSessionMinutes:900}]};
+  const h=harness([member, makeMember("ben","tracking",2)]);
+  h.context.ws.overview.sent={ana:"2026-10-01T06:00:00.000Z"};
+  h.context.wsOpenSendAll();
+  const html=h.$("dlgSendBody").innerHTML;
+  assert.match(html,/Listed as Vacation: Thu, Sep 3; Fri, Sep 4; Mon, Sep 7; Tue, Sep 8; and 1 more/);
+  assert.match(html,/Check a 15h 00m session: Tue, Sep 1; Wed, Sep 2/);
+  assert.equal(html.match(/Already emailed/g).length,1);
+  assert.equal(html.match(/Listed as Vacation/g).length,1);
+});
+test("people already emailed are left out until picked, and picking one says the send is a repeat", async () => {
+  const h=harness([makeMember("ana","tracking",2),makeMember("ben","tracking",1)]);
+  h.context.ws.overview.sent={ana:"2026-10-01T06:00:00.000Z"};
+  h.context.wsOpenSendAll();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(Array.from(h.context.ws.send.selected),["ben"]);
+  assert.doesNotMatch(h.$("dlgSendBody").innerHTML,/data-send-member='ana' checked/);
+  assert.match(h.$("dlgSendBody").innerHTML,/data-send-member='ben' checked/);
+  assert.equal(h.$("sendConfirm").textContent,"Send 1 timesheet");
+  assert.equal(h.$("sendAll").indeterminate,true);
+  h.$("sendAll").listeners.change({target:{checked:true}});
+  assert.equal(h.$("sendConfirm").textContent,"Send again: 2 timesheets");
+  await h.context.wsSubmitSendAll({preventDefault(){}});
+  assert.deepEqual(h.requests[0].body.userIds,["ana","ben"]);
+});
+test("when everyone was already emailed the dialog says so and cannot send by accident", async () => {
+  const h=harness([makeMember("ana","tracking",2)]);
+  h.context.ws.overview.sent={ana:"2026-10-01T06:00:00.000Z"};
+  h.context.wsOpenSendAll();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(h.$("sendConfirm").disabled,true);
+  assert.equal(h.$("sendMsg").textContent,"Everyone here was already emailed. Select people to send again.");
+  h.$("sendAll").listeners.change({target:{checked:true}});
+  assert.equal(h.$("sendMsg").textContent,"");
+  assert.equal(h.$("sendConfirm").textContent,"Send again: 1 timesheet");
+});
+test("clearing the selection does not claim anyone was emailed", () => {
+  const h=harness([makeMember("ana","tracking",2)]);
+  h.context.wsOpenSendAll();
+  h.$("sendAll").listeners.change({target:{checked:false}});
+  assert.doesNotMatch(h.$("sendMsg").textContent,/already emailed/);
 });

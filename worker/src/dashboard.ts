@@ -1,4 +1,5 @@
 import { createTimesheetView } from "./timesheet-view.js";
+import { LANDING_MARKUP, LANDING_STYLE } from "./landing.js";
 import { FONT_HEAD } from "./font-head.js";
 import { WORKSPACE_MARKUP } from "./workspace-markup.js";
 import { WORKSPACE_SCRIPT } from "./workspace-script.js";
@@ -16,27 +17,28 @@ const HTML = /* html */ `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>clocked — automatic Windows time tracking</title>
-<meta name="description" content="Automatic time tracking for Windows and macOS. Clock in from unlock and activity, clock out from lock and idle. Optional project labels, cloud sync, teams, and monthly timesheet email." />
-<meta name="theme-color" content="#0a0b10" />
+<title>clocked: automatic time tracking without a timer</title>
+<meta name="description" content="Automatic time tracking for Windows, macOS and Linux. It starts when you unlock your computer and stops when you lock it or step away. Free, open source, no screenshots." />
+<meta name="theme-color" content="#0d0d0d" />
 <meta name="robots" content="index,follow" />
 <link rel="canonical" href="https://clocked.easytomanage.com/" />
 <meta property="og:type" content="website" />
 <meta property="og:url" content="https://clocked.easytomanage.com/" />
-<meta property="og:title" content="clocked — automatic Windows time tracking" />
-<meta property="og:description" content="Automatic time tracking with an open-source desktop app. Request hosted access for yourself or your team, with cloud sync and monthly timesheet email." />
+<meta property="og:title" content="clocked: automatic time tracking without a timer" />
+<meta property="og:description" content="Automatic time tracking for Windows, macOS and Linux. It starts when you unlock your computer and stops when you lock it or step away. Free, open source, no screenshots." />
 <meta property="og:image" content="https://clocked.easytomanage.com/og.jpg" />
 <meta property="og:image:width" content="1200" />
 <meta property="og:image:height" content="675" />
 <meta name="twitter:card" content="summary_large_image" />
-<meta name="twitter:title" content="clocked — automatic Windows time tracking" />
-<meta name="twitter:description" content="Automatic time tracking for Windows. No timers. No spyware. Monthly timesheet by email." />
+<meta name="twitter:title" content="clocked: automatic time tracking without a timer" />
+<meta name="twitter:description" content="Automatic time tracking for Windows, macOS and Linux. It starts when you unlock your computer and stops when you lock it or step away. Free, open source, no screenshots." />
 <meta name="twitter:image" content="https://clocked.easytomanage.com/og.jpg" />
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"SoftwareApplication","name":"clocked","applicationCategory":"BusinessApplication","operatingSystem":"Windows, macOS","description":"Automatic time tracking from power and session events. Local SQLite, optional project attribution, cloud sync, teams, and monthly timesheet email.","url":"https://clocked.easytomanage.com/","downloadUrl":"https://clocked.easytomanage.com/download","softwareVersion":"0.1.14","license":"https://opensource.org/licenses/MIT","codeRepository":"https://github.com/DaveDushi/clocked"}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"clocked","applicationCategory":"BusinessApplication","operatingSystem":"Windows, macOS, Linux","description":"Automatic time tracking for Windows, macOS and Linux. It starts when you unlock your computer and stops when you lock it or step away. Free, open source, no screenshots.","url":"https://clocked.easytomanage.com/","downloadUrl":"https://clocked.easytomanage.com/download","softwareVersion":"0.1.25","license":"https://opensource.org/licenses/MIT","codeRepository":"https://github.com/DaveDushi/clocked","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
 </script>
 <link rel="icon" type="image/png" href="/favicon.ico" />
 ${FONT_HEAD}
+<script data-boot>try { if (localStorage.getItem("clocked:signed-in")) document.documentElement.classList.add("was-in"); } catch {}</script>
 <style>
   :root {
     color-scheme: dark;
@@ -359,54 +361,6 @@ ${FONT_HEAD}
   .total b { font-family:var(--mono); font-size:26px; font-weight:600; color:var(--amber); text-shadow:0 0 12px rgba(242,169,80,.2); font-variant-numeric:tabular-nums; }
 
   /* ---------- landing / auth ---------- */
-  body:has(.top.bare) { background:var(--bg); }
-  body:has(.top.bare)::before { display:none; }
-  .top.bare .logo { box-shadow:none; }
-  .top.bare + .ruler { height:1px; background:var(--border); margin:20px 0 0; mask-image:none; -webkit-mask-image:none; }
-  .top.bare #navRequestAccess { background:transparent; color:var(--fg); border:1px solid var(--border); box-shadow:none; font-weight:500; }
-  #landingView { max-width:680px; margin:0 auto; }
-  #landingView button, #landingView a.btn { box-shadow:none; }
-  #landingView button:hover, #landingView a.btn:hover { transform:none; }
-  .hero { padding:64px 0 44px; }
-  .hero .eyebrow { color:var(--muted); font-size:13px; margin:0 0 16px; }
-  .hero h1 { font-size:clamp(32px,5vw,46px); line-height:1.15; letter-spacing:-.035em; margin:0 0 18px; max-width:560px; font-weight:500; }
-  .hero p { color:#a7adbb; font-size:16px; max-width:540px; margin:0; line-height:1.65; }
-  .hero .downloadCta { justify-content:flex-start; margin-top:24px; }
-  #heroRequestAccess { background:var(--amber); }
-  .hero .trust { margin-top:16px; font-size:13px; color:var(--muted); }
-  .access-section { border-top:1px solid var(--border); padding:30px 0; }
-  .access-head h2, .faq h2 { font-size:20px; font-weight:500; margin:0 0 8px; }
-  .access-head > p { color:var(--muted); margin:0; max-width:560px; font-size:14px; line-height:1.6; }
-  .access-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:32px; margin-top:24px; }
-  .access-option h3 { font-size:15px; font-weight:500; margin:0 0 6px; }
-  .access-option p { color:var(--muted); margin:0 0 12px; font-size:14px; line-height:1.6; }
-  #landingView .access-option button { background:transparent; color:var(--fg); padding:4px 0; border-radius:3px; font-size:14px; font-weight:500; text-decoration:underline; text-underline-offset:5px; white-space:normal; text-align:left; }
-  .faq { border-top:1px solid var(--border); padding-top:28px; }
-  .faq details { border-bottom:1px solid var(--border); }
-  .faq summary { cursor:pointer; padding:16px 0; font-size:14px; color:var(--fg); }
-  .faq details p { margin:0 0 16px; color:var(--muted); font-size:14px; line-height:1.6; }
-  .faq a { color:var(--fg); }
-  .footer-note { display:flex; flex-wrap:wrap; gap:12px 22px; margin:28px 0 0; font-size:13px; }
-  .footer-note a { color:var(--muted); text-underline-offset:4px; }
-  @media(max-width:560px) {
-    .hero { padding:40px 0 30px; }
-    .hero .downloadCta { align-items:stretch; gap:10px; }
-    .hero .downloadCta > * { width:100%; white-space:normal; }
-    .access-grid { grid-template-columns:1fr; gap:24px; }
-    #topAuth { gap:4px; }
-    .top.bare #topAuth button { padding:8px; font-size:12px; }
-    .top.bare { gap:8px; }
-    .top.bare .wordmark { font-size:18px; }
-    .top.bare .logo { width:28px; height:28px; }
-  }
-
-  @media(max-width:380px) {
-    .top.bare { flex-wrap:wrap; }
-    .top.bare #topAuth { width:100%; justify-content:flex-end; }
-    #requestTeamFields:not(.hidden) { flex-direction:column; align-items:stretch; }
-    #requestTeamFields > div { min-width:0; }
-  }
-
   #auth { max-width:400px; margin:0 auto; }
   .tabs { display:flex; gap:6px; margin-bottom:18px; background:#0b0d13; border:1px solid var(--border); border-radius:12px; padding:4px; }
   .tabs button { flex:1; background:transparent; color:var(--muted); box-shadow:none; font-weight:500; padding:9px 0; border-radius:9px; }
@@ -442,12 +396,6 @@ ${FONT_HEAD}
   .setupbox { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }
   .setupbox .muted { font-size:13px; flex:1; min-width:220px; }
 
-  /* landing header: brand stays, live clock hides, auth buttons appear right */
-  .top.bare #now { display:none; }
-  #topAuth { display:flex; gap:8px; }
-  #topAuth.hidden { display:none; } /* id selector beats .hidden alone */
-  #topAuth button { padding:8px 14px; font-size:14px; }
-
   /* ---------- auth modal ---------- */
   .modal { position:fixed; inset:0; z-index:50; display:flex; align-items:center; justify-content:center; padding:20px; }
   .modal.hidden { display:none; }
@@ -457,7 +405,8 @@ ${FONT_HEAD}
   .modal-close { position:absolute; top:12px; right:12px; width:32px; height:32px; padding:0; font-size:18px; line-height:1; }
 
   /* ---------- request hosted access ---------- */
-  #accessRequestModal .modal-card { max-height:calc(100dvh - 40px); overflow:auto; }
+  .modal .modal-card { max-height:calc(100dvh - 40px); overflow:auto; }
+  .sent :is(.field, .hint, #requestTeamFields, #submitAccessRequest, #navSignup) { display:none; }
   #verifyGate, #pairGate { max-width:520px; margin:24px auto; }
 
   .muted { color:var(--muted); }
@@ -498,13 +447,14 @@ ${FONT_HEAD}
     *, *::before, *::after { animation:none !important; transition:none !important; }
   }
 ${WORKSPACE_STYLE}
+${LANDING_STYLE}
   /* Keep the chevron after workspace background/padding shorthands. */
   :is(select, .ws select, .sendday select, .ws-section-head select) {
     color-scheme:dark; padding-right:40px;
     background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath d='m4 6 4 4 4-4' fill='none' stroke='%238b91a0' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
     background-repeat:no-repeat; background-position:right 13px center;
   }
-  select option, select optgroup { background-color:#151823; color:var(--fg); }
+  select option, select optgroup { background-color:#1c1c1c; color:var(--fg); }
   .ws select.ws-month { padding-right:40px !important; }
 
   /* Native semantics and events, with an OS picker fallback in older browsers. */
@@ -515,11 +465,11 @@ ${WORKSPACE_STYLE}
     select:not([multiple]):not([size])::picker-icon { display:none; }
     select:not([multiple]):not([size])::picker(select) {
       appearance:base-select; color-scheme:dark;
-      background:#151823; color:var(--fg); font:inherit; line-height:1.5;
-      border:1px solid #363d50; border-radius:10px; padding:5px;
+      background:#1c1c1c; color:var(--fg); font:inherit; line-height:1.5;
+      border:1px solid #3a3a3a; border-radius:10px; padding:5px;
       margin-block:6px; max-height:min(320px, 60vh); overflow:auto;
       box-shadow:0 12px 36px rgba(0,0,0,.45);
-      scrollbar-color:#41485b #151823;
+      scrollbar-color:#474747 #1c1c1c;
     }
     select:not([multiple]):not([size]) option {
       display:flex; align-items:center; gap:12px; min-height:38px;
@@ -531,10 +481,10 @@ ${WORKSPACE_STYLE}
       background:rgba(242,169,80,.12); color:var(--amber);
     }
     select:not([multiple]):not([size]) option:not(:disabled):hover {
-      background:#292e3d;
+      background:#2e2e2e;
     }
     select:not([multiple]):not([size]) option:focus-visible {
-      outline:2px solid var(--amber); outline-offset:-2px; background:#292e3d;
+      outline:2px solid var(--amber); outline-offset:-2px; background:#2e2e2e;
     }
     select:not([multiple]):not([size]) option::checkmark {
       order:1; margin-left:auto; color:var(--amber);
@@ -546,112 +496,55 @@ ${WORKSPACE_STYLE}
 </head>
 <body>
 <div class="wrap">
-  <div class="top" id="topbar">
+  <header class="top bare" id="topbar">
     <div class="logo" aria-hidden="true"></div>
     <div class="wordmark">clocked<small>.</small></div>
+    <nav class="lp-nav" aria-label="On this page"><a href="#how">How it works</a><a href="#teams">Teams</a><a href="#privacy">Privacy</a><a href="#faq">Questions</a></nav>
     <div class="spacer"></div>
-    <div id="now" title="Current time" aria-label="Current time"></div>
-    <div id="topAuth" class="hidden">
-      <button id="navSignin" class="ghost">Sign in</button>
-      <button id="navRequestAccess">Request access</button>
+    <div id="topAuth">
+      <button id="navSignin" class="ghost" type="button">Sign in</button>
+      <button id="navRequestAccess" class="ghost" type="button">Get access</button>
     </div>
-    <button id="signout" class="ghost hidden">Sign out</button>
-  </div>
+    <button id="signout" class="ghost hidden" type="button">Sign out</button>
+  </header>
   <div class="ruler" aria-hidden="true"></div>
+  <p id="booting" role="status">Opening your timesheet...</p>
 
   <!-- Landing (logged out) -->
-  <div id="landingView" class="hidden">
-    <section class="hero" aria-labelledby="landingHeading">
-      <div class="eyebrow">Automatic time tracking for Windows &amp; macOS</div>
-      <h1 id="landingHeading">Your workday, without the timer.</h1>
-      <p>Clocked tracks time as you work, then stops when you lock your computer or step away. Your hours stay on your machine, ready when you need them.</p>
-      <div class="downloadCta row">
-        <a class="btn ghost" href="/download/mac">Download for macOS</a>
-        <a class="btn ghost" href="/download/win">Download for Windows</a>
-        <button type="button" id="heroRequestAccess">Request access</button>
-      </div>
-      <p class="trust">Open-source desktop app. Works offline, no account needed.</p>
-    </section>
+${LANDING_MARKUP}
 
-    <section class="access-section" aria-labelledby="accessHeading">
-      <div class="access-head">
-        <h2 id="accessHeading">Add sync and shared timesheets</h2>
-        <p>Hosted Clocked adds a web dashboard and scheduled timesheet emails. Access is by invitation. We review requests and reply by email.</p>
-      </div>
-      <div class="access-grid">
-        <div class="access-option">
-          <h3>For yourself</h3>
-          <p>Sync your computers, review your hours, and get a monthly timesheet.</p>
-          <button class="requestAccess" data-kind="individual" type="button">Request individual access &rarr;</button>
-        </div>
-        <div class="access-option">
-          <h3>For your team</h3>
-          <p>Invite up to 50 people, review hours together, and manage timesheet delivery.</p>
-          <button class="requestAccess" data-kind="team" type="button">Request team access &rarr;</button>
-        </div>
-      </div>
-    </section>
-
-    <section class="faq" aria-labelledby="faqHeading">
-      <h2 id="faqHeading">A few details</h2>
-      <details>
-        <summary>What does Clocked track?</summary>
-        <p>By default, only work sessions based on activity, lock, and idle events. No screenshots or keylogging. Optional project tracking adds focused apps and site hostnames, never full URLs. Team managers can review hours, without live monitoring.</p>
-      </details>
-      <details>
-        <summary>Do I need hosted access?</summary>
-        <p>No. The desktop app keeps your hours locally in SQLite and works without an account. Hosted access adds sync, the dashboard, teams, and scheduled email reports. Approved requests receive an invitation to create an account.</p>
-      </details>
-      <details>
-        <summary>Can I self-host?</summary>
-        <p>Yes. Point the desktop app at your own Cloudflare Worker. The source and setup instructions are on <a href="https://github.com/DaveDushi/clocked" target="_blank" rel="noopener">GitHub</a>.</p>
-      </details>
-    </section>
-
-    <footer class="footer-note">
-      <a href="/privacy">Privacy policy</a>
-      <a href="/terms">Terms of service</a>
-      <a href="https://github.com/DaveDushi/clocked" target="_blank" rel="noopener">Source &amp; setup</a>
-      <a href="/download/extension">Chrome / Edge extension</a>
-      <a href="/press">Press kit</a>
-      <a href="/news">News</a>
-    </footer>
-
-    <div id="authModal" class="modal hidden">
-      <div class="modal-backdrop"></div>
-      <div id="auth" class="card modal-card">
-        <button id="authClose" class="ghost modal-close" aria-label="Close">&times;</button>
+  <div id="authModal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Sign in to clocked">
+    <div class="modal-backdrop"></div>
+    <div id="auth" class="card modal-card">
+      <button id="authClose" class="ghost modal-close" type="button" aria-label="Close">&times;</button>
       <div id="authTabs" class="tabs">
-        <button id="tabSignup" class="active">Create account</button>
-        <button id="tabSignin">Sign in</button>
-      </div>
-
-      <div id="nameField" class="field">
-        <p class="hint">Clocked is invite-only. Use the email address your invitation was sent to. Already have an account? Sign in with that address to join.</p>
-        <label for="name">Name <span class="muted" style="text-transform:none;letter-spacing:0">(optional)</span></label>
-        <input id="name" type="text" autocomplete="name" />
+        <button id="tabSignin" class="tab" type="button">Sign in</button>
+        <button id="tabSignup" class="tab active" type="button">Create account</button>
       </div>
       <div id="recoveryHeading" class="hidden">
         <h3 id="recoveryTitle"></h3>
         <p id="recoveryHint" class="hint"></p>
+      </div>
+      <div id="nameField" class="field">
+        <p class="hint">You need an invitation. Use the email address it was sent to. <button id="authRequestAccess" class="ghost link" type="button">No invitation? Request access</button></p>
+        <label for="name">Name <span class="muted">(optional)</span></label>
+        <input id="name" type="text" autocomplete="name" />
       </div>
       <div id="emailField" class="field">
         <label for="email">Email</label>
         <input id="email" type="email" autocomplete="username" />
       </div>
       <div id="passwordField" class="field">
-        <label for="password">Password</label>
+        <label for="password">Password <span id="passwordRule" class="muted">(12 characters or more)</span></label>
         <input id="password" type="password" autocomplete="new-password" />
       </div>
-      <button id="authBtn" style="width:100%">Create account</button>
-      <button id="forgotPassword" class="ghost hidden" type="button" style="width:100%;margin-top:10px">Forgot your password?</button>
-      <button id="backToSignin" class="ghost hidden" type="button" style="width:100%;margin-top:10px">Back to sign in</button>
+      <div id="authMsg" class="msg" role="alert"></div>
+      <button id="authBtn" type="button" style="width:100%">Create account</button>
+      <button id="forgotPassword" class="ghost link hidden" type="button" style="margin-top:12px">Forgot your password?</button>
+      <button id="backToSignin" class="ghost link hidden" type="button" style="margin-top:12px">Back to sign in</button>
       <div id="authOr" class="or"><span>or</span></div>
-      <button id="googleBtn" class="ghost" style="width:100%;gap:10px"><svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.611 20.083H42V20H24v8h11.303c-1.649 4.657-6.08 8-11.303 8-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z"/><path fill="#FF3D00" d="M6.306 14.691l6.571 4.819C14.655 15.108 18.961 12 24 12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 16.318 4 9.656 8.337 6.306 14.691z"/><path fill="#4CAF50" d="M24 44c5.166 0 9.86-1.977 13.409-5.192l-6.19-5.238C29.211 35.091 26.715 36 24 36c-5.202 0-9.619-3.317-11.283-7.946l-6.522 5.025C9.505 39.556 16.227 44 24 44z"/><path fill="#1976D2" d="M43.611 20.083H42V20H24v8h11.303c-.792 2.237-2.231 4.166-4.087 5.571l6.19 5.238C36.971 39.205 44 34 44 24c0-1.341-.138-2.65-.389-3.917z"/></svg>Continue with Google</button>
-      <div id="authMsg" class="msg" role="status"></div>
-      </div>
+      <button id="googleBtn" class="ghost" type="button" style="width:100%;gap:10px"><svg width="18" height="18" viewBox="0 0 48 48" aria-hidden="true"><path fill="#FFC107" d="M43.611 20.083H42V20H24v8h11.303c-1.649 4.657-6.08 8-11.303 8-6.627 0-12-5.373-12-12s5.373-12 12-12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 12.955 4 4 12.955 4 24s8.955 20 20 20 20-8.955 20-20c0-1.341-.138-2.65-.389-3.917z"/><path fill="#FF3D00" d="M6.306 14.691l6.571 4.819C14.655 15.108 18.961 12 24 12c3.059 0 5.842 1.154 7.961 3.039l5.657-5.657C34.046 6.053 29.268 4 24 4 16.318 4 9.656 8.337 6.306 14.691z"/><path fill="#4CAF50" d="M24 44c5.166 0 9.86-1.977 13.409-5.192l-6.19-5.238C29.211 35.091 26.715 36 24 36c-5.202 0-9.619-3.317-11.283-7.946l-6.522 5.025C9.505 39.556 16.227 44 24 44z"/><path fill="#1976D2" d="M43.611 20.083H42V20H24v8h11.303c-.792 2.237-2.231 4.166-4.087 5.571l6.19 5.238C36.971 39.205 44 34 44 24c0-1.341-.138-2.65-.389-3.917z"/></svg>Continue with Google</button>
     </div>
-
   </div>
 
   <!-- Dashboard (logged in) -->
@@ -722,7 +615,7 @@ ${WORKSPACE_MARKUP}
     <div class="card modal-card">
       <button id="accessRequestClose" class="ghost modal-close" aria-label="Close">&times;</button>
       <h3 id="requestAccessHeading">Request access</h3>
-      <p class="hint">Clocked's hosted service is invite-only. Tell us a little about yourself. We'll review your request and reply by email.</p>
+      <p class="hint">Sync, the web timesheet and teams are by invitation. We review each request and reply by email. The desktop app needs no access.</p>
       <div class="field"><label for="requestKind">Access for</label><select id="requestKind"><option value="individual">Just me</option><option value="team">My team</option></select></div>
       <div class="field">
         <label for="requestName">Name</label>
@@ -743,11 +636,11 @@ ${WORKSPACE_MARKUP}
         </div>
       </div>
       <div class="field" style="margin-top:14px">
-        <label for="requestMessage">Message <span class="muted" style="text-transform:none;letter-spacing:0">(optional)</span></label>
+        <label for="requestMessage">Message <span class="muted">(optional)</span></label>
         <textarea id="requestMessage" rows="3"></textarea>
       </div>
-      <button id="submitAccessRequest" style="width:100%">Send request</button>
-      <div id="accessRequestMsg" class="msg" role="status"></div>
+      <div id="accessRequestMsg" class="msg" role="alert"></div>
+      <button id="submitAccessRequest" type="button" style="width:100%">Send request</button>
       <button id="navSignup" class="ghost" type="button" style="width:100%;margin-top:12px">I already have an invitation</button>
     </div>
   </div>
@@ -760,23 +653,56 @@ const api = (path, opts={}) => fetch(path, { credentials:"same-origin", headers:
 const fmt = (min) => { const h = Math.floor(min/60), m = min%60; return h + ":" + String(m).padStart(2,"0"); };
 const pad = (n) => String(n).padStart(2,"0");
 
-function tick() {
-  const n = new Date();
-  $("now").innerHTML = pad(n.getHours()) + ":" + pad(n.getMinutes()) + "<b>:" + pad(n.getSeconds()) + "</b>";
-}
-setInterval(tick, 1000); tick();
-
+const siteTitle = document.title;
 function show(loggedIn) {
   $("topbar").classList.toggle("bare", !loggedIn);
   $("landingView").classList.toggle("hidden", loggedIn);
   $("app").classList.toggle("hidden", !loggedIn);
   $("signout").classList.toggle("hidden", !loggedIn);
+  if (!loggedIn) document.title = siteTitle;
   $("topAuth").classList.toggle("hidden", loggedIn);
+  document.documentElement.classList.remove("was-in");
+  try { if (loggedIn) localStorage.setItem("clocked:signed-in", "1"); else localStorage.removeItem("clocked:signed-in"); } catch {}
   if (!loggedIn) {
     if ($("appMain")) $("appMain").classList.add("hidden");
     if ($("verifyGate")) $("verifyGate").classList.add("hidden");
   }
 }
+
+// ---- modals outside the workspace keep focus inside and give it back on close ----
+let modalOpener = null;
+document.addEventListener("keydown", (event) => {
+  const modal = document.querySelector(".modal:not(.hidden)");
+  if (event.key !== "Tab" || !modal) return;
+  const items = Array.from(modal.querySelectorAll("button, input, select, textarea, a[href]")).filter((el) => !el.disabled && el.getClientRects().length);
+  const edge = event.shiftKey ? items[0] : items.at(-1);
+  if (modal.contains(document.activeElement) && document.activeElement !== edge) return;
+  event.preventDefault();
+  (event.shiftKey ? items.at(-1) : items[0]).focus();
+});
+new MutationObserver((changes) => {
+  for (const { target, oldValue } of changes) {
+    const closed = target.classList.contains("hidden");
+    if (!target.classList.contains("modal") || closed === / ?hidden/.test(oldValue || "")) continue;
+    document.body.style.overflow = document.querySelector(".modal:not(.hidden)") ? "hidden" : "";
+    // Moving from one modal to the other keeps the button that opened the first one.
+    if (!closed) { const from = document.activeElement; if (from !== document.body && !from.closest(".modal")) modalOpener = from; }
+    else if (modalOpener && modalOpener.isConnected && !document.querySelector(".modal:not(.hidden)")) modalOpener.focus({ preventScroll: true });
+  }
+}).observe(document.body, { subtree: true, attributes: true, attributeFilter: ["class"], attributeOldValue: true });
+/** Offer the installer for the visitor's own computer. Phones get the options instead. */
+(() => {
+  const ua = navigator.userAgent, button = $("heroDownload");
+  const phone = /iPhone|iPad|iPod|Android|CrOS/i.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+  const [name, path] = /Macintosh|Mac OS X/i.test(ua) ? ["macOS", "mac"] : /Linux|X11/i.test(ua) ? ["Linux", "linux"] : ["Windows", "win"];
+  if (phone) {
+    button.textContent = "See how it works"; button.href = "#how";
+    $("appDownload").outerHTML = "<p class='lp-small'>Runs on Windows, macOS and Linux. Open this page on your computer to download it.</p>";
+    return;
+  }
+  button.textContent = "Download for " + name; button.href = "/download/" + path;
+  document.querySelectorAll(".lp-other [data-os]").forEach((link) => { link.hidden = link.dataset.os === path; });
+})();
 
 // ---- auth mode (sign up / sign in) ----
 function invitationCallbackURL() { return location.pathname + location.search; }
@@ -798,7 +724,10 @@ function setMode(m) {
   $("googleBtn").classList.toggle("hidden", recovery);
   $("tabSignup").classList.toggle("active", up);
   $("tabSignin").classList.toggle("active", m === "signin");
+  $("tabSignup").setAttribute("aria-pressed", String(up));
+  $("tabSignin").setAttribute("aria-pressed", String(m === "signin"));
   $("nameField").classList.toggle("hidden", !up);
+  $("passwordRule").classList.toggle("hidden", m === "signin");
   $("password").setAttribute("autocomplete", up || m === "reset" ? "new-password" : "current-password");
   $("password").value = "";
   $("authBtn").textContent = up ? "Create account" : m === "forgot" ? "Send reset link" : m === "reset" ? "Reset password" : "Sign in";
@@ -820,11 +749,12 @@ function clearResetLink() {
 function openAuth(m) {
   setMode(m);
   $("authModal").classList.remove("hidden");
-  const first = m === "signup" ? "name" : m === "reset" ? "password" : "email";
+  const first = m === "signup" ? "email" : m === "reset" ? "password" : "email";
   setTimeout(() => $(first).focus(), 30);
 }
 function closeAuth() { $("authModal").classList.add("hidden"); }
 $("navSignin").onclick = () => openAuth("signin");
+$("authRequestAccess").onclick = () => { closeAuth(); openAccessRequest(); };
 $("navSignup").onclick = () => { closeAccessRequest(); openAuth("signup"); };
 $("navRequestAccess").onclick = () => openAccessRequest();
 $("heroRequestAccess").onclick = () => openAccessRequest();
@@ -839,7 +769,7 @@ function openAccessRequest(kind = "individual") {
   $("requestKind").value = kind;
   $("requestKind").onchange();
   $("accessRequestMsg").textContent = "";
-  $("accessRequestModal").classList.remove("hidden");
+  $("accessRequestModal").classList.remove("hidden", "sent");
   setTimeout(() => $("requestName").focus(), 30);
 }
 function closeAccessRequest() { $("accessRequestModal").classList.add("hidden"); }
@@ -855,7 +785,7 @@ $("submitAccessRequest").onclick = async () => {
   const message = $("requestMessage").value.trim();
   $("accessRequestMsg").textContent = ""; $("accessRequestMsg").className = "msg";
   if (!name || !email || !$("requestEmail").checkValidity()) { $("accessRequestMsg").textContent = "Enter your name and a valid email address."; $("accessRequestMsg").className = "msg err"; return; }
-  $("submitAccessRequest").disabled = true; $("submitAccessRequest").textContent = "Sending…";
+  $("submitAccessRequest").disabled = true; $("submitAccessRequest").textContent = "Sending...";
   try {
     const body = kind === "team" ? { name, email, kind, company, teamSize, message } : { name, email, kind, message };
     const r = await api("/api/request-access", { method:"POST", body: JSON.stringify(body) });
@@ -863,6 +793,8 @@ $("submitAccessRequest").onclick = async () => {
     if (r.ok) {
       $("accessRequestMsg").textContent = "Request sent. We'll review it and email you about access.";
       $("accessRequestMsg").className = "msg ok";
+      $("accessRequestModal").classList.add("sent");
+      $("accessRequestClose").focus();
       $("requestName").value = $("requestEmail").value = $("requestCompany").value = $("requestTeamSize").value = $("requestMessage").value = "";
     } else {
       $("accessRequestMsg").textContent = d.error || "Could not send your request. Please try again.";
@@ -877,6 +809,9 @@ $("submitAccessRequest").onclick = async () => {
   }
 };
 
+for (const id of ["requestName", "requestEmail", "requestCompany", "requestTeamSize"]) {
+  $(id).addEventListener("keydown", (e) => { if (e.key === "Enter") $("submitAccessRequest").click(); });
+}
 document.addEventListener("keydown", (e) => {
   if (e.key === "Escape") {
     closeAuth();
@@ -890,18 +825,20 @@ async function submitAuth() {
   const email = $("email").value.trim();
   const password = $("password").value;
   $("authMsg").textContent = ""; $("authMsg").className = "msg";
-  if (!email || !password) { $("authMsg").textContent = "Email and password required."; $("authMsg").className = "msg err"; return; }
+  if (!email || !password) { $("authMsg").textContent = "Enter your email and password."; $("authMsg").className = "msg err"; return; }
   if (mode === "signup" && password.length < 12) { $("authMsg").textContent = "Password must be at least 12 characters."; $("authMsg").className = "msg err"; return; }
 
   $("authBtn").disabled = true;
-  let r, body;
-  if (mode === "signup") {
-    body = { email, password, name: ($("name").value.trim() || email), callbackURL: invitationCallbackURL() };
-    r = await api("/api/auth/sign-up/email", { method:"POST", body: JSON.stringify(body) });
-  } else {
-    r = await api("/api/auth/sign-in/email", { method:"POST", body: JSON.stringify({ email, password, callbackURL: invitationCallbackURL() }) });
-  }
-  $("authBtn").disabled = false;
+  let r;
+  try {
+    r = mode === "signup"
+      ? await api("/api/auth/sign-up/email", { method:"POST", body: JSON.stringify({ email, password, name: ($("name").value.trim() || email), callbackURL: invitationCallbackURL() }) })
+      : await api("/api/auth/sign-in/email", { method:"POST", body: JSON.stringify({ email, password, callbackURL: invitationCallbackURL() }) });
+  } catch {
+    $("authMsg").textContent = "Could not reach clocked. Check your connection and try again.";
+    $("authMsg").className = "msg err";
+    return;
+  } finally { $("authBtn").disabled = false; }
 
   if (r.ok) {
     $("password").value = "";
@@ -917,7 +854,7 @@ async function submitAuth() {
 }
 $("authBtn").onclick = submitAuth;
 $("password").addEventListener("keydown", (e) => { if (e.key === "Enter") submitAuth(); });
-$("email").addEventListener("keydown", (e) => { if (e.key === "Enter" && mode === "forgot") submitAuth(); });
+$("email").addEventListener("keydown", (e) => { if (e.key === "Enter") submitAuth(); });
 
 async function submitPasswordRecovery() {
   const resetting = mode === "reset";
@@ -963,9 +900,9 @@ async function submitPasswordRecovery() {
 $("googleBtn").onclick = async () => {
   $("authMsg").textContent = ""; $("authMsg").className = "msg";
   $("googleBtn").disabled = true;
-  const r = await api("/api/auth/sign-in/social", { method:"POST", body: JSON.stringify({ provider:"google", callbackURL:invitationCallbackURL() }) });
-  const data = await r.json().catch(()=>({}));
-  if (r.ok && data.url) { window.location.href = data.url; return; }
+  const r = await api("/api/auth/sign-in/social", { method:"POST", body: JSON.stringify({ provider:"google", callbackURL:invitationCallbackURL() }) }).catch(() => null);
+  const data = r ? await r.json().catch(()=>({})) : { message: "Could not reach clocked. Check your connection and try again." };
+  if (r && r.ok && data.url) { window.location.href = data.url; return; }
   $("googleBtn").disabled = false;
   $("authMsg").textContent = data.message || "Google sign-in is unavailable.";
   $("authMsg").className = "msg err";
@@ -1381,7 +1318,7 @@ async function loadWorkingHoursSummary() {
     if (!response.ok) throw new Error("Could not load your working hours.");
     const data = await response.json();
     if (!data.schedule) {
-      summary.textContent = "Working hours use your personal desktop settings. A team manager can assign a schedule.";
+      summary.textContent = "Your team has not set working hours. The app on your computer uses its own setting.";
     } else {
       const schedule = data.schedule;
       const hours = schedule.mode === "disabled" ? "After-hours prompt turned off" :
@@ -1393,19 +1330,15 @@ async function loadWorkingHoursSummary() {
 }
 
 // ---- per-device tokens (full secret is returned only when minted) ----
-let fullToken = "";
+let fullToken = "", fullTokenId = "";
 function setTokenView(d) {
-  fullToken = d.token || "";
+  fullToken = d.token || ""; fullTokenId = fullToken ? d.id || "" : "";
   $("copyToken").disabled = !fullToken;
   if (fullToken) {
     $("token").textContent = fullToken;
     $("token").classList.add("reveal");
-    $("tokenMsg").textContent = "Copy this token now - it will not be shown again.";
-    $("tokenMsg").className = "msg ok";
-  } else {
-    $("token").textContent = "Add a device to mint a token";
-    $("token").classList.remove("reveal");
   }
+  $("tokenReveal").classList.toggle("hidden", !fullToken);
 }
 function renderTokenList(tokens) {
   const list = $("tokenList");
@@ -1415,7 +1348,7 @@ function renderTokenList(tokens) {
     empty.className = "muted";
     empty.style.padding = "12px 0";
     empty.style.fontSize = "13px";
-    empty.textContent = "No connected devices.";
+    empty.textContent = "No devices yet.";
     list.appendChild(empty);
     return;
   }
@@ -1429,12 +1362,13 @@ function renderTokenList(tokens) {
     name.textContent = item.name || "Device";
     const meta = document.createElement("div");
     meta.className = "token-row-meta";
-    meta.textContent = (item.prefix || "hidden") + " · added " + new Date(item.createdAt).toLocaleDateString();
+    meta.textContent = (item.connected === false ? "Waiting for its first sync" : item.lastSync ? "Last synced " + new Date(item.lastSync).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "Connected") + ", added " + new Date(item.createdAt).toLocaleDateString();
     const revoke = document.createElement("button");
     revoke.className = "ghost del revoke-token";
     revoke.type = "button";
     revoke.dataset.tokenId = item.id;
-    revoke.textContent = "Revoke";
+    revoke.textContent = "Disconnect";
+    revoke.setAttribute("aria-label", "Disconnect " + name.textContent);
     main.append(name, meta);
     row.append(main, revoke);
     list.appendChild(row);
@@ -1448,17 +1382,14 @@ async function loadTokenList() {
   }
 }
 async function loadToken() {
-  const r = await api("/api/token");
+  setTokenView({});
+  const r = await api("/api/tokens");
   if (r.status === 403) {
     $("verifyBanner").classList.remove("hidden");
     return;
   }
   $("verifyBanner").classList.add("hidden");
-  if (r.ok) {
-    const d = await r.json();
-    setTokenView(d);
-    await loadTokenList();
-  }
+  if (r.ok) renderTokenList((await r.json()).tokens || []);
 }
 const resendBtn = $("resendVerify");
 if (resendBtn) resendBtn.onclick = async () => {
@@ -1480,7 +1411,7 @@ if (resendBtn) resendBtn.onclick = async () => {
 };
 $("copyToken").onclick = async () => {
   if (!fullToken) {
-    $("tokenMsg").textContent = "Existing secrets are hidden. Add a device to mint a token you can copy.";
+    $("tokenMsg").textContent = "Create a token first.";
     $("tokenMsg").className = "msg";
     return;
   }
@@ -1490,7 +1421,7 @@ $("copyToken").onclick = async () => {
 $("mintToken").onclick = async () => {
   const name = $("tokenName").value.trim();
   if (!name) {
-    $("tokenMsg").textContent = "Enter a name for this laptop or device.";
+    $("tokenMsg").textContent = "Name the device first.";
     $("tokenMsg").className = "msg err";
     return;
   }
@@ -1499,13 +1430,13 @@ $("mintToken").onclick = async () => {
   $("mintToken").disabled = false;
   const d = await r.json().catch(() => ({}));
   if (!r.ok) {
-    $("tokenMsg").textContent = d.error || "Could not add device.";
+    $("tokenMsg").textContent = d.error || "Could not create a token.";
     $("tokenMsg").className = "msg err";
     return;
   }
   $("tokenName").value = "";
   setTokenView(d);
-  $("tokenMsg").textContent = "Device added. Copy this token now and paste it into that device's Settings.";
+  $("tokenMsg").textContent = "Token created. Paste it into that device's settings.";
   $("tokenMsg").className = "msg ok";
   await loadTokenList();
 };
@@ -1517,13 +1448,16 @@ $("tokenList").onclick = async (event) => {
   if (!id) return;
   if (revokeArmedId !== id) {
     revokeArmedId = id;
-    button.textContent = "Confirm?";
-    $("tokenMsg").textContent = "Only this device token will be revoked.";
+    const label = button.getAttribute("aria-label"), note = "This device will stop syncing until it signs in again. Select Confirm to disconnect it.";
+    button.textContent = "Confirm";
+    button.setAttribute("aria-label", label.replace("Disconnect", "Confirm disconnecting"));
+    $("tokenMsg").textContent = note;
     $("tokenMsg").className = "msg";
     setTimeout(() => {
       if (revokeArmedId === id) revokeArmedId = "";
-      if (button.isConnected) button.textContent = "Revoke";
-    }, 4000);
+      if (button.isConnected) { button.textContent = "Disconnect"; button.setAttribute("aria-label", label); }
+      if ($("tokenMsg").textContent === note) $("tokenMsg").textContent = "";
+    }, 6000);
     return;
   }
   revokeArmedId = "";
@@ -1532,12 +1466,13 @@ $("tokenList").onclick = async (event) => {
   const d = await r.json().catch(() => ({}));
   if (!r.ok) {
     button.disabled = false;
-    button.textContent = "Revoke";
-    $("tokenMsg").textContent = d.error || "Could not revoke device.";
+    button.textContent = "Disconnect";
+    $("tokenMsg").textContent = d.error || "Could not disconnect that device.";
     $("tokenMsg").className = "msg err";
     return;
   }
-  $("tokenMsg").textContent = "Device token revoked. Other devices are still connected.";
+  if (fullTokenId === id) setTokenView({});
+  $("tokenMsg").textContent = "Device disconnected.";
   $("tokenMsg").className = "msg ok";
   await loadTokenList();
 };
@@ -1567,15 +1502,17 @@ if (deleteBtn) deleteBtn.onclick = async () => {
   const msg = $("privacyMsg");
   if (!deleteArmed) {
     deleteArmed = true;
-    deleteBtn.textContent = "Confirm delete?";
+    deleteBtn.textContent = "Confirm delete";
     if (msg) {
-      msg.textContent = "This erases your cloud sessions, project totals, and sync token. Desktop SQLite is unaffected. Click again to confirm.";
+      msg.textContent = "This erases your hours and project totals from the cloud and disconnects your devices. Hours stored on your computers stay there. Select Confirm delete to continue.";
       msg.className = "msg";
     }
     setTimeout(() => {
+      if (!deleteArmed) return;
       deleteArmed = false;
       deleteBtn.textContent = "Delete cloud data";
-    }, 5000);
+      if (msg) msg.textContent = "";
+    }, 8000);
     return;
   }
   deleteArmed = false;
@@ -1588,7 +1525,7 @@ if (deleteBtn) deleteBtn.onclick = async () => {
   deleteBtn.disabled = false;
   if (r.ok) {
     if (msg) {
-      msg.textContent = "Cloud data deleted. Regenerate a token to sync again.";
+      msg.textContent = "Cloud data deleted. Sign in again from the desktop app to sync.";
       msg.className = "msg ok";
     }
     setTokenView({ token: null, prefix: null, exists: false, created: false });
@@ -1728,7 +1665,7 @@ $("signout").onclick = async () => {
   orgPlanKey = ""; canEditTimes = true; emailMode = "solo";
   window.location.assign(invitationCallbackURL());
 };
-$("addRecipient").onclick = () => addRecipientRow("");
+$("addRecipient").onclick = () => { addRecipientRow(""); $("recipients").lastElementChild.querySelector("input").focus(); };
 
 $("saveEmail").onclick = async () => {
   const context = emailSettingsContext, version = emailLoadVersion;
@@ -1773,7 +1710,15 @@ function pvParseLine(line) {
 function pvEsc(s) { return String(s).replace(/[&<>]/g, (c) => c === "&" ? "&amp;" : c === "<" ? "&lt;" : "&gt;"); }
 ${WORKSPACE_SCRIPT}
 
-init();
+init().catch((error) => {
+  console.error(error);
+  if (!document.documentElement.classList.contains("was-in") && !$("landingView").classList.contains("hidden")) return;
+  // Someone who was signed in gets a way to retry rather than an endless wait.
+  document.documentElement.classList.add("was-in");
+  $("app").classList.add("hidden");
+  $("booting").innerHTML = "Could not reach clocked. Check your connection. <button type='button'>Try again</button>";
+  $("booting").querySelector("button").onclick = () => location.reload();
+});
 </script>
 </body>
 </html>`;

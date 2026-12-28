@@ -58,9 +58,9 @@ const TIP_POOL: Tip[] = [
     x: "Idle ≠ billable. clocked backdates clock-out to last input after idle — clean hours by default. https://clocked.easytomanage.com",
   },
   {
-    title: "One token, sync done",
-    body: "Create an account, paste the clk_ token into tray Settings, and sessions sync over HTTPS.",
-    x: "Install tray app → account → paste sync token. Hours accumulate. Monthly CSV email. That's the whole loop. https://clocked.easytomanage.com",
+    title: "Sign in once, sync done",
+    body: "With an invitation, sign in from the tray icon and sessions sync over HTTPS. The desktop app works without an account.",
+    x: "Install the tray app, sign in once, and your hours add up on their own. The month ends with a CSV by email. Hosted sync is by invitation. https://clocked.easytomanage.com",
   },
   {
     title: "Timesheets that survive a closed laptop",
@@ -78,9 +78,9 @@ const TIP_POOL: Tip[] = [
     x: "clocked: automatic hours from unlock/lock/idle + optional local app breakdown. No keylogging, no screenshots, titles off by default. https://clocked.easytomanage.com",
   },
   {
-    title: "Cheaper than the timer you forget",
-    body: "A forgotten timer costs you real billed hours every week. clocked is a few cents a day and never forgets to start — it pays for itself the first time you'd have missed an afternoon.",
-    x: "The timer you forgot to start cost more than a whole year of clocked. Automatic tracking, cents a day. https://clocked.easytomanage.com",
+    title: "The timer you forget to start",
+    body: "A forgotten timer costs you real billed hours every week. clocked is free, and it starts when you unlock your computer, so there is nothing to forget.",
+    x: "The timer you forgot to start cost you an afternoon. clocked starts when you unlock your computer, and it is free. https://clocked.easytomanage.com",
   },
   {
     title: "Fix a wrong clocking in two clicks",
@@ -417,7 +417,7 @@ export async function newsPageResponse(env: Env): Promise<Response> {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>News — clocked</title>
-<meta name="description" content="Tips and updates from the clocked marketing agent." />
+<meta name="description" content="Tips and updates from clocked." />
 <link rel="canonical" href="${SITE}/news" />
 <link rel="alternate" type="application/rss+xml" title="clocked news &amp; tips" href="${SITE}/news.xml" />
 <script type="application/ld+json">${jsonLd}</script>
@@ -443,10 +443,10 @@ ${NEWS_FONT_HEAD}
 </head>
 <body>
 <div class="wrap">
-  <div class="nav"><a href="/">Home</a><a href="/press">Press</a><a href="/download">Download</a><a href="/news.xml">RSS</a><a href="/api/marketing/status">Agent status</a></div>
+  <div class="nav"><a href="/">Home</a><a href="/press">Press</a><a href="/download">Download</a><a href="/news.xml">RSS</a></div>
   <h1>News & tips</h1>
-  <p class="lead">Published by the clocked marketing agent (IndexNow + site tips daily; optional X when configured).</p>
-  ${items || '<p class="empty">Agent has not published yet — first cron run will seed tips.</p>'}
+  <p class="lead">Short tips on tracking time with clocked.</p>
+  ${items || '<p class="empty">Nothing here yet.</p>'}
 </div>
 </body>
 </html>`;

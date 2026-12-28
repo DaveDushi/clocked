@@ -163,7 +163,7 @@ function parseDelivery(input: unknown): Delivery | string {
     : [];
   if (recipients.length === 0) return "at least one recipient required";
   if (recipients.length > 20) return "too many recipients";
-  if (!recipients.every((value) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value))) return "invalid email";
+  if (!recipients.every((value) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value))) return "Enter a valid email address for every recipient.";
 
   const frequency = "sendFrequency" in body ? body.sendFrequency : "monthly";
   if (frequency !== "monthly" && frequency !== "weekly") return "invalid send frequency";
@@ -177,7 +177,7 @@ function parseDelivery(input: unknown): Delivery | string {
   const rawTimezone = "sendTimezone" in body ? body.sendTimezone : undefined;
   const timezone = rawTimezone === undefined ? DEFAULT_SEND_TIMEZONE
     : typeof rawTimezone === "string" ? rawTimezone.trim() : rawTimezone;
-  if (!isValidTimeZone(timezone)) return "invalid timezone";
+  if (!isValidTimeZone(timezone)) return "Choose a timezone from the list, such as Europe/London.";
   return { recipients, schedule: { day, time, timezone, ...(frequency === "weekly" ? { frequency } : {}) } };
 }
 

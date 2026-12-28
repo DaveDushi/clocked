@@ -59,11 +59,11 @@ ${entries}
 export function llmsTxtResponse(): Response {
   const body = `# clocked
 
-> Automatic Windows time tracking from real machine activity — no timers, no screenshots.
+> Automatic time tracking for Windows, macOS and Linux from real machine activity. No timers, no screenshots.
 
 ## Product
-- Desktop: open-source Windows tray app (Rust). Clocks in/out on unlock, lock, sleep, idle, quit.
-- Cloud: Cloudflare Worker + D1. Sync sessions, dashboard, teams, monthly timesheet email (Resend).
+- Desktop: open-source tray app for Windows, macOS and Linux (Rust). Clocks in/out on unlock, lock, sleep, idle, quit.
+- Cloud: Cloudflare Worker + D1. Sync sessions, dashboard, teams, monthly timesheet email. Hosted access is by invitation.
 - Model: free. Open-source desktop and free hosted sync + email. Self-host Worker supported.
 
 ## Links
@@ -74,7 +74,7 @@ export function llmsTxtResponse(): Response {
 - Health: ${SITE}/health
 
 ## Pricing (hosted)
-- Free. Sign up to get sync, dashboard, email reports, and teams of up to 50 members.
+- Free, by invitation. Request access on the home page for sync, the web timesheet, email reports and teams of up to 50 members.
 
 ## Optional browser extension
 - Chrome/Edge companion: sends active tab hostname to the desktop bridge (localhost only).
@@ -82,10 +82,9 @@ export function llmsTxtResponse(): Response {
 
 ## Not
 - Not employee surveillance / keylogging / screenshot spyware
-- Not multi-OS desktop yet (Windows primary; macOS in progress)
 
 ## Contact
-- Enterprise: contact sales form on the marketing site
+- Teams: "Request team access" on the home page
 - Issues: https://github.com/DaveDushi/clocked/issues
 `;
   return new Response(body, {
@@ -103,10 +102,10 @@ export function pressPageResponse(): Response {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Press kit — clocked</title>
-<meta name="description" content="Press kit for clocked: automatic Windows time tracking. Boilerplate, facts, links, and brand notes." />
+<meta name="description" content="Press kit for clocked: automatic time tracking for Windows, macOS and Linux. Boilerplate, facts, links, and brand notes." />
 <link rel="canonical" href="${SITE}/press" />
 <meta property="og:title" content="Press kit — clocked" />
-<meta property="og:description" content="Automatic Windows time tracking. No timers. Open-source desktop, free cloud." />
+<meta property="og:description" content="Automatic time tracking for Windows, macOS and Linux. No timers. Open-source desktop, free cloud." />
 <meta property="og:image" content="${SITE}/og.jpg" />
 <meta property="og:url" content="${SITE}/press" />
 <meta name="twitter:card" content="summary_large_image" />
@@ -122,7 +121,7 @@ ${PUBLIC_FONT_HEAD}
   h1 { font-size:28px; margin:0 0 8px; letter-spacing:.02em; }
   h2 { font-size:18px; margin:28px 0 10px; color:var(--amber); letter-spacing:.04em; text-transform:uppercase; font-size:13px; font-family:var(--mono); }
   p, li { color:var(--muted); }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:18px 20px; margin:14px 0; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:18px 20px; margin:14px 0; overflow-wrap:anywhere; }
   .card p { margin:0 0 10px; }
   .card p:last-child { margin:0; }
   code { font-family:var(--mono); font-size:13px; color:var(--fg); background:#0b0d13; padding:2px 6px; border-radius:6px; border:1px solid var(--border); }
@@ -142,22 +141,22 @@ ${PUBLIC_FONT_HEAD}
     <a href="/og.jpg">Brand image</a>
   </div>
   <h1>Press kit</h1>
-  <p>Automatic Windows time tracking. No timers. Monthly timesheet by email.</p>
+  <p>Automatic time tracking for Windows, macOS and Linux. No timers. Monthly timesheet by email.</p>
 
   <h2>Boilerplate</h2>
   <div class="card">
-    <p><strong>clocked</strong> is automatic time tracking for Windows. A lightweight tray app clocks you in and out from real machine events — unlock, lock, sleep, and idle — so freelancers and small teams get honest hours without babysitting a timer. Sessions store locally, sync to the cloud, and produce a monthly timesheet by email even if the laptop was asleep at month-end. The desktop app is open source; hosted cloud sync and reporting is free with an account (self-hosting is supported).</p>
+    <p><strong>clocked</strong> is automatic time tracking for Windows, macOS and Linux. A lightweight tray app clocks you in and out from real machine events — unlock, lock, sleep, and idle — so freelancers and small teams get honest hours without babysitting a timer. Sessions store locally, sync to the cloud, and produce a monthly timesheet by email even if the laptop was asleep at month-end. The desktop app is open source; hosted cloud sync and reporting is free and by invitation (self-hosting is supported).</p>
   </div>
 
   <h2>One-liner</h2>
-  <div class="card quote">Automatic Windows time tracking. No timers. Monthly timesheet by email.</div>
+  <div class="card quote">Automatic time tracking for Windows, macOS and Linux. No timers. Monthly timesheet by email.</div>
 
   <h2>Facts</h2>
   <div class="card">
     <ul>
-      <li><strong>Platform:</strong> Windows desktop (tray) + web dashboard</li>
+      <li><strong>Platform:</strong> Windows, macOS and Linux desktop (tray) + web dashboard</li>
       <li><strong>Desktop stack:</strong> Rust, local SQLite</li>
-      <li><strong>Cloud stack:</strong> Cloudflare Workers, D1, better-auth, Resend</li>
+      <li><strong>Cloud stack:</strong> Cloudflare Workers, D1, better-auth</li>
       <li><strong>License:</strong> MIT (desktop / repo)</li>
       <li><strong>Site:</strong> <a href="${SITE}/">${SITE}/</a></li>
       <li><strong>Download:</strong> <a href="${SITE}/download">${SITE}/download</a></li>
@@ -182,7 +181,7 @@ ${PUBLIC_FONT_HEAD}
   <h2>Contact</h2>
   <div class="card">
     <p>Product issues: GitHub Issues on the public repo.</p>
-    <p>Larger teams: use <strong>Talk to us</strong> on the homepage pricing section.</p>
+    <p>Teams: use <strong>Request team access</strong> on the <a href="/">home page</a>.</p>
   </div>
 </div>
 </body>
@@ -217,7 +216,7 @@ ${PUBLIC_FONT_HEAD}
   h1 { font-size:28px; margin:0 0 8px; }
   h2 { font-size:13px; margin:28px 0 10px; color:var(--amber); letter-spacing:.04em; text-transform:uppercase; font-family:var(--mono); }
   p, li { color:var(--muted); }
-  .card { background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:18px 20px; margin:14px 0; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:14px; padding:18px 20px; margin:14px 0; overflow-wrap:anywhere; }
   .card p { margin:0 0 10px; }
   .card p:last-child { margin:0; }
   code { font-family:var(--mono); font-size:13px; color:var(--fg); background:#0b0d13; padding:2px 6px; border-radius:6px; border:1px solid var(--border); }
@@ -269,7 +268,7 @@ ${PUBLIC_FONT_HEAD}
     <ul>
       <li>Page content, form fields, passwords, or keystrokes</li>
       <li>Screenshots or screen recordings</li>
-      <li>Browsing history history dumps (only the currently active tab’s host, when reporting is on)</li>
+      <li>Browsing history (only the currently active tab’s host, when reporting is on)</li>
       <li>Advertising identifiers or analytics cookies from this extension</li>
     </ul>
   </div>
@@ -305,7 +304,7 @@ ${PUBLIC_FONT_HEAD}
 
   <h2>Contact</h2>
   <div class="card">
-    <p>Questions: open an issue on <a href="https://github.com/DaveDushi/clocked">github.com/DaveDushi/clocked</a> or use Contact sales on <a href="${SITE}/">${SITE}</a>.</p>
+    <p>Questions: open an issue on <a href="https://github.com/DaveDushi/clocked">github.com/DaveDushi/clocked</a> or use Get access on <a href="${SITE}/">${SITE}</a>.</p>
   </div>
 </div>
 </body>

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { dashboardResponse } from "../.tmp-test/dashboard.js";
+import { createWorkspaceModel } from "../.tmp-test/workspace-model.js";
 import { selectPrimaryMembership } from "../.tmp-test/memberships.js";
 
 const html = await dashboardResponse().text();
@@ -31,10 +32,11 @@ function harness() {
   const context = {
     $, URL, URLSearchParams, Date, wsPrimaryMembership: selectPrimaryMembership,
     ws: { version: 0, overviewVersion: 0, annualVersion: 0 }, wsDialogs: [],
-    location: { href: "https://clocked.test/?month=2026-09", search: "?month=2026-09" },
+    document: { querySelector: () => null },
+    location: { href: "https://clocked.test/?month=2026-09", pathname: "/", search: "?month=2026-09" },
     history: { replaceState(_, __, path) { const url = new URL(path, "https://clocked.test"); context.location.href = url.href; context.location.search = url.search; } },
     localStorage: { getItem: (key) => storage.get(key), setItem: (key, value) => storage.set(key, value), removeItem: (key) => storage.delete(key) },
-    wsModel: { lastCompleteMonth: () => "2026-09", initials: () => "MA" },
+    wsModel: createWorkspaceModel(),
     personalView: { clear() {} }, memberView: { clear() {} },
     async wsRefreshTracking() {},
     wsCloseDialog() {}, wsRender() {}, wsRefreshSheet() {}, wsRenderBottom() {}, wsRenderPending() {},
@@ -52,10 +54,11 @@ function harness() {
     between("function isManagerRoleC(role)", "function roleLabel(role)") +
     between("function wsRoleTag(role)", '/** "Today"') +
     between("async function wsLoadOverview(keep)", "// ---- rendering ----") +
+    between("const wsLocalDate =", "function wsSetRange(") +
     between("function wsInvalidateSettings()", "function wsSelectSettings(scope)") +
     between("function wsMemberTarget(userId", "function wsOpenDay(") +
     between("function wsDayData()", "function wsSourceLabel(") +
-    between("function wsWorkspaceMemberships(me)", "\ninit();") +
+    between("function wsWorkspaceMemberships(me)", "\ninit().catch(") +
     '\nfunction wsIsTeam() { return ws.mode === "team"; }\nfunction wsLoadPage() { return wsLoadOverview(false); }',
     context,
   );
@@ -139,15 +142,22 @@ test("the roster separates non-tracking managers without displaying zero hours",
     { id:"manager", name:"Morgan Hale", role:"owner", tracking:"disabled", days:[], stats:{recordedDays:0,workedMinutes:0} },
     { id:"new", name:"Cy Lindqvist", role:"member", tracking:"no_device", days:[], stats:{recordedDays:0,workedMinutes:0} },
   ];
-  const context = { $, ws:{expanded:new Set(),query:"",period:"2026-10"}, wsVisibleMembers:()=>members, wsMembers:()=>members, wsEsc:v=>String(v), wsRoleTag:r=>r==="owner"?"Owner":"", wsArrow:"", wsOvertimeLabel:()=>"Off", wsRenderBottom(){}, wsModel:{pad:n=>String(n).padStart(2,"0"),daysInMonth:()=>31,initials:()=>"AB",duration:()=>"16h 00m"} };
-  runInNewContext(between("function wsRosterPage(", "function wsRenderBottom()"), context);
+  const context = { $, wsToday:()=>({y:2026,m:10,d:22}), location:{origin:"https://clocked.test"}, ws:{mode:"team",page:"timesheets",expanded:new Set(),query:"",period:"2026-10",overview:{members,today:"2026-10-22",overtimeMode:"disabled"}}, wsArrow:"", wsRenderBottom(){}, wsModel:createWorkspaceModel() };
+  runInNewContext(between("const wsEsc =", "const wsArrow =") + between("function wsCurrentPeriod()", "function wsCanEdit()") + between("function wsMembers()", "function wsTrackingLabel(") +
+    between("function wsRoleTag(", "function wsPeriodNotice()") + between("function wsPlural(", "function wsStamp(") + between("function wsOvertimeOn()", "function wsTeamFigures(") +
+    between("function wsVisibleMembers()", "function wsRenderBottom()") + between("function wsOvertimeLabel(", "function wsMemberDetail("), context);
   context.wsRenderRoster();
   assert.match($("wsRosterBody").innerHTML, /Ana Ruiz/);
-  assert.doesNotMatch($("wsRosterBody").innerHTML, /Morgan Hale|Cy Lindqvist|recorded days0/);
+  assert.doesNotMatch($("wsRosterBody").innerHTML, /Morgan Hale|Cy Lindqvist|0h 00m/);
   assert.match($("wsUntracked").innerHTML, /Morgan Hale/);
   assert.match($("wsUntracked").innerHTML, /Tracking off/);
   assert.match($("wsUntracked").innerHTML, /No device connected/);
-  assert.doesNotMatch($("wsUntracked").innerHTML, /Worked hours|0h|recorded days/);
+  assert.doesNotMatch($("wsUntracked").innerHTML, /Worked hours|\b0h\b|recorded days/);
+  members[1].stats={recordedDays:1,workedMinutes:60};
+  context.wsRenderRoster();
+  assert.match($("wsRosterBody").innerHTML, /Morgan Hale/, "hours recorded before tracking was turned off stay with the total");
+  assert.match($("wsRosterFoot").innerHTML, /17h 00m/);
+  members[1].stats={recordedDays:0,workedMinutes:0};
   members[1].tracking="tracking";
   context.wsRenderRoster();
   assert.match($("wsRosterBody").innerHTML, /Morgan Hale/);

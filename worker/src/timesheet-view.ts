@@ -60,8 +60,9 @@ export function createTimesheetView(options: Options) {
         view.select(day);
         options.busy(pending.has(generation + ":" + next.editUrl));
         options.message(saved.delete(next.key) ? "Saved." : "");
-      } catch {
+      } catch (error) {
         if (requestRevision !== revision) return;
+        console.error(error);
         options.message(saved.has(next.key)
           ? "Saved, but refresh failed. Displayed hours may be out of date."
           : "Could not load timesheet.", () => { void view.load(next); });

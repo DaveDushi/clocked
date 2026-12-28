@@ -88,10 +88,10 @@ test("invalid delivery settings fail in the existing order and leave settings un
     [{}, "at least one recipient required"],
     [{ ...chosen, recipients: "a@example.test" }, "at least one recipient required"],
     [{ ...chosen, recipients: Array(21).fill("bad") }, "too many recipients"],
-    [{ ...chosen, recipients: ["bad"], sendDay: 29 }, "invalid email"],
+    [{ ...chosen, recipients: ["bad"], sendDay: 29 }, "Enter a valid email address for every recipient."],
     [{ ...chosen, sendDay: 29, sendTime: "bad" }, "invalid send day"],
     [{ ...chosen, sendTime: "24:00", sendTimezone: "bad" }, "invalid send time"],
-    [{ ...chosen, sendTimezone: "Unknown/Timezone" }, "invalid timezone"],
+    [{ ...chosen, sendTimezone: "Unknown/Timezone" }, "Choose a timezone from the list, such as Europe/London."],
   ];
   for (const [body, error] of cases) {
     const response = await request(personal, body);

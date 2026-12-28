@@ -14,9 +14,9 @@ export function createWorkspaceModel() {
     entry: "End of entered time",
   };
   const REASONS: Record<string, string> = {
-    start: "app start", resume: "wake", unlock: "unlock", active: "activity",
-    call: "call", manual: "manual", idle: "idle", lock: "lock",
-    suspend: "sleep", shutdown: "shutdown", quit: "quit", crash: "crash", app: "app",
+    start: "app opened", resume: "computer woke", unlock: "computer unlocked", active: "activity",
+    call: "call", manual: "manual", idle: "no activity", lock: "screen locked",
+    suspend: "computer asleep", shutdown: "computer shut down", quit: "app closed", crash: "app stopped", app: "app",
     phone: "iPhone", limit: "8-hour limit (needs review)",
   };
   const WORK_SHADES = ["#49351d", "#705025", "#a57732", "#cf9845", "#f2b653"];
@@ -50,9 +50,52 @@ export function createWorkspaceModel() {
       return model.period(date.getUTCFullYear(), date.getUTCMonth() + 1);
     },
 
-    /** The default reporting month: the last one that has fully ended. */
-    lastCompleteMonth(today: { y: number; m: number }): string {
-      return model.shiftPeriod(model.period(today.y, today.m), -1);
+    addDays(date: string, count: number): string {
+      return new Date(Date.parse(date + "T00:00:00Z") + count * 86400000).toISOString().slice(0, 10);
+    },
+
+    /** Weekdays after `last` and before `today`, so today never counts as missed. */
+    missedWeekdays(last: string, today: string): number {
+      let missed = 0;
+      for (let date = model.addDays(last, 1); date < today && missed < 60; date = model.addDays(date, 1)) {
+        const day = new Date(date + "T00:00:00Z").getUTCDay();
+        if (day > 0 && day < 6) missed++;
+      }
+      return missed;
+    },
+
+    isDue(date: string, time: string, now: { date: string; time: string }): boolean {
+      return date > now.date || (date === now.date && time > now.time);
+    },
+
+    /** The next automatic email after `now` (local to the schedule), or null when it is off. */
+    nextSend(schedule: { day: number; time: string; weekly: boolean }, now: { date: string; time: string }) {
+      if (!schedule.day) return null;
+      if (schedule.weekly) {
+        for (let i = 0; i <= 7; i++) {
+          const date = model.addDays(now.date, i);
+          if ((new Date(date + "T00:00:00Z").getUTCDay() || 7) === schedule.day && model.isDue(date, schedule.time, now)) return { date, period: "" };
+        }
+        return null;
+      }
+      for (let i = 0; i <= 1; i++) {
+        const month = model.shiftPeriod(now.date.slice(0, 7), i);
+        const date = month + "-" + model.pad(schedule.day === 99 ? model.daysInMonth(month) : schedule.day);
+        if (model.isDue(date, schedule.time, now)) return { date, period: model.shiftPeriod(month, -1) };
+      }
+      return null;
+    },
+
+    /** Hour range that fits every day, so the bars in a list share one axis. */
+    axis(days: readonly { start?: string; end?: string }[]): { from: number; to: number } {
+      let from = 9 * 60, to = 17 * 60;
+      for (const day of days) {
+        if (!day.start || !day.end) continue;
+        const start = model.minutesOf(day.start), end = model.minutesOf(day.end);
+        from = Math.min(from, start);
+        to = Math.max(to, end <= start ? 1440 : end);
+      }
+      return { from: Math.floor(from / 60) * 60, to: Math.ceil(to / 60) * 60 };
     },
 
     monthLabel(period: string): string {
@@ -67,7 +110,7 @@ export function createWorkspaceModel() {
       const options = [];
       for (let i = 0; i < count; i++) {
         const value = model.shiftPeriod(current, -i);
-        options.push({ value, label: model.monthLabel(value) + (i === 0 ? " · in progress" : ""), current: i === 0 });
+        options.push({ value, label: model.monthLabel(value) + (i === 0 ? " (now)" : ""), current: i === 0 });
       }
       if (selected && selected < current && !options.some((o) => o.value === selected)) {
         options.push({ value: selected, label: model.monthLabel(selected), current: false });
@@ -95,6 +138,11 @@ export function createWorkspaceModel() {
       const dates = [];
       for (let d = 1; d <= last; d++) dates.push(period + "-" + model.pad(d));
       return dates;
+    },
+
+    /** A single session of 14 hours or more usually means recording got stuck. Counted in whole minutes, like the server. */
+    longSession(session: { sessionStartUtc: string; sessionEndUtc: string; checked?: boolean }): boolean {
+      return !session.checked && Math.round((Date.parse(session.sessionEndUtc) - Date.parse(session.sessionStartUtc)) / 60000) >= 14 * 60;
     },
 
     causeLabel(cause: string): string { return CAUSES[cause] || "Reason not recorded"; },
@@ -148,22 +196,21 @@ export function createWorkspaceModel() {
       return { offset, last, weeks: Math.ceil((offset + last) / 7) };
     },
 
+    /** Monday-first week columns covering `start` to `end`. */
     yearCalendar(year: number, start = year + "-01-01", end = year + "-12-31") {
       const first = Date.parse(start + "T00:00:00Z");
-      const offset = new Date(first).getUTCDay();
+      const offset = (new Date(first).getUTCDay() + 6) % 7;
       const last = Math.round((Date.parse(end + "T00:00:00Z") - first) / 86400000) + 1;
       const weeks = Math.ceil((offset + last) / 7);
       const dates = Array.from({ length: weeks * 7 }, (_, index) => {
         const day = index - offset;
         return day < 0 || day >= last ? "" : new Date(first + day * 86400000).toISOString().slice(0, 10);
       });
-      const months = Array.from({ length: 12 }, (_, month) => {
-        const date = new Date(Date.UTC(year, month, 1));
-        const monthStart = date.toISOString().slice(0, 10);
-        const monthEnd = new Date(Date.UTC(year, month + 1, 0)).toISOString().slice(0, 10);
-        const day = Math.max(0, Math.round((date.getTime() - first) / 86400000));
-        return { label: new Intl.DateTimeFormat("en", { month: "short", timeZone: "UTC" }).format(date), week: Math.floor((offset + day) / 7), visible: monthStart <= end && monthEnd >= start };
-      }).filter((month) => month.visible);
+      const months = [];
+      for (let month = start.slice(0, 7); month <= end.slice(0, 7); month = model.shiftPeriod(month, 1)) {
+        const day = Math.max(0, Math.round((Date.parse(month + "-01T00:00:00Z") - first) / 86400000));
+        months.push({ label: new Intl.DateTimeFormat("en", { month: "short", timeZone: "UTC" }).format(new Date(month + "-01T00:00:00Z")), week: Math.floor((offset + day) / 7) });
+      }
       return { weeks, dates, months };
     },
 
@@ -190,12 +237,12 @@ export function createWorkspaceModel() {
         breaksPerDay: days.length ? breakCount / days.length : 0 };
     },
 
-    sortMembers<T extends { name: string; stats: { recordedDays: number; avgBreakMinutes: number; breaksPerDay: number } }>(members: T[], sort: string): T[] {
+    sortMembers<T extends { name: string; stats: { recordedDays: number; workedMinutes: number; avgBreakMinutes: number; breaksPerDay: number } }>(members: T[], sort: string): T[] {
       return [...members].sort((a, b) => {
         if (sort === "name") return a.name.localeCompare(b.name);
         // People without recorded days have no rate to compare; keep them last.
         if (!a.stats.recordedDays || !b.stats.recordedDays) return (b.stats.recordedDays ? 1 : 0) - (a.stats.recordedDays ? 1 : 0) || a.name.localeCompare(b.name);
-        const key = sort === "breaks" ? "breaksPerDay" : "avgBreakMinutes";
+        const key = sort === "breaks" ? "breaksPerDay" : sort === "average" ? "avgBreakMinutes" : "workedMinutes";
         return b.stats[key] - a.stats[key] || a.name.localeCompare(b.name);
       });
     },

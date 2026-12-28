@@ -49,6 +49,10 @@ export interface TokenSummary {
   name: string;
   prefix: string;
   createdAt: string;
+  /** Whether an app has used this token. Set when listing. */
+  connected?: boolean;
+  /** When an app last used it, once it has synced with a server that records this. */
+  lastSync?: string | null;
 }
 
 export const MAX_DEVICE_TOKENS = 20;
@@ -126,12 +130,15 @@ export async function listTokens(env: Env, userId: string): Promise<TokenSummary
   const result = await env.DB.prepare(
     `SELECT id, COALESCE(name, 'Existing device') AS name,
             COALESCE(token_prefix, substr(token, 1, 12) || '…') AS prefix,
-            createdAt
+            createdAt,
+            (SELECT value FROM settings WHERE key = 'device:' || api_token.id || ':connected') AS seen
        FROM api_token WHERE userId = ? ORDER BY createdAt, id`,
   )
     .bind(userId)
-    .all<TokenSummary>();
-  return result.results ?? [];
+    .all<Omit<TokenSummary, "connected" | "lastSync"> & { seen: string | null }>();
+  return (result.results ?? []).map(({ seen, ...row }) => ({
+    ...row, connected: seen !== null, lastSync: seen && seen.includes("T") ? seen : null,
+  }));
 }
 
 /** Mint an additional device token without changing any existing token. */
@@ -172,7 +179,7 @@ export async function userIdForToken(env: Env, token: string): Promise<string | 
     .bind(tokenHash)
     .first<{ userId: string; id: string }>();
   if (byHash?.userId) {
-    await setSetting(env, `device:${byHash.id}:connected`, "1");
+    await setSetting(env, `device:${byHash.id}:connected`, new Date().toISOString());
     return byHash.userId;
   }
 
@@ -197,6 +204,6 @@ export async function userIdForToken(env: Env, token: string): Promise<string | 
   } catch {
     /* concurrent upgrade — auth still succeeded */
   }
-  await setSetting(env, `device:${byPlain.id}:connected`, "1");
+  await setSetting(env, `device:${byPlain.id}:connected`, new Date().toISOString());
   return byPlain.userId;
 }

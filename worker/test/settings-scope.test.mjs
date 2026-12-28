@@ -20,9 +20,11 @@ function harness({ mode = "team", role = "owner", plan = "team", managed = true,
     });
     return elements.get(id);
   };
+  const tablist = { hidden: false };
   const requests = [];
   const context = {
-    $, ws: { mode, me: {} }, orgId: "selected-team", orgRole: role, orgPlanKey: plan, orgCap: 50, memberCount: 5,
+    $, document: { querySelector: (selector) => { assert.equal(selector, "#dlgSettings [role=tablist]"); return tablist; } },
+    ws: { mode, me: {} }, orgId: "selected-team", orgRole: role, orgPlanKey: plan, orgCap: 50, memberCount: 5,
     emailMode: "manager", emailLoadVersion: 0, hoursLoadVersion: 0, inactivityLoadVersion: 0,
     wsIsTeam: () => mode === "team",
     wsShow: (id, visible) => $(id).classList.toggle("hidden", !visible),
@@ -36,7 +38,7 @@ function harness({ mode = "team", role = "owner", plan = "team", managed = true,
     },
   };
   runInNewContext(between("function isManagerRoleC(role)", "function roleLabel(role)") + email + save + scope, context);
-  return { context, $, requests, run: (code) => runInNewContext(code, context) };
+  return { context, $, requests, tablist, run: (code) => runInNewContext(code, context) };
 }
 const settle = () => new Promise((resolve) => setImmediate(resolve));
 
@@ -45,6 +47,7 @@ test("owner/admin settings separate personal effective delivery from selected te
     const h = harness({ role });
     h.run('wsSelectSettings("personal")'); await settle();
     assert.equal(h.$("settingsTeamTab").hidden, false);
+    assert.equal(h.tablist.hidden, false);
     assert.equal(h.$("setDesktop").parentId, "settingsPersonalPanel");
     assert.equal(h.$("setMyHours").parentId, "settingsPersonalPanel");
     assert.equal(h.$("setInactivity").parentId, "settingsTeamPanel");
@@ -68,6 +71,7 @@ test("workers, solo accounts, single-plan managers and operator-only users canno
     h.run('wsSelectSettings("team")'); await settle();
     assert.equal(h.$("settingsTeamTab").hidden, true);
     assert.equal(h.$("settingsTeamPanel").hidden, true);
+    assert.equal(h.tablist.hidden, true, "one tab on its own is not shown as a choice");
     assert.equal(h.$("settingsPersonalPanel").hidden, false);
     assert.equal(h.$("setWorkingHours").classes.has("hidden"), true);
     assert.deepEqual(h.requests.map((r) => r.path), ["/api/settings"]);

@@ -43,6 +43,7 @@ function entryBounds(entry: Entry, timezone: string): { start: Date; end: Date }
   const end = wallToUtc(endDay.getUTCFullYear(), endDay.getUTCMonth() + 1, endDay.getUTCDate(), eh, emi, 0, timezone);
   if (!(end.getTime() > start.getTime())) return "clock-out must be after clock-in";
   if (end.getTime() - start.getTime() > DAY_MS) return "session too long";
+  if (end.getTime() > Date.now() + 60_000) return "That time has not happened yet. Check the date and times.";
   return { start, end };
 }
 
@@ -106,7 +107,9 @@ export async function handleManualSession(
   if (req.method === "POST") {
     const entry = parseEntry(body);
     if (!entry) return json({ error: "invalid date or time" }, 400);
-    const dayTimezone = await timezoneForLocalDate(env, userId, entry.date, timezone);
+    // Someone without any recording yet means the clock in front of them, not the delivery zone.
+    const own = actorId === userId && typeof body.timezone === "string" ? validTimezoneOr(body.timezone, timezone) : timezone;
+    const dayTimezone = await timezoneForLocalDate(env, userId, entry.date, own);
     const bounds = entryBounds(entry, dayTimezone);
     if (typeof bounds === "string") return json({ error: bounds }, 400);
     if (!sessionInScope(bounds.start.toISOString(), scope, bounds.end.toISOString())) return json({ error: "Time must fall entirely within the selected work period." }, 403);

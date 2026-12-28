@@ -8,6 +8,7 @@ import { dashboardResponse } from "./dashboard";
 import { privacyPageResponse, termsPageResponse } from "./legal-pages";
 import {
   downloadExtensionResponse,
+  downloadLinuxResponse,
   downloadMacResponse,
   downloadResponse,
   downloadWinResponse,
@@ -32,7 +33,8 @@ import {
 import { buildAndSendReport, buildTeamReport, sendScheduledReports } from "./email";
 import { handleActivityIngest } from "./activity";
 import { handleIngest } from "./ingest";
-import { buildTimesheet } from "./report";
+import { buildTimesheet, vacationDates, weekStart } from "./report";
+import { readSent } from "./sent-log";
 import { handleManagerTimePolicy } from "./time-policy.js";
 import { breakStats } from "./break-stats";
 import { handleDocument, payrollDocuments } from "./tzav8-documents";
@@ -53,7 +55,7 @@ import {
   rotateToken,
   userIdForToken,
 } from "./tokens";
-import { previousMonthPeriod } from "./time";
+import { localYMD, previousMonthPeriod } from "./time";
 import { orgPlan, planCap, planLabel } from "./plans";
 import { ensureTeamOrg } from "./teams";
 import { handleAdminApprove, isApproved } from "./approval";
@@ -121,6 +123,9 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
   }
 
   // Landing page + dashboard (single self-contained app) and health check.
+  if (req.method === "HEAD" && ["/", "/press", "/news"].includes(url.pathname)) {
+    return new Response(null, { headers: { "content-type": "text/html; charset=utf-8" } });
+  }
   if (req.method === "GET" && url.pathname === "/") return dashboardResponse();
   if (req.method === "GET" && url.pathname === "/year") return yearPageResponse();
   if ((req.method === "GET" || req.method === "HEAD") &&
@@ -131,6 +136,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
   if (isDownloadMethod(req.method) && url.pathname === "/download")
     return downloadResponse(req.headers.get("user-agent"));
   if (isDownloadMethod(req.method) && url.pathname === "/download/mac") return downloadMacResponse();
+  if (isDownloadMethod(req.method) && url.pathname === "/download/linux") return downloadLinuxResponse();
   if (isDownloadMethod(req.method) && url.pathname === "/download/win") return downloadWinResponse();
   if (
     isDownloadMethod(req.method) &&
@@ -270,7 +276,20 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
       env, period, userId: user.id, ...options,
     });
     const documents = await payrollDocuments(env, user.id, report.tzav8 ?? [], options.organizationId);
-    return json({ ...report, documents, projects, sessions, recordedDays, stats: breakStats(recordedDays) });
+    const today = localYMD(new Date(), options.timezone);
+    const date = `${today.y}-${String(today.m).padStart(2, "0")}-${String(today.d).padStart(2, "0")}`;
+    // The week can begin in the previous month, so it is totalled on its own.
+    const week = date.startsWith(period)
+      ? (await buildTimesheet({ env, period: weekStart(date), userId: user.id, ...options, includeProjects: false })).report.totalMinutes : null;
+    const membership = await getPrimaryMembership(env, user.id);
+    const [own, team] = await Promise.all([
+      readSent(env, { kind: "personal", id: user.id }, period),
+      membership ? readSent(env, { kind: "team", id: membership.organizationId }, period) : Promise.resolve<Record<string, string>>({}),
+    ]);
+    const sent = [own[user.id], team[user.id]].filter(Boolean).sort().at(-1) ?? null;
+    return json({ ...report, documents, projects, sessions, recordedDays, stats: breakStats(recordedDays),
+      today: date, sent, ...(week === null ? {} : { weekMinutes: week }),
+      vacation: recordedDays.length || report.tzav8 ? vacationDates(report.days) : [] });
   }
 
   // The account holder's own year. Managers have no equivalent for their team.
@@ -300,12 +319,13 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
       user: { id: user.id, email: user.email, emailVerified: user.emailVerified, approved },
       operator: approved && isOperator(user),
       orgs,
-      work: approved ? await workState(env,user.id).then(async ({teams,active}) => ({
-        active, teams:await Promise.all(teams.map(async team => ({
+      work: approved ? await workState(env,user.id).then(async ({teams,active,changes}) => ({
+        active, mixed:changes.length > 1, teams:await Promise.all(teams.map(async team => ({
           ...team, permission:isManagerRole(team.role) ? "full" : await getWorkerEditPermission(env,team.id)
         })))
       })) : null,
       manager,
+      managers: primary && !manager ? await teamManagers(env, primary.organizationId) : [],
       tracking: approved ? await getTracking(env, user.id) : null,
       canEditTimes,
       canAddTimes: editPermission !== "none",
@@ -820,6 +840,7 @@ async function deleteUserClockedData(env: Env, userId: string): Promise<void> {
     env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM api_token WHERE userId = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM user_settings WHERE userId = ?`).bind(userId),
+    env.DB.prepare(`DELETE FROM settings WHERE instr(key, ?) = 1`).bind(`user:${userId}:sent:`),
     env.DB.prepare(`DELETE FROM activity_day WHERE user_id = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM session_deletions WHERE user_id = ?`).bind(userId),
   ];
@@ -830,6 +851,16 @@ async function deleteUserClockedData(env: Env, userId: string): Promise<void> {
       console.error("deleteUserClockedData step failed:", String((e as Error)?.message ?? e));
     }
   }
+}
+
+/** Who a worker can ask about their timesheet, owner first. */
+async function teamManagers(env: Env, organizationId: string): Promise<{ name: string; email: string }[]> {
+  const rows = await env.DB.prepare(
+    `SELECT u.name, u.email, m.role FROM member m JOIN user u ON u.id = m.userId
+      WHERE m.organizationId = ? ORDER BY CASE WHEN m.role LIKE '%owner%' THEN 0 ELSE 1 END, m.createdAt`,
+  ).bind(organizationId).all<{ name: string; email: string; role: string }>();
+  return rows.results.filter((row) => isManagerRole(row.role))
+    .map((row) => ({ name: row.name || row.email, email: row.email }));
 }
 
 function isEmail(s: string): boolean {

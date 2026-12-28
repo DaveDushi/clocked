@@ -2,7 +2,8 @@ import { getEffectiveSessionScope, getTeamSessionScope } from "./team-scope.js";
 import type { Env } from "./types";
 import { payrollDocuments, readDocument, type DutyDocument } from "./tzav8-documents.js";
 import { sendEmail } from "./email-provider.js";
-import { buildTimesheet, formatHours, isWorkDay, type HoursReport } from "./report.js";
+import { buildTimesheet, formatHours, vacationDates, type HoursReport } from "./report.js";
+import { recordSent } from "./sent-log.js";
 import { reportPeriodTitle } from "./time.js";
 import { getTeamReportFormat, listDeliveries } from "./delivery.js";
 import { isScheduleDue, periodForSchedule } from "./schedule.js";
@@ -38,7 +39,7 @@ function renderReportEmail(
   const title = reportPeriodTitle(period);
   const total = formatHours(report.totalMinutes);
   const worked = report.activeDays;
-  const vacation = report.days.filter((d) => d.minutes === 0 && !d.tzav8 && !d.scheduledOff && isWorkDay(d.date)).length;
+  const vacation = vacationDates(report.days).length;
   const accounting = report.paidLunchMinutes === undefined ? "" :
     `Includes ${formatHours(report.paidLunchMinutes)} paid lunch. Regular hours: ${formatHours(report.totalMinutes - (report.overtimeMinutes ?? 0))}. Overtime: ${formatHours(report.overtimeMinutes ?? 0)}.`;
 
@@ -215,6 +216,7 @@ export async function buildAndSendReport(
       .bind(period, userId, new Date().toISOString())
       .run();
   }
+  await recordSent(env, { kind: "personal", id: userId }, period, [userId]);
 
   return { ok: true, period, rows };
 }
@@ -303,6 +305,7 @@ export async function buildAndSendTeamReport(env: Env, period: string, opts: Tea
       "INSERT OR IGNORE INTO sent_reports (period, userId, sent_utc) VALUES (?, ?, ?)",
     ).bind(period, userId, new Date().toISOString())));
   }
+  await recordSent(env, { kind: "team", id: opts.organizationId }, period, userIds);
   return { ok: true, period, rows };
 }
 
