@@ -18,7 +18,7 @@
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use super::AppState;
@@ -72,6 +72,26 @@ pub(super) fn dismiss_after_hours_alert_if_showing() {
 /// Queue the idle-reclaim modal on the main thread.
 pub(super) fn defer_reclaim_prompt() {
     imp::defer(imp::Deferred::Reclaim);
+}
+
+type SignInResult = Result<crate::signin::SignedIn, String>;
+
+/// Outcome of the latest browser sign-in, waiting for a timer on the main
+/// thread that owns `AppState`.
+static SIGN_IN_RESULT: Mutex<Option<SignInResult>> = Mutex::new(None);
+
+/// Called on the sign-in thread.
+pub(super) fn sign_in_done(result: SignInResult) {
+    if let Ok(mut slot) = SIGN_IN_RESULT.lock() {
+        *slot = Some(result);
+    }
+}
+
+fn take_sign_in_result() {
+    let result = SIGN_IN_RESULT.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(result) = result {
+        with_state(|app| app.sign_in_finished(result));
+    }
 }
 
 /// Run a sync on a worker thread; it clears the overlap guard when done.
@@ -324,6 +344,14 @@ mod imp {
             fn menu_quit(&self, _s: Option<&AnyObject>) {
                 super::menu_quit();
             }
+            #[unsafe(method(menuSignIn:))]
+            fn menu_sign_in(&self, _s: Option<&AnyObject>) {
+                super::with_state(|app| app.sign_in());
+            }
+            #[unsafe(method(signInTick:))]
+            fn sign_in_tick(&self, _t: Option<&NSTimer>) {
+                super::take_sign_in_result();
+            }
             #[unsafe(method(menuSetToken:))]
             fn menu_set_token(&self, _s: Option<&AnyObject>) {
                 super::menu_set_token();
@@ -462,11 +490,12 @@ mod imp {
         add_item(&menu, mtm, controller, "Working for...", sel!(menuWork:));
         add_item(&menu, mtm, controller, "Sync now", sel!(menuSyncNow:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add_item(&menu, mtm, controller, "Sign in…", sel!(menuSignIn:));
         add_item(
             &menu,
             mtm,
             controller,
-            "Set sync token…",
+            "Use a sync token instead…",
             sel!(menuSetToken:),
         );
         let login = add_item(
@@ -558,6 +587,14 @@ mod imp {
                 21600.0,
                 target,
                 sel!(updateTick:),
+                None,
+                true,
+            );
+            // AppState lives on this thread, so it picks up finished sign-ins here.
+            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
+                1.0,
+                target,
+                sel!(signInTick:),
                 None,
                 true,
             );

@@ -26,6 +26,7 @@ mod keepalive;
 mod media;
 mod paths;
 mod secret;
+mod signin;
 mod sync;
 mod update;
 mod working_hours;

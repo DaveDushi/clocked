@@ -29,9 +29,9 @@ interface ZonedTimeInterval extends TimeInterval {
 /** Recorded clock-out reason that opened a break. "entry" marks time typed into
  * the dashboard, whose end says nothing about why the person stopped. */
 export type BreakCause =
-  | "idle" | "lock" | "suspend" | "shutdown" | "quit" | "crash" | "manual" | "entry" | "unknown";
+  | "idle" | "lock" | "suspend" | "shutdown" | "quit" | "crash" | "manual" | "limit" | "entry" | "unknown";
 
-const RECORDED_CAUSES = new Set(["idle", "lock", "suspend", "shutdown", "quit", "crash", "manual"]);
+const RECORDED_CAUSES = new Set(["idle", "lock", "suspend", "shutdown", "quit", "crash", "manual", "limit"]);
 
 function breakCause(row: SessionRow): BreakCause {
   if (row.edited_by != null) return "entry";

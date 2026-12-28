@@ -543,6 +543,29 @@ impl DesktopState {
         self.bridge.set_token(&self.config.bearer_token);
     }
 
+    /// Store the account a browser sign-in connected, keeping other settings.
+    pub fn finish_sign_in(
+        &mut self,
+        result: Result<crate::signin::SignedIn, String>,
+    ) -> Vec<Effect> {
+        let signed_in = match result {
+            Ok(signed_in) => signed_in,
+            Err(e) => return vec![Effect::Notify(e)],
+        };
+        let mut config = Config::load();
+        config.bearer_token = signed_in.token;
+        config.worker_url = signed_in.worker_url;
+        if let Err(e) = config.save() {
+            crate::logln!("sign-in save error: {e}");
+            return vec![Effect::Notify(format!("Could not save your sign-in: {e}"))];
+        }
+        self.reload();
+        vec![
+            Effect::Notify(format!("Signed in as {}.", signed_in.email)),
+            Effect::Sync,
+        ]
+    }
+
     fn clock_in(&mut self, reason: &str) {
         self.clock_in_at(reason, Utc::now());
     }

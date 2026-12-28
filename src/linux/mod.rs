@@ -61,6 +61,7 @@ struct AppState {
     sleep_clock: SleepClock,
     shut_down: bool,
     sleep_requests: Option<std::sync::mpsc::Receiver<sleep::Request>>,
+    sign_in_outcome: Option<std::sync::mpsc::Receiver<Result<crate::signin::SignedIn, String>>>,
 }
 
 impl Deref for AppState {
@@ -88,6 +89,7 @@ impl AppState {
             sleep_clock: SleepClock::new(),
             shut_down: false,
             sleep_requests: None,
+            sign_in_outcome: None,
         }
     }
 
@@ -123,6 +125,12 @@ impl AppState {
             }
         }
         self.last_locked = locked_now;
+
+        let outcome = self.sign_in_outcome.as_ref().map(|rx| rx.try_recv());
+        if let Some(Ok(result)) = outcome {
+            self.sign_in_outcome = None;
+            effects.extend(self.core.finish_sign_in(result));
+        }
 
         self.core.record_activity_tick();
         self.ticks = self.ticks.wrapping_add(1);
@@ -163,7 +171,7 @@ impl AppState {
     fn start_sync(&mut self, manual: bool) {
         if !self.config.is_configured() {
             if manual {
-                notify("Add your sync token in Settings first.");
+                notify("Sign in first: click the clocked icon and choose Sign in.");
             }
             return;
         }
@@ -222,6 +230,26 @@ impl AppState {
                 .stderr(Stdio::null())
                 .spawn();
         });
+    }
+
+    /// Sign in through the browser; `tick` picks up the outcome.
+    fn sign_in(&mut self) {
+        let (done, outcome) = std::sync::mpsc::channel();
+        self.sign_in_outcome = Some(outcome);
+        crate::signin::start(
+            self.config.effective_worker_url().to_string(),
+            |url| {
+                let _ = Command::new("xdg-open")
+                    .arg(url)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn();
+            },
+            move |result| {
+                let _ = done.send(result);
+            },
+        );
     }
 
     fn apply_settings(&mut self, update: settings::Update, autostart: bool) {
@@ -313,6 +341,14 @@ impl AppState {
         gtk::set_label(ui.today, &today);
         gtk::set_label(ui.pause, pause);
         gtk::set_label(ui.autostart, autostart);
+        gtk::set_label(
+            ui.sign_in,
+            if self.config.is_configured() {
+                "Sign in again…"
+            } else {
+                "Sign in…"
+            },
+        );
         gtk::tooltip(ui.indicator, &ui.icon_name, &format!("{status} · {today}"));
     }
 }
@@ -324,6 +360,7 @@ struct Ui {
     today: gtk::Widget,
     pause: gtk::Widget,
     autostart: gtk::Widget,
+    sign_in: gtk::Widget,
 }
 
 impl Ui {
@@ -340,6 +377,7 @@ impl Ui {
         gtk::menu_item(menu, "Working for...", Some(on_work), data);
         gtk::menu_item(menu, "Sync now", Some(on_sync), data);
         gtk::separator(menu);
+        let sign_in = gtk::menu_item(menu, "Sign in…", Some(on_sign_in), data);
         gtk::menu_item(menu, "Settings…", Some(on_settings), data);
         let autostart = gtk::menu_item(menu, "Enable start at login", Some(on_autostart), data);
         gtk::separator(menu);
@@ -355,6 +393,7 @@ impl Ui {
             today,
             pause,
             autostart,
+            sign_in,
         }
     }
 }
@@ -477,6 +516,10 @@ callback!(on_timesheet, |app: &mut AppState| {
 });
 callback!(on_sync, |app: &mut AppState| {
     app.start_sync(true);
+    Vec::new()
+});
+callback!(on_sign_in, |app: &mut AppState| {
+    app.sign_in();
     Vec::new()
 });
 unsafe extern "C" fn on_settings(_: gtk::Widget, data: *mut std::ffi::c_void) {

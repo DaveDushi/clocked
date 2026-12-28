@@ -38,6 +38,8 @@ import { breakStats } from "./break-stats";
 import { handleDocument, payrollDocuments } from "./tzav8-documents";
 import { handleDuty, dutyDetails } from "./tzav8";
 import { handleManualSession } from "./manual-session";
+import { capMobileSessions, handleMobileSessions } from "./mobile-sessions";
+import { handleDesktopExchange, handleDesktopPair, handleMobileDisconnect, handleMobileExchange, handleMobilePair } from "./mobile-pair";
 import { dutyEnabled, getWorkerEditPermission, canMutateSessions, getSelfEditPermission, handleWorkerPermissions } from "./worker-permissions.js";
 import { buildTeamOverview, parseSelection, sendTeamTimesheets } from "./team-overview";
 import { getEffectiveDelivery, getTeamDelivery, handleDeliverySettings } from "./delivery";
@@ -88,7 +90,12 @@ export default {
       );
       return;
     }
-    ctx.waitUntil(sendScheduledReports(env, now));
+    // Close overdue phone sessions first so a report sent this minute includes them.
+    ctx.waitUntil(
+      capMobileSessions(env)
+        .catch((e) => console.error("mobile session cap failed:", String((e as Error)?.message ?? e)))
+        .then(() => sendScheduledReports(env, now)),
+    );
   },
 } satisfies ExportedHandler<Env>;
 
@@ -235,6 +242,12 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     if (user instanceof Response) return user;
     const revoked = await revokeToken(env, user.id, tokenIdMatch[1]);
     return revoked ? json({ ok: true }) : json({ error: "device token not found" }, 404);
+  }
+
+  if (["/api/mobile/pair", "/api/desktop/pair"].includes(url.pathname) && req.method === "POST") {
+    const user = await requireActiveUser(req, env);
+    if (user instanceof Response) return user;
+    return (url.pathname === "/api/desktop/pair" ? handleDesktopPair : handleMobilePair)(req, env, user.id);
   }
 
   if (url.pathname === "/api/work") {
@@ -597,6 +610,22 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
       headers: { "content-type": "application/json", "cache-control": "no-store" },
     });
   }
+  if (req.method === "POST" && url.pathname === "/desktop/exchange") return handleDesktopExchange(req, env);
+  if (req.method === "POST" && url.pathname === "/mobile/exchange") return handleMobileExchange(req, env);
+  if (req.method === "POST" && url.pathname === "/mobile/disconnect") return handleMobileDisconnect(req, env);
+  if (url.pathname === "/mobile/sessions") {
+    if (!(await rateLimitAllowDurable(env.DB, `mobile:${ip}`, 120, 60_000))) {
+      return json({ error: "too many requests" }, 429);
+    }
+    const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+    const userId = await userIdForToken(env, bearer);
+    if (!userId) return json({ error: "unauthorized" }, 401);
+    if (!(await rateLimitAllowDurable(env.DB, `mobile:user:${userId}`, 120, 60_000))) {
+      return json({ error: "too many requests" }, 429);
+    }
+    if (!(await isApproved(env, userId))) return json({ error: "account pending approval" }, 403);
+    return handleMobileSessions(req, env, userId);
+  }
   if (req.method === "POST" && url.pathname === "/sessions") {
     if (!(await rateLimitAllowDurable(env.DB, `sessions:${ip}`, 60, 60_000))) {
       return json({ error: "too many requests" }, 429);
@@ -739,6 +768,10 @@ async function handleDataExport(env: Env, user: SessionUser): Promise<Response> 
   )
     .bind(user.id)
     .all();
+  // Phone recordings as the server timed them, before any correction.
+  const mobile = await env.DB.prepare(
+    "SELECT id, start_ms, end_ms, capped, timezone FROM mobile_session WHERE user_id = ? ORDER BY start_ms",
+  ).bind(user.id).all();
   let activity: unknown[] = [];
   try {
     const act = await env.DB.prepare(
@@ -756,6 +789,7 @@ async function handleDataExport(env: Env, user: SessionUser): Promise<Response> 
     exportedAt: new Date().toISOString(),
     user: { id: user.id, email: user.email },
     sessions: sessions.results ?? [],
+    mobileSessions: mobile.results,
     activity,
   };
   return new Response(JSON.stringify(body, null, 2), {
@@ -771,6 +805,7 @@ async function handleDataExport(env: Env, user: SessionUser): Promise<Response> 
 async function deleteUserClockedData(env: Env, userId: string): Promise<void> {
   const steps = [
     env.DB.prepare("DELETE FROM tzav8 WHERE user_id = ?").bind(userId),
+    env.DB.prepare(`DELETE FROM mobile_session WHERE user_id = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM api_token WHERE userId = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM user_settings WHERE userId = ?`).bind(userId),

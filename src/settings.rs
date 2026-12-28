@@ -57,6 +57,11 @@ const ID_TOKEN_HINT: i32 = 1027;
 const ID_STORE_TITLES: i32 = 1028;
 /// Advanced: optional app/project attribution (off by default).
 const ID_TRACK_PROJECTS: i32 = 1029;
+const ID_SIGN_IN: i32 = 1030;
+const ID_ACCOUNT: i32 = 1031;
+
+/// Posted to an open settings window after a sign-in attempt ends. WPARAM: 1 if it worked.
+const WM_ACCOUNT_CHANGED: u32 = WM_APP + 1;
 // Tab control + Projects (bucket) tab controls.
 const ID_TABS: i32 = 900;
 const ID_RULES_HELP: i32 = 1200;
@@ -81,12 +86,11 @@ const ID_BUCKET_HINT: i32 = 1217;
 /// Special first bucket: apps here are ignored as Non-work.
 const BUCKET_NON_WORK: &str = "Non-work";
 
-// Every General-tab control except Advanced-gated rows (worker URL, track projects)
+// Every General-tab control except Advanced-gated rows (`ADVANCED_IDS`)
 // and project-only privacy (store_titles).
 const GENERAL_CORE_IDS: &[i32] = &[
-    ID_LBL_TOKEN,
-    ID_TOKEN,
-    ID_TOKEN_HINT,
+    ID_SIGN_IN,
+    ID_ACCOUNT,
     ID_LBL_IDLE,
     ID_LBL_TARGET,
     ID_IDLE,
@@ -106,6 +110,14 @@ const GENERAL_CORE_IDS: &[i32] = &[
     ID_AUTOSTART,
     ID_KEEPALIVE,
     ID_ADVANCED,
+];
+const ADVANCED_IDS: &[i32] = &[
+    ID_WORKER_URL_LABEL,
+    ID_WORKER_URL,
+    ID_TRACK_PROJECTS,
+    ID_LBL_TOKEN,
+    ID_TOKEN,
+    ID_TOKEN_HINT,
 ];
 const PROJECT_IDS: &[i32] = &[
     ID_RULES_HELP,
@@ -141,8 +153,9 @@ enum MemberKey {
 struct Ctx {
     main_hwnd: isize,
     saved_msg: u32,
+    sign_in_msg: u32,
     font: HFONT,
-    /// Whether the Advanced (Worker URL / track projects) row is currently
+    /// Whether the Advanced (Worker URL / track projects / token) rows are currently
     /// revealed. Tracked so a tab switch back to General can restore it correctly.
     advanced: Cell<bool>,
     /// Whether this window was opened with project tracking UI (tabs + buckets).
@@ -182,7 +195,7 @@ unsafe fn ui_font() -> HFONT {
 }
 
 /// Open the settings window (or focus it if already open).
-pub fn open(main_hwnd_raw: isize, saved_msg: u32) {
+pub fn open(main_hwnd_raw: isize, saved_msg: u32, sign_in_msg: u32) {
     unsafe {
         let Ok(module) = GetModuleHandleW(None) else {
             return;
@@ -200,12 +213,13 @@ pub fn open(main_hwnd_raw: isize, saved_msg: u32) {
 
         let projects_ui = Config::load().track_projects;
         // Compact layout when projects are off (no tabs / bucket board).
-        let (w, h) = if projects_ui { (520, 700) } else { (520, 540) };
+        let (w, h) = if projects_ui { (520, 700) } else { (520, 616) };
         let x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2;
         let y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
         let ctx = Box::into_raw(Box::new(Ctx {
             main_hwnd: main_hwnd_raw,
             saved_msg,
+            sign_in_msg,
             font: ui_font(),
             advanced: Cell::new(false),
             projects_ui,
@@ -237,6 +251,20 @@ pub fn open(main_hwnd_raw: isize, saved_msg: u32) {
                 crate::logln!("settings window error: {e}");
                 drop(Box::from_raw(ctx));
             }
+        }
+    }
+}
+
+/// Tell the settings window, if it is open, that a sign-in attempt ended.
+pub fn refresh_account(signed_in: bool) {
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(CLASS, PCWSTR::null()) {
+            let _ = PostMessageW(
+                Some(hwnd),
+                WM_ACCOUNT_CHANGED,
+                WPARAM(signed_in as usize),
+                LPARAM(0),
+            );
         }
     }
 }
@@ -292,6 +320,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     let _ = DestroyWindow(hwnd);
                 }
                 (ID_ADVANCED, _) => toggle_advanced(hwnd),
+                (ID_SIGN_IN, _) => start_sign_in(hwnd),
                 (ID_ADD_BUCKET, _) => bucket_add(hwnd),
                 (ID_DEL_BUCKET, _) => bucket_delete(hwnd),
                 (ID_ADD_TO, _) => bucket_add_selected_app(hwnd),
@@ -307,6 +336,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 _ => return DefWindowProcW(hwnd, msg, wp, lp),
             }
+            LRESULT(0)
+        }
+        WM_ACCOUNT_CHANGED => {
+            let c = Config::load();
+            if wp.0 == 1 {
+                // The server may have moved; Save must not restore the old address.
+                set_text(hwnd, ID_WORKER_URL, c.effective_worker_url());
+            }
+            show_account(hwnd, &c);
             LRESULT(0)
         }
         WM_NOTIFY => {
@@ -370,30 +408,8 @@ unsafe fn build_controls(hwnd: HWND) {
     let y0 = if projects_ui { 44 } else { 20 };
 
     // --- General page (y positions relative to y0 so layout works with/without tabs) ---
-    // Token is password-masked; leave blank to keep the saved token (never shown).
-    label_id(hwnd, ID_LBL_TOKEN, "Sync token", m, y0, fw, lh, hinst, font);
-    edit(
-        hwnd,
-        ID_TOKEN,
-        m,
-        y0 + 22,
-        fw,
-        eh,
-        WINDOW_STYLE(ES_PASSWORD as u32),
-        hinst,
-        font,
-    );
-    label_id(
-        hwnd,
-        ID_TOKEN_HINT,
-        "Leave blank to keep. Same token for sync + Chrome extension bridge.",
-        m,
-        y0 + 52,
-        fw,
-        lh,
-        hinst,
-        font,
-    );
+    button(hwnd, ID_SIGN_IN, "Sign in", m, y0, 154, hinst, font, false);
+    label_id(hwnd, ID_ACCOUNT, "", m, y0 + 40, fw, lh, hinst, font);
 
     label_id(
         hwnd,
@@ -566,6 +582,40 @@ unsafe fn build_controls(hwnd: HWND) {
         m,
         advanced_y + 92,
         fw,
+        hinst,
+        font,
+    );
+    // Token is password-masked; leave blank to keep the saved token (never shown).
+    label_id(
+        hwnd,
+        ID_LBL_TOKEN,
+        "Sync token (only if you can't sign in, or use the Chrome extension)",
+        m,
+        advanced_y + 122,
+        fw,
+        lh,
+        hinst,
+        font,
+    );
+    edit(
+        hwnd,
+        ID_TOKEN,
+        m,
+        advanced_y + 144,
+        fw,
+        eh,
+        WINDOW_STYLE(ES_PASSWORD as u32),
+        hinst,
+        font,
+    );
+    label_id(
+        hwnd,
+        ID_TOKEN_HINT,
+        "",
+        m,
+        advanced_y + 174,
+        fw,
+        lh,
         hinst,
         font,
     );
@@ -770,7 +820,7 @@ unsafe fn build_controls(hwnd: HWND) {
     }
 
     // --- Shared footer buttons ---
-    let footer_y = if projects_ui { 620 } else { 460 };
+    let footer_y = if projects_ui { 620 } else { 536 };
     button(
         hwnd,
         ID_CANCEL,
@@ -1266,7 +1316,7 @@ unsafe fn current_tab(hwnd: HWND) -> i32 {
 }
 
 /// Show the controls for the active tab and hide the rest. Advanced-gated
-/// rows (worker URL, track projects) only when Advanced is revealed.
+/// rows (worker URL, track projects, token) only when Advanced is revealed.
 unsafe fn apply_visibility(hwnd: HWND) {
     let (advanced, projects_ui) = match GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Ctx {
         p if !p.is_null() => ((*p).advanced.get(), (*p).projects_ui),
@@ -1283,9 +1333,9 @@ unsafe fn apply_visibility(hwnd: HWND) {
         }
         show_ctrl(hwnd, ID_STORE_TITLES, general);
     }
-    show_ctrl(hwnd, ID_WORKER_URL_LABEL, general && advanced);
-    show_ctrl(hwnd, ID_WORKER_URL, general && advanced);
-    show_ctrl(hwnd, ID_TRACK_PROJECTS, general && advanced);
+    for &id in ADVANCED_IDS {
+        show_ctrl(hwnd, id, general && advanced);
+    }
     if let Ok(h) = GetDlgItem(Some(hwnd), ID_ADVANCED) {
         let text = if advanced {
             wide("Hide advanced")
@@ -1565,24 +1615,62 @@ unsafe fn toggle_advanced(parent: HWND) {
     apply_visibility(parent);
 }
 
+/// Sign in to the server in the Worker URL box, which may not be saved yet.
+unsafe fn start_sign_in(hwnd: HWND) {
+    let Some(ctx) = ctx_ref(hwnd) else {
+        return;
+    };
+    let target = Config {
+        worker_url: get_text(hwnd, ID_WORKER_URL),
+        ..Default::default()
+    };
+    let url = Box::into_raw(Box::new(target.effective_worker_url().to_string()));
+    let main = HWND(ctx.main_hwnd as *mut c_void);
+    if PostMessageW(Some(main), ctx.sign_in_msg, WPARAM(url as usize), LPARAM(0)).is_err() {
+        drop(Box::from_raw(url));
+        return;
+    }
+    set_text(hwnd, ID_ACCOUNT, "Finish signing in in your browser.");
+}
+
+/// Show whether this computer is connected, and which token it uses.
+unsafe fn show_account(hwnd: HWND, c: &Config) {
+    let token = c.bearer_token.trim();
+    let connected = !token.is_empty();
+    set_text(
+        hwnd,
+        ID_SIGN_IN,
+        if connected {
+            "Sign in again"
+        } else {
+            "Sign in"
+        },
+    );
+    set_text(
+        hwnd,
+        ID_ACCOUNT,
+        if connected {
+            "This computer is connected to your account."
+        } else {
+            "Not signed in. Your time stays on this computer until you do."
+        },
+    );
+    let hint = if connected {
+        let prefix: String = token.chars().take(12).collect();
+        format!("Saved token: {prefix}…  Leave blank to keep it.")
+    } else {
+        "Paste a clk_… token from Settings on the Clocked website.".to_string()
+    };
+    set_text(hwnd, ID_TOKEN_HINT, &hint);
+}
+
 /// Fill controls from the current config.
 unsafe fn populate(hwnd: HWND) {
     let c = Config::load();
     set_text(hwnd, ID_WORKER_URL, c.effective_worker_url());
     // Never put the full token in the edit box — leave empty so Save keeps it.
     set_text(hwnd, ID_TOKEN, "");
-    if !c.bearer_token.is_empty() {
-        let prefix = if c.bearer_token.len() > 12 {
-            format!("{}…", &c.bearer_token[..12])
-        } else {
-            "saved".to_string()
-        };
-        set_text(
-            hwnd,
-            ID_TOKEN_HINT,
-            &format!("Saved token: {prefix}  ·  leave blank to keep · paste new clk_… to replace"),
-        );
-    }
+    show_account(hwnd, &c);
     // Shown in minutes; stored in seconds.
     set_text(hwnd, ID_IDLE, &(c.idle_timeout_secs / 60).to_string());
     set_text(hwnd, ID_TARGET, &fmt_hours(c.target_hours));

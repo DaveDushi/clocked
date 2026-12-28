@@ -11,6 +11,7 @@ that emails a monthly report — whether or not your laptop is awake at month-en
 | | |
 |--|--|
 | **Desktop** | Open source (MIT), Windows/macOS/Linux tray, local SQLite source of truth |
+| **[iPhone](mobile/README.md)** | Manual sessions, widgets and Live Activities on iOS 18+. Includes Mac build and Simulator instructions. |
 | **Cloud** | Optional free hosted account for sync, dashboard, teams, email timesheets |
 | **Self-host** | Point the app at your own Worker |
 
@@ -128,7 +129,7 @@ Run `clocked.exe`. It creates `%APPDATA%\clocked\data\` containing:
 
 Right-click the tray icon for a short status (tracking / today; with project
 tracking on, also top projects and sites), **Pause**, **Open timesheet**,
-**Settings**, optional **Sync now**, **Check for updates**, and **Quit**. When a
+**Settings**, **Sign in** until the computer is connected, optional **Sync now**, **Check for updates**, and **Quit**. When a
 newer release exists the update line becomes a download link; otherwise it
 re-checks GitHub. The **Settings** window edits `config.toml` (sync, idle, goal,
 working hours) plus:
@@ -153,15 +154,21 @@ Local-only mode works with no config — it just won't sync or email.
 
 ### Enable syncing
 
-Open the Worker's URL in a browser, **Create account**, add a named device, and
-copy the **sync token** it shows you (starts with `clk_`). Each computer can have
-its own token, so adding or revoking one device does not disconnect the others.
-Then right-click
-the tray icon ? **Settings?**, paste the token into **Bearer token**, and click
-**Save** ? syncing starts automatically (no restart needed). The app defaults to
-`https://clocked.easytomanage.com`; changing the Worker URL is tucked under
-**Advanced settings** for self-hosted/dev installs. This writes the same
-`%APPDATA%\clocked\data\config.toml`:
+Click the tray icon and choose **Sign in** (**Sign in…** on macOS and Linux).
+Your browser opens the Clocked website. Sign in there, choose **Connect
+computer**, and syncing starts. The computer appears by name under **Settings →
+Desktop app and devices**, where you can revoke it without disconnecting your
+other devices.
+
+To connect by hand instead, add a named device on that page and copy the **sync
+token** it shows you (starts with `clk_`). On Windows and Linux, paste it into
+**Settings → Advanced settings → Sync token** and click **Save**. On macOS choose
+**Use a sync token instead…** from the menu. Use this route if you want the
+Chrome extension, because the extension needs a copy of the same token.
+
+The app defaults to `https://clocked.easytomanage.com`. For self-hosted installs,
+change the Worker URL under **Advanced settings** first. These settings are saved
+in `%APPDATA%\clocked\data\config.toml`:
 
 ```toml
 worker_url   = "https://clocked.easytomanage.com"

@@ -458,7 +458,7 @@ ${FONT_HEAD}
 
   /* ---------- request hosted access ---------- */
   #accessRequestModal .modal-card { max-height:calc(100dvh - 40px); overflow:auto; }
-  #verifyGate { max-width:520px; margin:24px auto; }
+  #verifyGate, #pairGate { max-width:520px; margin:24px auto; }
 
   .muted { color:var(--muted); }
   .msg { font-size:13px; margin-top:10px; min-height:18px; }
@@ -680,6 +680,16 @@ ${WORKSPACE_STYLE}
       <div id="invitationMsg" class="msg" role="status"></div>
       <button id="retryInvitation" class="ghost" type="button">Try again</button>
       <button id="dismissTeamInvitation" class="ghost hidden" type="button">Not now</button>
+    </div>
+
+    <!-- Opened by the iPhone or desktop app to sign in. showPairing() fills in the wording. -->
+    <div id="pairGate" class="card hidden">
+      <h3 id="pairTitle"></h3>
+      <p>You're signed in as <b id="pairAccount" style="overflow-wrap:anywhere"></b>.</p>
+      <p id="pairHint" class="hint"></p>
+      <button id="connectDevice" type="button"></button>
+      <div id="pairMsg" class="msg" role="status"></div>
+      <a id="pairReturn" class="hidden">Return to the Clocked app</a>
     </div>
 
     <!-- Product UI — only after email verification. Tabbed to keep the page short. -->
@@ -983,6 +993,7 @@ async function init() {
     setMode("signin");
     const params = new URLSearchParams(location.search);
     if (params.has("invitation") || params.has("individualInvitation")) openAuth("signup");
+    else if (pairClient(params)) openAuth("signin");
   }
 }
 
@@ -1011,6 +1022,7 @@ async function afterLogin(fresh) {
     setAccessStage("approval");
     return;
   }
+  if (showPairing(me.user.email)) return;
   setAccessStage("app");
   $("operatorInvites").classList.toggle("hidden", !me.operator);
   await startWorkspace(me);
@@ -1020,9 +1032,68 @@ async function afterLogin(fresh) {
 function setAccessStage(stage) {
   $("verifyGate").classList.toggle("hidden", stage !== "verify");
   $("approvalGate").classList.toggle("hidden", stage !== "approval");
+  $("pairGate").classList.toggle("hidden", stage !== "pair");
   $("appMain").classList.toggle("hidden", stage !== "app");
   document.body.classList.toggle("ws-mode", stage === "app");
 }
+
+function pairClient(params) {
+  if (params.get("desktop") === "1") return {
+    path: "/api/desktop/pair", port: Number(params.get("port")), title: "Connect this computer?", button: "Connect computer", device: "this computer",
+    hint: "The Clocked app on this computer will sync its recorded time to this account and can open your timesheet signed in. Only continue if you started this from the app. To use another account, sign out first. You can revoke this computer later in Settings.",
+  };
+  if (params.get("iphone") === "1") return {
+    path: "/api/mobile/pair", title: "Connect your iPhone?", button: "Connect iPhone", device: "this iPhone",
+    hint: "The Clocked app on this iPhone will be able to clock in and out and see and edit phone sessions for this account. Only continue if you started this from the app. To use another account, sign out first. You can revoke this iPhone later in Settings.",
+  };
+  return null;
+}
+function showPairing(email) {
+  const params = new URLSearchParams(location.search);
+  const client = pairClient(params);
+  if (!client) return false;
+  const key = /^[A-Za-z0-9_-]{43}$/;
+  const valid = key.test(params.get("state") || "") && key.test(params.get("challenge") || "")
+    && (client.port === undefined || (Number.isInteger(client.port) && client.port >= 1024 && client.port <= 65535));
+  $("pairTitle").textContent = client.title;
+  $("pairHint").textContent = client.hint;
+  $("connectDevice").textContent = client.button;
+  $("pairAccount").textContent = email;
+  $("connectDevice").disabled = !valid;
+  $("pairMsg").textContent = valid ? "" : "This sign-in link is incomplete. Close this page and try again from the Clocked app.";
+  $("pairMsg").className = valid ? "msg" : "msg err";
+  $("pairReturn").classList.add("hidden");
+  setAccessStage("pair");
+  return true;
+}
+$("connectDevice").onclick = async () => {
+  if ($("connectDevice").disabled) return;
+  $("connectDevice").disabled = true;
+  $("pairMsg").textContent = "Connecting...";
+  $("pairMsg").className = "msg";
+  const params = new URLSearchParams(location.search);
+  const client = pairClient(params);
+  let error = "Could not reach Clocked. Check your connection and try again.";
+  try {
+    const r = await api(client.path, { method: "POST", body: JSON.stringify({ state: params.get("state"), challenge: params.get("challenge"), port: client.port }) });
+    const data = await r.json().catch(() => ({}));
+    if (r.ok && data.url) {
+      $("pairMsg").textContent = "Returning to the Clocked app...";
+      $("pairMsg").className = "msg ok";
+      $("pairReturn").href = data.url;
+      $("pairReturn").classList.remove("hidden");
+      location.href = data.url;
+      return;
+    }
+    error = r.status === 409 ? "This account has reached its device limit. Revoke a device in Settings on the Clocked website, then try again."
+      : r.status === 429 ? "Too many attempts. Try again in an hour."
+      : r.status === 401 ? "Your session ended. Sign out, then sign in again."
+      : "Could not connect " + client.device + ". Please try again.";
+  } catch {}
+  $("pairMsg").textContent = error;
+  $("pairMsg").className = "msg err";
+  $("connectDevice").disabled = false;
+};
 
 async function fetchMe() {
   const r = await api("/api/me");

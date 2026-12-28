@@ -10,12 +10,14 @@ export function createWorkspaceModel() {
     quit: "App closed",
     crash: "App stopped unexpectedly",
     manual: "Manual clock-out",
+    limit: "Stopped at the 8-hour phone limit",
     entry: "End of entered time",
   };
   const REASONS: Record<string, string> = {
     start: "app start", resume: "wake", unlock: "unlock", active: "activity",
     call: "call", manual: "manual", idle: "idle", lock: "lock",
     suspend: "sleep", shutdown: "shutdown", quit: "quit", crash: "crash", app: "app",
+    phone: "iPhone", limit: "8-hour limit (needs review)",
   };
   const WORK_SHADES = ["#49351d", "#705025", "#a57732", "#cf9845", "#f2b653"];
   const WORK_LEVELS = ["Under 2 hours", "2 to under 4 hours", "4 to under 6 hours", "6 to under 8 hours", "8 hours or more"];

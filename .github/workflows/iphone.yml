@@ -1,0 +1,19 @@
+name: iPhone
+
+on:
+  pull_request:
+    paths:
+      - "mobile/**"
+      - ".github/workflows/iphone.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulator:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: brew install xcodegen
+      - run: bash mobile/check.sh

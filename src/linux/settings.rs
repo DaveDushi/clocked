@@ -12,8 +12,9 @@ pub(super) struct Update {
 
 /// Show the Linux equivalent of the Windows General settings page.
 ///
-/// The token field is deliberately empty: an empty value keeps the secret
-/// already stored in the desktop keyring, while a new value replaces it.
+/// Signing in happens from the tray menu. The token field under Advanced is
+/// deliberately empty: an empty value keeps the secret already stored in the
+/// desktop keyring, while a new value replaces it.
 pub(super) fn show(current: &Config, autostart: bool) -> Option<Update> {
     let dialog = gtk::dialog("clocked settings", 560, 600);
     let area = gtk::dialog_content(dialog, 20);
@@ -27,9 +28,12 @@ pub(super) fn show(current: &Config, autostart: bool) -> Option<Update> {
     let form = gtk::grid(8, 12);
     gtk::pack(page, form, false);
 
-    gtk::grid_attach(form, gtk::label("Sync token"), 0, 0, 2);
-    let token = gtk::entry("", "Leave blank to keep the saved clk_… token", true);
-    gtk::grid_attach(form, token, 0, 1, 2);
+    let account = if current.is_configured() {
+        "This computer is connected to your account."
+    } else {
+        "Not signed in. Choose Sign in from the clocked tray menu to sync."
+    };
+    gtk::grid_attach(form, gtk::label(account), 0, 0, 2);
 
     gtk::grid_attach(form, gtk::label("Idle timeout (minutes; 0 = off)"), 0, 2, 1);
     gtk::grid_attach(form, gtk::label("Daily goal (hours; 0 = hide)"), 1, 2, 1);
@@ -103,6 +107,15 @@ pub(super) fn show(current: &Config, autostart: bool) -> Option<Update> {
         0,
     );
     gtk::grid_attach(advanced, retention, 0, 3, 1);
+    gtk::grid_attach(
+        advanced,
+        gtk::label("Sync token (only if you can't sign in, or use the Chrome extension)"),
+        0,
+        4,
+        1,
+    );
+    let token = gtk::entry("", "Leave blank to keep the saved clk_… token", true);
+    gtk::grid_attach(advanced, token, 0, 5, 1);
     gtk::pack(page, gtk::expander("Advanced settings", advanced), false);
 
     gtk::dialog_button(dialog, "Cancel", gtk::RESPONSE_CANCEL);
@@ -116,8 +129,9 @@ pub(super) fn show(current: &Config, autostart: bool) -> Option<Update> {
         Some(Update {
             config: Config {
                 worker_url: gtk::entry_text(worker_url).trim().to_string(),
+                // A browser sign-in may have replaced the token while this was open.
                 bearer_token: if token_field.is_empty() {
-                    current.bearer_token.clone()
+                    Config::load().bearer_token
                 } else {
                     token_field
                 },

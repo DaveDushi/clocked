@@ -39,6 +39,10 @@ const WM_PROMPT_AFTER_HOURS: u32 = WM_APP + 3;
 const WM_SETTINGS_SAVED: u32 = WM_APP + 4;
 const WM_UPDATE_CHECK_DONE: u32 = WM_APP + 5;
 const WM_PROMPT_IDLE_RECLAIM: u32 = WM_APP + 6;
+/// WPARAM: `Box<String>` with the Worker URL to sign in to.
+const WM_SIGN_IN: u32 = WM_APP + 7;
+/// WPARAM: `Box<Result<SignedIn, String>>`.
+const WM_SIGN_IN_DONE: u32 = WM_APP + 8;
 const TIMER_HEARTBEAT: usize = 1;
 const TIMER_SYNC: usize = 2;
 const TIMER_UPDATE_CHECK: usize = 3;
@@ -61,6 +65,7 @@ const IDM_PAUSE: usize = 106;
 const IDM_SETTINGS: usize = 107;
 const IDM_DOWNLOAD_UPDATE: usize = 108;
 const IDM_WORK_TEAM: usize = 109;
+const IDM_SIGN_IN: usize = 110;
 
 // Keep the tray short: a few project lines, at most one site line.
 const BREAKDOWN_MAX_ROWS: usize = 3;
@@ -120,7 +125,7 @@ impl AppState {
                 crate::tray::notify(
                     &self.nid,
                     "clocked",
-                    "Add your sync token in Settings first.",
+                    "Sign in first: click the clocked icon and choose Sign in.",
                 );
             }
             return;
@@ -545,6 +550,16 @@ fn open_url(url: &str) {
     }
 }
 
+/// Sign in through the browser and post the outcome back to the window thread.
+fn sign_in(hwnd: HWND, worker_url: String) {
+    let hwnd_raw = hwnd.0 as isize;
+    crate::signin::start(worker_url, open_url, move |result| unsafe {
+        let ptr = Box::into_raw(Box::new(result));
+        let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
+        let _ = PostMessageW(Some(hwnd), WM_SIGN_IN_DONE, WPARAM(ptr as usize), LPARAM(0));
+    });
+}
+
 /// Build and show the tray context menu. Uses `TPM_RETURNCMD` and holds no
 /// borrow of `AppState` while `TrackPopupMenu` pumps its own modal loop.
 unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
@@ -644,6 +659,9 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
 
     // —— Primary actions ——
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+    if !configured {
+        let _ = AppendMenuW(menu, MF_STRING, IDM_SIGN_IN, w!("Sign in"));
+    }
     let pause_label = if clocked_in {
         w!("Pause")
     } else {
@@ -695,7 +713,8 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
             let effects = (*ptr).core.toggle_pause();
             apply_effects(ptr, effects);
         }
-        IDM_SETTINGS => crate::settings::open(hwnd.0 as isize, WM_SETTINGS_SAVED),
+        IDM_SIGN_IN => sign_in(hwnd, worker_url),
+        IDM_SETTINGS => crate::settings::open(hwnd.0 as isize, WM_SETTINGS_SAVED, WM_SIGN_IN),
         IDM_OPEN_TIMESHEET => {
             // Open the dashboard already signed in: swap the sync token for a
             // one-time login URL off the UI thread (network), falling back to
@@ -800,6 +819,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             (*ptr).core.reload();
             (*ptr).do_sync();
             (*ptr).update_tooltip();
+            LRESULT(0)
+        }
+        WM_SIGN_IN => {
+            let raw = wparam.0 as *mut String;
+            if !raw.is_null() {
+                sign_in(hwnd, *Box::from_raw(raw));
+            }
+            LRESULT(0)
+        }
+        WM_SIGN_IN_DONE => {
+            let raw = wparam.0 as *mut Result<crate::signin::SignedIn, String>;
+            if !raw.is_null() {
+                let result = *Box::from_raw(raw);
+                let signed_in = result.is_ok();
+                let effects = (*ptr).core.finish_sign_in(result);
+                apply_effects(ptr, effects);
+                crate::settings::refresh_account(signed_in);
+            }
             LRESULT(0)
         }
         WM_QUERYENDSESSION => {

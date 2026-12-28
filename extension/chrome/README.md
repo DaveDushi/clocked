@@ -39,7 +39,7 @@ Chrome tab → extension (every tab switch + ~1 min heartbeat)
 
 ## Install (unpacked)
 
-1. Run **clocked** and paste your sync token in Settings.
+1. Run **clocked** and paste your sync token under Settings → Advanced settings.
 2. Chrome → `chrome://extensions` → **Developer mode** → **Load unpacked**.
 3. Select this folder (`extension/chrome`).
 4. Extension **Options** → paste the same `clk_…` → **Test connection**.

@@ -49,7 +49,10 @@ impl AppState {
     fn start_sync(&mut self, manual: bool) {
         if !self.core.config.is_configured() {
             if manual {
-                runloop::notify("clocked", "Add your sync token first.");
+                runloop::notify(
+                    "clocked",
+                    "Sign in first: click the clocked icon and choose Sign in.",
+                );
             }
             return;
         }
@@ -162,6 +165,22 @@ impl AppState {
             Ok(_) => {}
             Err(e) => crate::logln!("update check error: {e}"),
         });
+    }
+
+    /// Sign in through the browser; the run loop hands the outcome back.
+    pub(crate) fn sign_in(&self) {
+        crate::signin::start(
+            self.core.config.effective_worker_url().to_string(),
+            |url| {
+                let _ = std::process::Command::new("open").arg(url).spawn();
+            },
+            runloop::sign_in_done,
+        );
+    }
+
+    pub(crate) fn sign_in_finished(&mut self, result: Result<crate::signin::SignedIn, String>) {
+        let effects = self.core.finish_sign_in(result);
+        self.apply_effects(effects);
     }
 
     pub(crate) fn set_sync_token(&mut self, token: String) {

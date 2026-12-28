@@ -178,7 +178,7 @@ export async function userIdForToken(env: Env, token: string): Promise<string | 
 
   // Legacy plaintext PK lookup.
   const byPlain = await env.DB.prepare(
-    `SELECT userId, token, id, name FROM api_token WHERE token = ? LIMIT 1`,
+    `SELECT userId, token, id, name FROM api_token WHERE token = ? AND token_hash IS NULL LIMIT 1`,
   )
     .bind(token)
     .first<{ userId: string; token: string; id: string; name: string | null }>();

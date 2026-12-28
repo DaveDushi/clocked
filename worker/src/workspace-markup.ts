@@ -276,6 +276,7 @@ export const WORKSPACE_MARKUP = /* html */ `
             <a class="btn" href="/download/win">Download for Windows</a>
             <a class="btn" href="/download/extension">Chrome extension</a>
           </div>
+          <p class="hint">In the desktop app, choose <b>Sign in</b> from the clocked icon menu. Your computer appears below once it is connected. Create a token only for the Chrome extension or to connect a computer by hand.</p>
           <div class="ws-settings-field"><div class="ws-settings-label"><span class="field-label" id="tokenLabel">Newly created token</span><span class="ws-settings-help"><button type="button" aria-label="About device tokens" aria-describedby="tokenHelp">?</button><span id="tokenHelp" role="tooltip">Copy a new token now. It is shown once and grants access to your account. Keep it private.</span></span></div>
           <div class="tokenbox">
             <div id="token" class="token" title="Your Bearer token" aria-labelledby="tokenLabel">&middot;&middot;&middot;&middot;&middot;&middot;&middot;&middot;</div>
