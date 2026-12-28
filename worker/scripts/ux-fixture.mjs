@@ -94,6 +94,11 @@ const saturday = new Date(now.getFullYear(), now.getMonth(), now.getDate() - ((n
 session("ben", saturday, 480, 1410, "suspend");
 session("solo", saturday, 1080, 2040, "suspend");
 
+// A Tzav 8 period covering the last ten days, so it overlaps recorded and empty days.
+const iso = (offset) => { const d = new Date(now.getFullYear(), now.getMonth(), now.getDate() - offset); return [d.getFullYear(), d.getMonth() + 1, d.getDate()].map((part) => String(part).padStart(2, "0")).join("-"); };
+for (const id of ["manager", "eli"]) sql.push(`INSERT INTO tzav8 (user_id, start, end, weekdays, membership_id) VALUES ('${id}', '${iso(10)}', '${iso(0)}', '1,2,3,4,5', 'northwind-${id}');`);
+sql.push("INSERT INTO settings (key, value) VALUES ('org:northwind:tzav8', '1');");
+
 console.log("Applying migrations");
 wrangler(["d1", "migrations", "apply", "clocked", "--local"]);
 const file = join(directory, "seed.sql");

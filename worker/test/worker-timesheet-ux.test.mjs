@@ -67,8 +67,8 @@ test("workers with locked sessions can mark duty and see work alongside it", asy
   const days = [{ date: "2026-09-01", start: "09:00", end: "11:00", minutes: 120, breakMinutes: 0 }];
   const ledger = context.wsLedgerHtml(days, "", [], ["2026-09-01", "2026-09-02"]);
   assert.match(ledger, /Tzav 8 days: 2/);
-  assert.match(ledger, /Tzav 8 \/ 09:00/);
-  assert.match(ledger, /data-date='2026-09-02'.*<strong>Tzav 8/);
+  assert.match(ledger, /ws-duty-tag'>Tzav 8<\/span><span class='ws-day-span mono'>09:00/);
+  assert.match(ledger, /data-date='2026-09-02'.*ws-duty-tag'>Tzav 8<.*No time recorded/);
   assert.equal(days.length, 1);
 });
 

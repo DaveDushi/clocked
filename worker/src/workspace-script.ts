@@ -695,12 +695,14 @@ function wsTeamFigures(current) {
     wsFigure("Average per person", wsModel.duration(recorded.length ? total / recorded.length : 0), "People with time this month") +
     wsFigure("Average day", wsModel.duration(days ? total / days : 0), wsPlural(days, "day") + " recorded in all") + "</div>";
   const today = members.filter((m) => m.lastRecorded && m.lastRecorded >= ws.overview.today).length;
-  const warn = members.filter((m) => wsMemberStatus(m).tone === "warn").length;
+  const flagged = members.filter((m) => wsMemberStatus(m).tone === "warn"), warn = flagged.length;
+  const long = flagged.filter((m) => m.days.some((day) => day.longSessionMinutes)).length;
+  const reason = !long ? "Not recording" : long === warn ? "Session over 14h" : "Not recording or over 14h";
   if (!warn) ws.attention = false;
   return "<div class='ws-figures'>" + wsFigure("Recorded today", today + "<span class='of'> of " + members.length + "</span>", wsEsc(wsModel.dayLabel(ws.overview.today))) +
     wsFigure("This week", wsModel.duration(sum((m) => m.weekMinutes)), "Since Monday") +
     wsFigure(month + " so far", wsModel.duration(total), wsPlural(recorded.length, "person", "people") + " with time") +
-    wsFigure("Need a look", String(warn), warn ? "Not recording, or a very long session <button type='button' class='text-button' data-action='attention' data-key='attention' aria-pressed='" + !!ws.attention + "'>" + (ws.attention ? "Show everyone" : "Show them") + "</button>" : "Everyone is recording", warn ? "warn" : "") + "</div>";
+    wsFigure("Need a look", warn + (warn ? "<button type='button' class='text-button' data-action='attention' data-key='attention' aria-pressed='" + !!ws.attention + "'>" + (ws.attention ? "Show everyone" : "Show them") + "</button>" : ""), warn ? reason : "Everyone is recording", warn ? "warn" : "") + "</div>";
 }
 /** Setup steps for a team that is not running yet. */
 function wsTeamSetup() {
@@ -770,6 +772,8 @@ function wsRenderRoster() {
   const overtime = wsOvertimeOn();
   $("wsRosterPager").innerHTML = $("wsRosterPagerTop").innerHTML = wsRosterPager(trackedPage, "tracked");
   $("wsUntracked").hidden = !untracked.length;
+  // A search or filter that only finds people without time shows them first, with no empty message above.
+  const onlyUntracked = !tracked.length && untracked.length > 0 && !!(ws.query.trim() || ws.attention);
   $("wsUntracked").innerHTML = untracked.length ? "<div class='ws-roster-section-head'><h2 class='ws-roster-heading'>" + (current ? "Not recording" : "No time this month") + " <span>" + untracked.length + "</span></h2>" + wsRosterPager(otherPage, "untracked") + "</div><div class='ws-untracked-list'>" + otherPage.rows.map((m) => {
     return "<div class='ws-untracked-person'><span class='ws-person-initials' aria-hidden='true'>" + wsEsc(wsModel.initials(m.name)) + "</span><span class='ws-person-name'>" + wsEsc(m.name) + "<small>" + wsEsc(wsMemberStatus(m).text + (wsRoleTag(m.role) ? " / " + wsRoleTag(m.role) : "")) + "</small></span><span class='ws-row-actions'>" +
       wsSetupLink(m, "text-button") +
@@ -787,7 +791,7 @@ function wsRenderRoster() {
     return "<article data-tracking='" + wsEsc(m.tracking || "") + "' class='ws-person-ledger" + (open ? " open" : "") + "'><button type='button' class='ws-person-toggle' data-action='toggle-member' data-id='" + wsEsc(m.id) + "' data-key='member:" + wsEsc(m.id) + "' aria-expanded='" + open + "' aria-controls='detail-" + wsEsc(m.id) + "'><span class='ws-person-initials' aria-hidden='true'>" + wsEsc(wsModel.initials(m.name)) + "</span><span class='ws-person-name'>" + wsEsc(m.name) + "<small>" + wsEsc(facts) + "</small></span><span class='ws-person-status " + status.tone + "'>" + wsEsc(status.text) + "</span><span class='ws-person-pulse' aria-hidden='true'>" + pulse + "</span><span class='ws-person-time mono'>" + wsModel.duration(m.stats.workedMinutes) + "</span>" +
       (overtime ? "<span class='ws-person-overtime mono'>" + wsOvertimeLabel(m.days) + "<small>overtime</small></span>" : "") + wsArrow + "</button>" +
       "<div id='detail-" + wsEsc(m.id) + "'" + (open ? "" : " hidden") + ">" + (open ? wsMemberDetail(m, false) : "") + "</div></article>";
-  }).join("") : "<p class='ws-empty'>" + (wsMembers().length ? (matching.length ? (ws.query.trim() || ws.attention ? "Nobody with time this month matches. See the list below." : "Nobody has recorded time this month.") : "Nobody matches your search.") : "No members yet. Invite someone to get started.") + "</p>";
+  }).join("") : onlyUntracked ? "" : "<p class='ws-empty'>" + (wsMembers().length ? (matching.length ? "Nobody has recorded time this month." : "Nobody matches your search.") : "No members yet. Invite someone to get started.") + "</p>";
   const total = matching.reduce((sum, m) => sum + m.stats.workedMinutes, 0);
   $("wsRosterFoot").innerHTML = tracked.length > 1 && total ? "<span>" + (ws.query.trim() || ws.attention ? "People shown" : "Total") + "</span><span class='ws-total-hours'><strong class='mono'>" + wsModel.duration(total) + "</strong>" + (overtime ? "<span class='mono'>" + wsOvertimeLabel(matching.flatMap((m) => m.days)) + "<small>overtime</small></span>" : "") + "</span>" : "";
   wsRenderBottom();
@@ -813,7 +817,7 @@ function wsLedgerHtml(days, userId, sessions, duty = [], blanks = []) {
   if (!ws.weekStates) ws.weekStates = new Map();
   const format = (date, options) => new Intl.DateTimeFormat("en", { ...options, timeZone: "UTC" }).format(new Date(date + "T00:00:00Z"));
   const short = (date) => format(date, { month: "short", day: "numeric" });
-  return "<div class='ws-ledger'>" + weeks.map((week, index) => {
+  return "<div class='ws-ledger" + (duty.length ? " has-duty" : "") + "'>" + weeks.map((week, index) => {
     const dutyCount = week.days.filter(d => duty.includes(d.date)).length;
     const weekKey = ws.period + ":" + userId + ":" + week.start;
     const open = ws.weekStates.has(weekKey) ? ws.weekStates.get(weekKey) : !userId || index === 0 || week.days.some((d) => d.longSessionMinutes);
@@ -821,17 +825,17 @@ function wsLedgerHtml(days, userId, sessions, duty = [], blanks = []) {
     const first = week.days[0].date, last = week.days.at(-1).date;
     const name = today >= week.start && today < wsModel.addDays(week.start, 7) ? "This week" : "";
     return "<details class='ws-week' data-week='" + wsEsc(weekKey) + "'" + (open ? " open" : "") + "><summary><span>" + (name ? name + "<small>" + short(first) + (first === last ? "" : " - " + short(last)) + "</small>" : short(first) + (first === last ? "" : " - " + short(last))) + "<small>" + wsPlural(count, "day") + (dutyCount ? " / Tzav 8 days: " + dutyCount : "") + "</small></span><span class='mono'>" + wsModel.duration(week.minutes) + "<span class='ws-week-chevron' aria-hidden='true'>" + wsChevron(false) + "</span></span></summary><div class='ws-week-days'>" + [...week.days].reverse().map((day) => {
-      const stamp = "<span class='ws-date-stamp'><b>" + format(day.date, { weekday: "short" }) + "</b> " + short(day.date) + "</span>";
+      const stamp = "<span class='ws-date-stamp'><b>" + format(day.date, { weekday: "short" }) + "</b> " + short(day.date) + "</span>" + (duty.includes(day.date) ? "<span class='ws-duty-tag'>Tzav 8</span>" : "");
       const open = "<button type='button' class='ws-ledger-day" + (day.blank ? " blank" : "") + "' data-action='open-day' data-user='" + wsEsc(userId) + "' data-date='" + day.date + "' data-key='day:" + wsEsc(userId) + ":" + day.date + "'";
-      if (day.dutyOnly) return open + ">" + stamp + "<strong>Tzav 8</strong></button>";
+      if (day.dutyOnly) return open + ">" + stamp + "<span class='ws-blank'>No time recorded</span></button>";
       if (day.blank) return open + ">" + stamp + "<span class='ws-blank'>" + (day.date === today ? "Nothing recorded yet today" : "No time recorded<small>Listed as Vacation in the timesheet</small>") + "</span></button>";
       const own = sessions ? sessions.filter((session) => session.date === day.date) : [];
       const from = wsModel.minutesOf(day.start), to = wsModel.minutesOf(day.end);
       const marks = own.length ? own.map((session) => place(session.startMin, session.endMin)).join("") : place(from, to <= from ? 1440 : to);
-      const badge = duty.includes(day.date) ? "Tzav 8 / " : "";
+      const badge = duty.includes(day.date) ? "Tzav 8, " : "";
       const extra = [day.longSessionMinutes ? "Check: " + wsModel.duration(day.longSessionMinutes) + " session" : "", day.breakMinutes ? wsModel.shortDuration(day.breakMinutes) + " break" : "", wsTimeAccounting([day])].filter(Boolean).join(" / ");
       const text = badge + wsModel.dayLabel(day.date, true) + ", " + wsModel.duration(day.minutes) + " worked, " + day.start + " to " + day.end + (extra ? ", " + extra : "");
-      return open + " aria-label='" + wsEsc(text) + "'>" + stamp + "<span class='ws-day-span mono'>" + badge + day.start + " - " + day.end + "</span><span class='ws-session-track' aria-hidden='true'>" + marks + "</span><span class='ws-day-breaks" + (day.longSessionMinutes ? " warn" : "") + "'>" + wsEsc(extra) + "</span><span class='ws-day-amount mono'>" + wsModel.duration(day.minutes) + "</span></button>";
+      return open + " aria-label='" + wsEsc(text) + "'>" + stamp + "<span class='ws-day-span mono'>" + day.start + " - " + day.end + "</span><span class='ws-session-track' aria-hidden='true'>" + marks + "</span><span class='ws-day-breaks" + (day.longSessionMinutes ? " warn" : "") + "'>" + wsEsc(extra) + "</span><span class='ws-day-amount mono'>" + wsModel.duration(day.minutes) + "</span></button>";
     }).join("") + "</div></details>";
   }).join("") + "</div>";
 }

@@ -86,8 +86,7 @@ test("roster paging stays bounded, clamps and keeps people without time apart", 
   assert.match($("wsUntracked").innerHTML, /Showing 11-12 of 12/);
   ws.query = "Person 49";
   context.wsRenderRoster();
-  assert.match($("wsRosterBody").innerHTML, /Nobody with time this month matches\. See the list below/);
-  assert.doesNotMatch($("wsRosterBody").innerHTML, /No members yet/);
+  assert.equal($("wsRosterBody").innerHTML, "", "no empty message above the person it found");
   assert.match($("wsUntracked").innerHTML, /Person 49/);
   assert.equal($("wsRosterPager").innerHTML, "");
   ws.query = "nobody";
@@ -118,12 +117,13 @@ test("Show them narrows the roster to the people counted as needing a look", () 
   ];
   const { $, ws, context } = roster(members);
   let figures = context.wsTeamFigures(true);
-  assert.match(figures, /<span>Need a look<\/span><strong class='mono'>3<\/strong>/);
+  assert.match(figures, /<span>Need a look<\/span><strong class='mono'>3<button/);
+  assert.match(figures, /Not recording or over 14h/);
   assert.match(figures, /aria-pressed='false'>Show them</);
   ws.attention = true;
   figures = context.wsTeamFigures(true);
   assert.match(figures, /aria-pressed='true'>Show everyone</);
-  assert.match(figures, /<strong class='mono'>3<\/strong>/, "the figures still cover the whole team");
+  assert.match(figures, /<strong class='mono'>3<button/, "the figures still cover the whole team");
   assert.deepEqual(Array.from(context.wsVisibleMembers(), (m) => m.id), ["stopped", "stuck", "missing"]);
   context.wsRenderRoster();
   assert.equal(count($("wsRosterBody").innerHTML, /<article/g), 2);

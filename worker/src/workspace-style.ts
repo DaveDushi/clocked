@@ -85,6 +85,7 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-figure > span:first-child { display:block; font-size:14px; color:var(--wsmuted); }
   .ws-figure strong { display:block; font-size:27px; font-weight:400; letter-spacing:-1px; margin:4px 0 3px; white-space:nowrap; }
   .ws-figure.warn strong { color:var(--amber); }
+  .ws .ws-figure strong .text-button { min-height:0; padding:0; margin-left:14px; font-family:"Space Grotesk",sans-serif; letter-spacing:0; vertical-align:3px; }
   .ws-line { display:flex; align-items:baseline; justify-content:space-between; gap:4px 20px; flex-wrap:wrap; margin-bottom:24px; font-size:14px; color:var(--wsmuted); }
   .ws-line p { max-width:75ch; overflow-wrap:anywhere; }
   .ws-line b:not(.ok) { color:var(--fg); font-weight:500; }
@@ -104,7 +105,7 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-week > summary { list-style:none; display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:52px; cursor:pointer; font-weight:500; }
   .ws-week > summary::-webkit-details-marker { display:none; }
   .ws-week > summary small { margin-left:12px; font-weight:400; }
-  .ws-week > summary > .mono { display:flex; align-items:center; gap:10px; font-weight:400; font-size:16px; }
+  .ws-week > summary > .mono { white-space:nowrap; display:flex; align-items:center; gap:10px; font-weight:400; font-size:16px; }
   .ws-week-chevron { display:inline-flex; color:var(--wsmuted); }
   .ws-week[open] .ws-week-chevron { transform:rotate(90deg); }
   .ws-week-days { padding-bottom:12px; }
@@ -120,7 +121,11 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-day-breaks.warn { color:var(--amber); }
   .ws-day-amount { text-align:right; font-size:15px; white-space:nowrap; }
   .ws-ledger-day.blank, .ws .blank .ws-date-stamp b { color:var(--wsmuted); }
-  .ws-blank { grid-column:2 / -1; }
+  .ws-blank { grid-column:2 / -1; color:var(--wsmuted); }
+  .ws .has-duty button.ws-ledger-day { grid-template-columns:96px 56px 124px minmax(60px,1fr) minmax(0,190px) 74px; }
+  .has-duty .ws-day-span { grid-column:3; }
+  .has-duty .ws-blank { grid-column:3 / -1; }
+  .ws-duty-tag { justify-self:start; padding:1px 7px; border:1px solid #4a4a4a; border-radius:5px; color:var(--wsmuted); font-size:12px; line-height:18px; white-space:nowrap; }
   .ws-blank small { margin-left:12px; }
 
   .ws-person-ledger { border-top:1px solid var(--border); }
@@ -152,6 +157,7 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-roster-pager { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:12px 0; color:var(--wsmuted); font-size:14px; flex-wrap:wrap; }
   .ws-roster-pager > div { display:flex; gap:8px; }
   .ws-untracked { margin-top:34px; }
+  .ws-person-ledgers:empty ~ .ws-untracked { margin-top:0; }
   .ws-untracked-list { border-top:1px solid var(--border); }
   .ws-untracked-person { display:flex; align-items:center; gap:16px; padding:12px 0; border-bottom:1px solid var(--border); }
   .ws-row-actions { display:flex; align-items:center; gap:18px; flex-wrap:wrap; }
@@ -429,6 +435,9 @@ export const WORKSPACE_STYLE = /* css */ `
     .ws button.ws-ledger-day { grid-template-columns:92px 118px minmax(60px,1fr) 74px; row-gap:0; }
     .ws-day-breaks { grid-column:2 / 4; grid-row:2; text-align:left; }
     .ws-day-amount { grid-column:4; grid-row:1; }
+    .ws .has-duty button.ws-ledger-day { grid-template-columns:92px 56px 118px minmax(60px,1fr) 74px; }
+    .has-duty .ws-day-breaks { grid-column:3 / 5; }
+    .has-duty .ws-day-amount { grid-column:5; }
   }
   @media (max-width:640px) {
     .ws-header, .ws-nav, #workBar, .ws-main { padding-inline:16px; }
@@ -457,7 +466,15 @@ export const WORKSPACE_STYLE = /* css */ `
     .ws-session-track { grid-column:2 / 4; grid-row:2; margin:6px 0 2px; height:6px; }
     .ws-day-breaks { grid-column:2 / 4; grid-row:3; }
     .ws-day-amount { grid-column:3; }
+    .ws .has-duty button.ws-ledger-day { grid-template-columns:86px minmax(0,1fr) 70px; }
+    .has-duty .ws-duty-tag { grid-column:1; grid-row:2; }
+    .has-duty .ws-day-span { grid-column:2; grid-row:1; }
+    .has-duty .ws-blank { grid-column:2 / -1; grid-row:1; }
+    .has-duty .ws-day-breaks { grid-column:2 / 4; }
+    .has-duty .ws-day-amount { grid-column:3; }
     .ws-blank small { display:block; margin:0; }
+    .ws-week > summary { padding-block:8px; }
+    .ws-week > summary > span > small:last-child { display:block; margin:0; }
     .ws button.ws-person-toggle { gap:2px 12px; flex-wrap:wrap; }
     .ws-person-initials { display:none; }
     .ws-person-toggle .ws-person-name { flex:1 1 40%; }
