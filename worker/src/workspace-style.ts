@@ -90,6 +90,9 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-nav button { border:0; border-radius:0; padding:15px 0; background:none; color:var(--wsmuted); font-size:13px; }
   .ws-nav button:hover { background:none; color:var(--fg); }
   .ws-nav button[aria-current=page] { color:var(--fg); box-shadow:inset 0 -2px var(--fg); }
+  .ws .ws-year-link { margin-left:auto; padding:15px 0; color:var(--amber); font-size:13px; font-weight:500; text-decoration:none; white-space:nowrap; }
+  .ws .ws-year-link.hidden { display:none; }
+  .ws .ws-year-link:hover { text-decoration:underline; text-underline-offset:4px; }
   .ws-main { max-width:1100px; margin:auto; padding:34px 38px 30px; min-height:360px; }
 
   .ws-title { display:flex; align-items:center; justify-content:space-between; gap:15px; margin-bottom:26px; }

@@ -20,6 +20,7 @@ export const WORKSPACE_MARKUP = /* html */ `
   <nav class="ws-nav" aria-label="Workspace pages">
     <button type="button" data-page="timesheets">Timesheets</button>
     <button type="button" data-page="stats">Stats</button>
+    <a id="wsYear" class="ws-year-link hidden" href="/year"></a>
   </nav>
   <div id="workBar" class="ws-toolbar hidden">
     <button id="workOpen" type="button" aria-haspopup="dialog">Working for</button>

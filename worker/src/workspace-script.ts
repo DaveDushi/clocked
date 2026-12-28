@@ -1745,6 +1745,11 @@ async function startWorkspace(me, selectedTeam) {
   $("settingsTeamTab").hidden = !(wsIsTeam() && isManagerRoleC(orgRole));
   wsShow("settingsTeamTab", !$("settingsTeamTab").hidden);
   $("wsAccount").textContent = wsModel.initials(meEmail);
+  // The year recap is offered while people are looking back: December and January.
+  const now = wsToday(), recapYear = now.m === 12 ? now.y : now.y - 1;
+  wsShow("wsYear", (now.m === 12 || now.m === 1) && !!me.tracking && me.tracking.status !== "no_device");
+  $("wsYear").textContent = recapYear + " recap";
+  $("wsYear").href = "/year?year=" + recapYear;
   // The operator invitation form lives in Settings rather than above the workspace.
   const operatorCard = $("operatorInvites");
   if (operatorCard) {

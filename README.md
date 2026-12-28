@@ -22,6 +22,14 @@ Desktop tray app (Rust)                     Cloudflare Worker (TypeScript)
   local SQLite (source of truth)   --HTTPS--> email provider: monthly timesheet
 ```
 
+### Year recap
+
+`/year` is a private, card-by-card look back at your own year: hours, busiest month,
+usual start, breaks, time off and a working style. Optional music is generated in the
+browser from your twelve months. The last card saves as an image, also made in the
+browser, and can leave out your total hours. The dashboard links to it in December and
+January; `/year?year=2025` opens any earlier year. Managers cannot see anyone else's.
+
 ### Why it exists
 
 Most trackers make you babysit a timer. clocked uses what the operating system knows

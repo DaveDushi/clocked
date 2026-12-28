@@ -66,6 +66,8 @@ import {
   withSecurityHeaders,
 } from "./security";
 import type { Env } from "./types";
+import { yearPageResponse } from "./year-page";
+import { handleYearRecap } from "./year-recap";
 import { effectiveWorkingHours, handleManagerWorkingHours } from "./working-hours";
 import { getPrimaryMembership, isManagerOf, isManagerRole, normalizeMembershipDate, selectPrimaryMembership } from "./memberships";
 
@@ -120,6 +122,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
 
   // Landing page + dashboard (single self-contained app) and health check.
   if (req.method === "GET" && url.pathname === "/") return dashboardResponse();
+  if (req.method === "GET" && url.pathname === "/year") return yearPageResponse();
   if ((req.method === "GET" || req.method === "HEAD") &&
       (url.pathname === "/privacy" || url.pathname === "/terms")) {
     const response = url.pathname === "/privacy" ? privacyPageResponse() : termsPageResponse();
@@ -268,6 +271,14 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     });
     const documents = await payrollDocuments(env, user.id, report.tzav8 ?? [], options.organizationId);
     return json({ ...report, documents, projects, sessions, recordedDays, stats: breakStats(recordedDays) });
+  }
+
+  // The account holder's own year. Managers have no equivalent for their team.
+  if (url.pathname === "/api/year" && req.method === "GET") {
+    const user = await requireActiveUser(req, env);
+    if (user instanceof Response) return user;
+    const { schedule } = await getEffectiveDelivery(env, { userId: user.id, email: user.email });
+    return handleYearRecap(url, env, user.id, schedule.timezone);
   }
 
   if (url.pathname === "/api/tracking") {
