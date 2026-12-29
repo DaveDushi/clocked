@@ -25,6 +25,7 @@ mod paths;
 // Projects: the local list and switches, and their sync.
 mod projects;
 mod secret;
+mod server_time;
 mod signin;
 mod sync;
 mod update;

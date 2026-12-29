@@ -79,10 +79,11 @@ impl Actions {
                 }
                 None
             }
-            RailAction::UndoSwitch => {
+            RailAction::UndoSwitch(project) => {
                 if let Some(switched) = self.last_switch.take() {
                     projects::set_since(conn, &switched, None)?;
                 }
+                projects::switch(conn, project.as_deref(), now)?;
                 start = Some(None);
                 None
             }
@@ -110,6 +111,34 @@ impl Actions {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn undo_rewrites_history_and_records_the_return_click() {
+        for previous in [None, Some("A")] {
+            let conn = Connection::open_in_memory().unwrap();
+            crate::db::init_schema(&conn).unwrap();
+            let mut actions = Actions::default();
+            if let Some(name) = previous {
+                actions
+                    .apply(&conn, RailAction::Choose(name.into()))
+                    .unwrap();
+            }
+            let id = projects::view(&conn).unwrap().active.map(|p| p.id);
+            actions
+                .apply(&conn, RailAction::Choose("B".into()))
+                .unwrap();
+            let clicked = chrono::Utc::now().timestamp_millis();
+            actions
+                .apply(&conn, RailAction::UndoSwitch(id.clone()))
+                .unwrap();
+            let rows = conn.prepare("SELECT project_id,at_ms FROM project_changes WHERE synced=0 ORDER BY at_ms DESC LIMIT 2").unwrap()
+                .query_map([], |row| Ok((row.get::<_,Option<String>>(0)?, row.get::<_,i64>(1)?))).unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>().unwrap();
+            assert_eq!(rows[0].0, id);
+            assert_eq!(rows[1].0, id);
+            assert!(rows[0].1 >= clicked && rows[0].1 > rows[1].1);
+        }
+    }
 
     #[test]
     fn repeat_syncs_and_clears_the_previous_offer() {

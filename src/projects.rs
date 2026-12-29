@@ -992,7 +992,9 @@ fn push_create(api: &Api, conn: &Connection, edit: &Edit) -> Result<bool, AnyErr
     });
     if let Some((id, at_ms)) = &first {
         body["changeId"] = id.as_str().into();
-        body["atMs"] = (*at_ms).into();
+        body["atMs"] = at_ms
+            .saturating_add(crate::server_time::offset(conn, api.cfg))
+            .into();
     }
     match api.post::<Created>("", &body)? {
         Reply::Done(Created { project }) => {
@@ -1089,6 +1091,7 @@ fn push_switches(api: &Api, conn: &Connection) -> Result<usize, AnyError> {
     struct Accepted {
         accepted: Vec<String>,
     }
+    let offset = crate::server_time::offset(conn, api.cfg);
     let pending: Vec<Change> = conn
         .prepare(
             "SELECT id, scope, project_id, at_ms FROM project_changes
@@ -1099,7 +1102,7 @@ fn push_switches(api: &Api, conn: &Connection) -> Result<usize, AnyError> {
                 id: r.get(0)?,
                 scope: r.get(1)?,
                 project_id: r.get(2)?,
-                at_ms: r.get(3)?,
+                at_ms: r.get::<_, i64>(3)?.saturating_add(offset),
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -1666,6 +1669,33 @@ mod tests {
             asked
         });
         (config, thread)
+    }
+
+    #[test]
+    fn upload_corrects_create_and_repeat_without_moving_local_history() {
+        let conn = mem();
+        choose_new(&conn, "A", 0);
+        choose(&conn, "A", at(1)).unwrap();
+        let (cfg, server) = worker(
+            3,
+            Box::new(|line, body| match line {
+                "post /desktop/projects" => {
+                    assert_eq!(body["atMs"], ms(0) + 30000);
+                    (200, json!({"project":project("a","A")}))
+                }
+                "post /desktop/projects/switch" => {
+                    let change = &body["changes"][0];
+                    assert_eq!(change["atMs"], ms(1) + 30000);
+                    (200, json!({"accepted":[change["id"]]}))
+                }
+                "get /desktop/projects" => (200, listing(json!([project("a", "A")]), Some("a"))),
+                _ => panic!("{line}"),
+            }),
+        );
+        crate::server_time::observe(&cfg, Some(30000));
+        sync(&Client::new(), &conn, &cfg, false).unwrap();
+        server.join().unwrap();
+        assert_eq!(latest(&conn, "").unwrap().unwrap().0, ms(1));
     }
 
     #[test]
