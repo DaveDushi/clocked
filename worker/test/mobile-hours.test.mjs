@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { handleHours, handleMobileHours } from "../.tmp-test/hours.js";
+import { handleHours, handleMobileHours, handleOwnManualSession } from "../.tmp-test/hours.js";
+import { setSetting } from "../.tmp-test/settings.js";
 import { testDatabase } from "./helpers/database.mjs";
 
 const NOW = new Date("2026-09-02T18:00:00Z");
@@ -22,7 +23,12 @@ function fixture(t) {
   sqlite.exec("INSERT INTO activity_day(user_id,day,app,project,secs,updated_at) VALUES('alice','2026-09-01','Code','Clocked',3600,'x')");
   const env = { DB, REPORT_TZ: "UTC" };
   const url = (query) => new URL("https://clocked.test/mobile/hours" + query);
-  return { env, sqlite, url, async get(query = "", user = "alice") {
+  function edit(method, body, query = "", user = "alice") {
+    const endpoint = new URL("https://clocked.test/mobile/manual-session" + query);
+    const request = new Request(endpoint, { method, body: JSON.stringify(body) });
+    return handleOwnManualSession(request, endpoint, env, { id: user, email: user + "@example.test" });
+  }
+  return { env, sqlite, url, edit, async get(query = "", user = "alice") {
     const response = await handleMobileHours(url(query), env, user, NOW);
     return { status: response.status, cache: response.headers.get("cache-control"), body: await response.json() };
   } };
@@ -43,9 +49,11 @@ test("the phone defaults to the current month with computer sessions and breaks,
   assert.deepEqual(body.teams, []);
 });
 
-test("apart from projects, the phone and the dashboard return the same month", async (t) => {
+test("the phone and the dashboard return the same month", async (t) => {
   const { env, url, get } = fixture(t);
-  const { teams, ...phone } = (await get("?period=2026-08")).body;
+  const { teams, editPermission, editWork, ...phone } = (await get("?period=2026-08")).body;
+  assert.equal(editPermission, "full");
+  assert.equal(editWork, "");
   const { projects, ...web } = await (await handleHours(url("?period=2026-08"), env, { id: "alice", email: "alice@example.test" })).json();
   delete phone.today; delete web.today;
   assert.deepEqual(phone, web);
@@ -67,8 +75,58 @@ test("someone in two teams can filter by either one or by personal time", async 
   sqlite.prepare("INSERT INTO work_change(user_id,at_ms,org) VALUES('alice',?,'a')").run(Date.parse("2026-09-01T12:30:00Z"));
   const all = (await get()).body;
   assert.deepEqual(all.teams, [{ id: "a", name: "Alpha" }, { id: "b", name: "Beta" }]);
+  assert.equal(all.editPermission, "none");
+  assert.equal(all.editWork, null);
+  assert.equal((await get("?work=")).body.editPermission, "full");
+  assert.equal((await get("?work=a")).body.editPermission, "none");
   assert.equal(all.totalMinutes, 300);
   assert.equal((await get("?work=a")).body.totalMinutes, 120);
   assert.equal((await get("?work=b")).body.totalMinutes, 0);
   assert.equal((await get("?work=")).body.totalMinutes, 180);
+});
+
+const entry = { date: "2026-09-01", start: "22:00", end: "01:00", overnight: true, timezone: "UTC" };
+
+test("phone edits replace the full overnight entry, visible on the dashboard, and cannot affect other accounts", async (t) => {
+  const { edit, get, env, url } = fixture(t);
+  assert.equal((await edit("POST", entry, "?work=")).status, 200);
+  const slices = (await get()).body.sessions.filter(s => s.entry === "added");
+  assert.equal(slices.length, 2);
+  const { id, sessionStartUtc, sessionEndUtc } = slices[1];
+  assert.equal(id, slices[0].id);
+  assert.equal(sessionStartUtc, "2026-09-01T22:00:00.000Z");
+  assert.equal(sessionEndUtc, "2026-09-02T01:00:00.000Z");
+  assert.equal((await edit("DELETE", { id }, "?userId=alice", "bob")).status, 404);
+  assert.equal((await edit("PATCH", { ...entry, id, overnight: false })).status, 400);
+  const replacement = await (await edit("PATCH", { ...entry, id, end: "02:00" })).json();
+  assert.ok(replacement.id && replacement.id !== id);
+  const web = await (await handleHours(url("?period=2026-09"), env, { id: "alice", email: "alice@example.test" })).json();
+  assert.equal(web.totalMinutes, 540);
+  assert.equal(web.sessions.find(s => s.id === replacement.id).entry, "edited");
+  assert.equal((await edit("DELETE", { id: replacement.id })).status, 200);
+  assert.equal((await get()).body.totalMinutes, 300);
+});
+
+test("a single team's permissions are enforced even with a hidden filter or stale mobile permissions", async (t) => {
+  const { sqlite, env, get, edit } = fixture(t);
+  sqlite.exec(`INSERT INTO organization(id,name,slug,metadata,createdAt) VALUES('a','Alpha','a','{"plan":"team"}',1);
+    INSERT INTO member(id,organizationId,userId,role,createdAt) VALUES('ma','a','alice','member',1)`);
+  const { body } = await get();
+  assert.deepEqual(body.teams, []);
+  assert.equal(body.editWork, "a");
+  assert.equal(body.editPermission, "none");
+  assert.equal((await edit("POST", entry)).status, 403);
+  assert.equal((await edit("POST", entry, "?work=")).status, 403);
+  assert.equal((await edit("POST", entry, "?work=unknown")).status, 403);
+  await setSetting(env, "org:a:worker_edit_permission", "add_only");
+  assert.equal((await get()).body.editPermission, "add_only");
+  assert.equal((await edit("POST", entry, "?work=a")).status, 200);
+  const { id } = (await get()).body.sessions.find(s => s.entry === "added");
+  assert.equal((await edit("PATCH", { ...entry, id }, "?work=a")).status, 403);
+  assert.equal((await edit("DELETE", { id }, "?work=a")).status, 403);
+  assert.equal((await edit("DELETE", { id }, "?work=")).status, 404);
+  await setSetting(env, "org:a:worker_edit_permission", "full");
+  assert.equal((await get()).body.editPermission, "full");
+  await setSetting(env, "org:a:worker_edit_permission", "none");
+  assert.equal((await edit("DELETE", { id }, "?work=a")).status, 403);
 });

@@ -128,6 +128,53 @@ actor ClockService {
         }
     }
 
+    func saveEntry(id: String?, date: String, start: String, end: String, overnight: Bool, work: String) async throws {
+        struct Entry: Encodable {
+            let id: String?
+            let date, start, end: String
+            let overnight: Bool
+            let timezone: String
+        }
+        let entry = Entry(id: id, date: date, start: start, end: end, overnight: overnight,
+                          timezone: TimeZone.current.identifier)
+        try await mutateEntry(method: id == nil ? "POST" : "PATCH", work: work, body: JSONEncoder().encode(entry))
+    }
+
+    func deleteEntry(id: String, work: String) async throws {
+        try await mutateEntry(method: "DELETE", work: work, body: JSONEncoder().encode(["id": id]))
+    }
+
+    private func mutateEntry(method: String, work: String, body: Data) async throws {
+        struct Reply: Decodable {
+            let ok: Bool?
+            let error: String?
+        }
+        struct Rejection: LocalizedError {
+            let errorDescription: String?
+        }
+        var url = Self.serverURL.appending(path: "mobile/manual-session")
+        url.append(queryItems: [URLQueryItem(name: "work", value: work)])
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpMethod = method
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer " + (try DeviceToken.read()), forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await client.data(for: request) else { throw ClockError.unavailable }
+        let reply = try? JSONDecoder().decode(Reply.self, from: data)
+        switch (response as? HTTPURLResponse)?.statusCode {
+        case 200 where reply?.ok == true: return
+        case 401:
+            try? await refresh()
+            throw ClockError.unauthorized
+        case 400, 403:
+            guard let error = reply?.error else { throw ClockError.unavailable }
+            throw Rejection(errorDescription: error)
+        case 404, 409: throw ClockError.conflict
+        case 429: throw ClockError.rateLimited
+        default: throw ClockError.unavailable
+        }
+    }
+
     func start() async throws {
         try await sync(change: Change(action: "start", id: UUID().uuidString.lowercased(),
                                       timezone: TimeZone.current.identifier))

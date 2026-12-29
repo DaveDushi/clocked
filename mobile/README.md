@@ -2,7 +2,7 @@
 
 Clocked records only sessions you start. Start and stop require a connection. The server supplies both timestamps and uses the phone’s time zone at clock-in. The timer keeps displaying elapsed time while offline. After a failed tap, pull to refresh to confirm what reached the server.
 
-The **Timesheet** tab shows the same month as the web dashboard, including time recorded on your computers: totals, each day's sessions and breaks, overtime, and Tzav 8 and vacation days. Someone in more than one team can filter by team. It is read-only and needs a connection. Corrections to computer sessions, team management and sending timesheets stay on the web.
+The **Timesheet** tab shows the same month as the web dashboard, including computer sessions, breaks, overtime, Tzav 8 and vacation days. You can add time or open a day to correct or delete a session, subject to your team’s permissions. If you see a team filter, choose a team or personal time before making changes. Edits require a connection and appear on the web after refreshing. Team management and sending timesheets stay on the web.
 
 ## Test with a Mac and Simulator
 
@@ -24,7 +24,7 @@ Tap **Sign in to Clocked**, use the simulator email and password printed in Term
 3. Add the small Home Screen widget and a rectangular or circular Lock Screen widget. Start from one and stop from the other. Check that a second start leaves the original start time intact.
 4. Add Clocked in Control Center. On a supported iPhone, assign **Toggle Clock** under Settings → Action Button → Shortcut. Test both with Clocked in the background. Test a locked phone and check the expanded Dynamic Island button on hardware.
 5. Disconnect the network before clocking out. Check that the app shows the error and keeps the last confirmed session. Reconnect, refresh, and clock out if still active.
-6. Open **Timesheet**. Check that the month total matches the web dashboard, open a day, and step back a month.
+6. Open **Timesheet**. Check that the month total matches the web dashboard, open a day, and step back a month. Add an overnight entry on a past date, edit it from the second day and verify both days on the web. Delete it and verify the original totals return. Repeat with add-only and restricted team permissions to check which actions are available.
 
 ## Run on an iPhone
 

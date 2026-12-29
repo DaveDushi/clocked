@@ -32,6 +32,10 @@ struct Hours: Decodable, Sendable {
         let startMs: Int64
         let start_reason: String?
         let entry: String?
+        let source: String?
+        let timezone: String?
+        let sessionStartUtc: String?
+        let sessionEndUtc: String?
     }
 
     struct Team: Decodable, Hashable, Sendable, Identifiable {
@@ -70,6 +74,11 @@ struct Hours: Decodable, Sendable {
     let recordedDays: [Day]
     let sessions: [Session]
     let teams: [Team]
+    let editWork: String?
+    private let editPermission: String?
+
+    var canEdit: Bool { editWork != nil && editPermission == "full" }
+    var canAdd: Bool { canEdit || (editWork != nil && editPermission == "add_only") }
 
     var isCurrent: Bool { today.hasPrefix(period) }
 
