@@ -19,6 +19,7 @@ mod inactivity;
 #[cfg(windows)]
 mod keepalive;
 mod media;
+mod owner;
 mod paths;
 // Projects: the local list and switches, and their sync.
 mod projects;

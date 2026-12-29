@@ -206,6 +206,83 @@ fn save(conn: &Connection, snapshot: &Snapshot) -> rusqlite::Result<()> {
     crate::db::meta_set(conn, SNAPSHOT_KEY, &raw)
 }
 
+const TABLES: [(&str, &str); 4] = [
+    ("project_changes", "id, scope, project_id, at_ms, synced"),
+    ("project_edits", "kind, scope, project_id, name, color"),
+    ("project_alias", "local_id, id"),
+    ("project_hidden", "project_id"),
+];
+const KEYS: [&str; 3] = [SNAPSHOT_KEY, ENABLED_KEY, PEEK_KEY];
+
+/// Everything here about one account's projects, sent or not.
+#[derive(Serialize, Deserialize)]
+pub struct Parked {
+    /// The rows of each table as JSON, oldest first.
+    tables: HashMap<String, String>,
+    meta: HashMap<String, String>,
+}
+
+/// Take the current account's projects out, leaving a clean start.
+pub fn park(tx: &Connection) -> rusqlite::Result<Parked> {
+    let mut parked = Parked {
+        tables: HashMap::new(),
+        meta: HashMap::new(),
+    };
+    for (table, columns) in TABLES {
+        let rows = tx.query_row(
+            &format!(
+                "SELECT json_group_array(json(row)) FROM
+                   (SELECT json_array({columns}) AS row FROM {table} ORDER BY rowid)"
+            ),
+            [],
+            |r| r.get(0),
+        )?;
+        parked.tables.insert(table.into(), rows);
+        tx.execute(&format!("DELETE FROM {table}"), [])?;
+    }
+    for key in KEYS {
+        if let Some(value) = crate::db::meta_get(tx, key)? {
+            parked.meta.insert(key.into(), value);
+            tx.execute("DELETE FROM meta WHERE key = ?1", [key])?;
+        }
+    }
+    Ok(parked)
+}
+
+/// Bring back what [`park`] took out.
+pub fn unpark(tx: &Connection, parked: &Parked) -> rusqlite::Result<()> {
+    for (table, columns) in TABLES {
+        let Some(rows) = parked.tables.get(table) else {
+            continue;
+        };
+        let values: Vec<String> = (0..columns.split(',').count())
+            .map(|i| format!("json_extract(value, '$[{i}]')"))
+            .collect();
+        tx.execute(
+            &format!(
+                "INSERT INTO {table} ({columns}) SELECT {} FROM json_each(?1) ORDER BY key",
+                values.join(", ")
+            ),
+            [rows],
+        )?;
+    }
+    for (key, value) in &parked.meta {
+        crate::db::meta_set(tx, key, value)?;
+    }
+    Ok(())
+}
+
+/// How many switches and edits the account has not heard of yet.
+#[cfg(test)]
+pub fn unsent(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT (SELECT count(*) FROM project_changes WHERE synced = 0)
+              + (SELECT count(*) FROM project_edits)",
+        [],
+        |r| r.get(0),
+    )
+}
+
 /// The id a project has now: one made here gets the account's id once uploaded.
 fn resolve(conn: &Connection, id: &str) -> rusqlite::Result<String> {
     let known = conn

@@ -100,7 +100,7 @@ pub fn fetch_and_cache(cfg: &Config) -> Option<AccountInfo> {
     fetch_with_conn(&client, &db::open().ok()?, cfg)
 }
 
-fn fetch_with_conn(client: &Client, conn: &Connection, cfg: &Config) -> Option<AccountInfo> {
+pub fn fetch_with_conn(client: &Client, conn: &Connection, cfg: &Config) -> Option<AccountInfo> {
     let endpoint = cfg.effective_worker_url().trim_end_matches('/');
     let response = client
         .get(format!("{endpoint}/desktop/me"))

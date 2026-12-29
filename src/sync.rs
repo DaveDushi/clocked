@@ -201,6 +201,39 @@ static SYNC_LOCK: std::sync::Mutex<SyncState> = std::sync::Mutex::new(SyncState 
     policy_refresh: None,
 });
 
+/// Make the local data that of the account now signed in, unless a sync is still
+/// running for the previous one. Cheap when nothing changed, so call it often.
+pub fn settle_account(conn: &rusqlite::Connection, cfg: &Config) {
+    if !cfg.is_configured() {
+        return;
+    }
+    let Ok(_guard) = SYNC_LOCK.try_lock() else {
+        return;
+    };
+    if let Err(e) = crate::owner::settle(conn, cfg, chrono::Utc::now()) {
+        crate::logln!("could not set the account's data apart: {e}");
+    }
+}
+
+/// Refuse to send anything until the local data is known to be this account's.
+fn check_account(
+    client: &reqwest::blocking::Client,
+    conn: &rusqlite::Connection,
+    cfg: &Config,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let settled = crate::owner::is_settled(conn, cfg)?;
+    if settled && !crate::owner::is_unnamed(conn)? {
+        return Ok(());
+    }
+    if crate::account::cached(conn, cfg).is_none() {
+        crate::account::fetch_with_conn(client, conn, cfg);
+    }
+    if crate::owner::settle(conn, cfg, chrono::Utc::now())? {
+        return Ok(());
+    }
+    Err("could not check which account this is".into())
+}
+
 /// Spend the suspend budget on uploading time, without policy downloads.
 pub fn before_suspend(cfg: &Config) -> Result<usize, Box<dyn std::error::Error>> {
     let _guard = SYNC_LOCK
@@ -208,6 +241,9 @@ pub fn before_suspend(cfg: &Config) -> Result<usize, Box<dyn std::error::Error>>
         .map_err(|_| "sync already in progress")?;
     let path = crate::paths::db_file().ok_or("no data dir")?;
     let conn = rusqlite::Connection::open(path)?;
+    if !crate::owner::is_settled(&conn, cfg)? {
+        return Err("another account is still being set up".into());
+    }
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(1500))
         .build()?;
@@ -229,6 +265,17 @@ fn run(
         .map_err(|_| "sync already in progress")?;
     let path = crate::paths::db_file().ok_or("no data dir")?;
     let conn = rusqlite::Connection::open(path)?;
+    let client = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .build()?;
+    if !crate::owner::is_settled(&conn, cfg)? {
+        // This sync may have been started just before another account signed in.
+        let key = crate::working_hours::account_key;
+        if key(&Config::load()) != key(cfg) {
+            return Err("the sign-in changed; syncing again shortly".into());
+        }
+    }
+    check_account(&client, &conn, cfg)?;
 
     // The `synced` flag doesn't record *which* Worker a session went to. If the
     // endpoint changed (e.g. local dev -> the hosted domain), re-queue the whole
@@ -241,10 +288,6 @@ fn run(
             crate::logln!("sync endpoint changed -> re-queued {n} session(s) for {endpoint}");
         }
     }
-
-    let client = reqwest::blocking::Client::builder()
-        .timeout(timeout)
-        .build()?;
 
     // Upload presence before spending time on policy downloads.
     let sessions = push_sessions(&client, &conn, cfg, endpoint);
@@ -334,6 +377,60 @@ mod session_tests {
         assert!(!state.policy_due("account-a", now + Duration::from_secs(899)));
         assert!(state.policy_due("account-a", now + Duration::from_secs(900)));
         assert!(state.policy_due("account-b", now + Duration::from_secs(60)));
+    }
+
+    #[test]
+    fn a_pasted_token_is_named_before_anything_is_sent() {
+        fn reply(status: &'static str, body: &'static str) -> Config {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let config = Config {
+                worker_url: format!("http://{}", listener.local_addr().unwrap()),
+                bearer_token: "clk_pasted".into(),
+                ..Config::default()
+            };
+            std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut bytes = Vec::new();
+                let mut byte = [0u8; 1];
+                while !bytes.ends_with(b"\r\n\r\n") {
+                    stream.read_exact(&mut byte).unwrap();
+                    bytes.push(byte[0]);
+                }
+                assert!(bytes.starts_with(b"GET /desktop/me "));
+                let length = body.len();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+            });
+            config
+        }
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::db::init_schema(&conn).unwrap();
+        let client = reqwest::blocking::Client::new();
+        let first = Config {
+            bearer_token: "clk_first".into(),
+            ..Config::default()
+        };
+        let info = crate::account::AccountInfo {
+            name: String::new(),
+            email: "first@test".into(),
+        };
+        crate::account::save(&conn, &first, &info);
+        check_account(&client, &conn, &first).unwrap();
+        let end = chrono::Utc::now();
+        crate::db::insert_closed(&conn, "manual", end - chrono::Duration::hours(1), end).unwrap();
+
+        let unknown = reply("503 Busy", "");
+        assert!(check_account(&client, &conn, &unknown).is_err());
+        assert_eq!(crate::db::unsynced(&conn).unwrap().len(), 1);
+
+        let second = reply("200 OK", r#"{"name":"","email":"second@test"}"#);
+        check_account(&client, &conn, &second).unwrap();
+        assert!(crate::db::unsynced(&conn).unwrap().is_empty());
+        // Known from now on, without asking again.
+        check_account(&client, &conn, &second).unwrap();
     }
 
     #[test]

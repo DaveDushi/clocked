@@ -10,6 +10,9 @@
 use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 
+/// When another account last took over, and which one it replaced.
+const SWITCHED_KEY: &str = "account_switched";
+
 /// A closed session or bounded snapshot ready to sync to the Worker.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Session {
@@ -41,7 +44,8 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
             start_reason TEXT NOT NULL,
             end_reason   TEXT,
             timezone     TEXT,
-            synced       INTEGER NOT NULL DEFAULT 0
+            synced       INTEGER NOT NULL DEFAULT 0,
+            held_for     TEXT
          );
          CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
          CREATE INDEX IF NOT EXISTS idx_sessions_synced ON sessions(synced);
@@ -67,14 +71,18 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
          CREATE TABLE IF NOT EXISTS project_alias (local_id TEXT PRIMARY KEY, id TEXT NOT NULL);
          CREATE TABLE IF NOT EXISTS project_hidden (project_id TEXT PRIMARY KEY);",
     )?;
-    // Older installs created `sessions` before historical timezone capture.
-    let has_timezone: bool = conn
+    // Older installs created `sessions` without these.
+    let columns: Vec<String> = conn
         .prepare("PRAGMA table_info(sessions)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(|c| c.ok())
-        .any(|name| name == "timezone");
-    if !has_timezone {
-        let _ = conn.execute("ALTER TABLE sessions ADD COLUMN timezone TEXT", []);
+        .query_map([], |r| r.get(1))?
+        .collect::<rusqlite::Result<_>>()?;
+    for column in ["timezone", "held_for"] {
+        if !columns.iter().any(|c| c == column) {
+            let sql = format!("ALTER TABLE sessions ADD COLUMN {column} TEXT");
+            if let Err(e) = conn.execute(&sql, []) {
+                crate::logln!("could not add sessions.{column}: {e}");
+            }
+        }
     }
     if let Err(e) = drop_legacy_activity(conn) {
         crate::logln!("could not remove old app activity yet: {e}");
@@ -179,6 +187,52 @@ fn clock_in_with_timezone(
     Ok(true)
 }
 
+/// Set the sessions of account `old` aside and bring back those of `new`. A
+/// running session ends for `old` and goes on as a new one for `new`.
+pub fn switch_account(
+    conn: &Connection,
+    old: &str,
+    new: &str,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<()> {
+    let running = open_session_start(conn)?.is_some_and(|start| now > start);
+    if running {
+        conn.execute(
+            "INSERT INTO sessions (id, start_utc, start_reason, timezone, synced, held_for)
+             SELECT ?1, ?2, start_reason, timezone, 0, ?3 FROM sessions WHERE end_utc IS NULL",
+            params![uuid::Uuid::new_v4().to_string(), fmt(now), new],
+        )?;
+        conn.execute(
+            "UPDATE sessions SET end_utc = ?1, end_reason = 'account', synced = 0
+              WHERE end_utc IS NULL AND held_for IS NULL",
+            [fmt(now)],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE sessions SET held_for = ?1 WHERE end_utc IS NULL",
+            [new],
+        )?;
+    }
+    conn.execute(
+        "UPDATE sessions SET held_for = ?1 WHERE held_for IS NULL",
+        [old],
+    )?;
+    conn.execute(
+        "UPDATE sessions SET held_for = NULL WHERE held_for = ?1",
+        [new],
+    )?;
+    meta_set(conn, SWITCHED_KEY, &format!("{} {old}", fmt(now)))
+}
+
+/// The other account that `start` belongs to, if it is from before a switch.
+fn earlier_account(conn: &Connection, start: DateTime<Utc>) -> rusqlite::Result<Option<String>> {
+    let last = meta_get(conn, SWITCHED_KEY)?;
+    Ok(last.and_then(|last| {
+        let (at, old) = last.split_once(' ')?;
+        (start < parse(at)).then(|| old.to_string())
+    }))
+}
+
 /// Record a finished span next to whatever session is open, e.g. away time the
 /// user says was worked. No-op (returns `false`) when the span is empty.
 pub fn insert_closed(
@@ -193,9 +247,16 @@ pub fn insert_closed(
     let id = uuid::Uuid::new_v4().to_string();
     let timezone = iana_time_zone::get_timezone().ok();
     conn.execute(
-        "INSERT INTO sessions (id, start_utc, end_utc, start_reason, end_reason, timezone, synced)
-         VALUES (?1, ?2, ?3, ?4, ?4, ?5, 0)",
-        params![id, fmt(start), fmt(end), reason, timezone],
+        "INSERT INTO sessions (id, start_utc, end_utc, start_reason, end_reason, timezone, synced, held_for)
+         VALUES (?1, ?2, ?3, ?4, ?4, ?5, 0, ?6)",
+        params![
+            id,
+            fmt(start),
+            fmt(end),
+            reason,
+            timezone,
+            earlier_account(conn, start)?
+        ],
     )?;
     Ok(true)
 }
@@ -286,7 +347,8 @@ pub fn today_spans(
     let day_start = local_day_start(now);
 
     let mut stmt = conn.prepare(
-        "SELECT start_utc, end_utc FROM sessions WHERE end_utc IS NULL OR end_utc >= ?1",
+        "SELECT start_utc, end_utc FROM sessions
+          WHERE held_for IS NULL AND (end_utc IS NULL OR end_utc >= ?1)",
     )?;
     let rows = stmt.query_map(params![fmt(day_start)], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
@@ -320,7 +382,7 @@ pub fn unsynced(conn: &Connection) -> rusqlite::Result<Vec<Session>> {
                 COALESCE(end_utc, (SELECT value FROM meta WHERE key = 'last_alive')),
                 start_reason, COALESCE(end_reason, 'checkpoint'), timezone
            FROM sessions
-          WHERE synced = 0 AND (end_utc IS NOT NULL OR
+          WHERE synced = 0 AND held_for IS NULL AND (end_utc IS NOT NULL OR
                 julianday((SELECT value FROM meta WHERE key = 'last_alive')) > julianday(start_utc))
           ORDER BY start_utc",
     )?;
@@ -353,11 +415,14 @@ pub fn mark_uploaded(
     tx.commit()
 }
 
-/// Clear the synced flag on every session, re-queuing them all for upload.
+/// Clear the synced flag on every session of this account, re-queuing them all for upload.
 /// Returns the number of rows reset. Used when the sync endpoint changes so a
 /// new Worker receives the full history (the flag is endpoint-agnostic).
 pub fn reset_synced(conn: &Connection) -> rusqlite::Result<usize> {
-    conn.execute("UPDATE sessions SET synced = 0 WHERE synced = 1", [])
+    conn.execute(
+        "UPDATE sessions SET synced = 0 WHERE synced = 1 AND held_for IS NULL",
+        [],
+    )
 }
 
 /// Read a value from the `meta` key/value table (None if unset).

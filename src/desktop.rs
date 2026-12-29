@@ -187,7 +187,9 @@ pub struct DesktopState {
 impl DesktopState {
     pub fn new() -> Self {
         let conn = crate::db::open().expect("open database");
-        Self::from_parts(conn, Config::load())
+        let config = Config::load();
+        crate::sync::settle_account(&conn, &config);
+        Self::from_parts(conn, config)
     }
 
     fn from_parts(conn: Connection, config: Config) -> Self {
@@ -553,6 +555,7 @@ impl DesktopState {
 
     /// Every few seconds: working hours starting, going idle, and coming back.
     pub fn policy_tick(&mut self) -> Vec<Effect> {
+        crate::sync::settle_account(&self.conn, &self.config);
         let mut effects = self.maybe_enter_working_hours();
         effects.extend(self.check_idle());
         effects
@@ -747,6 +750,7 @@ impl DesktopState {
             },
         );
         self.reload();
+        crate::sync::settle_account(&self.conn, &self.config);
         vec![
             Effect::Notify(format!("Signed in as {}.", signed_in.email)),
             Effect::Sync,
