@@ -49,7 +49,8 @@ local database.
   counted; the next input resumes it (`start_reason = active`). A countdown warns
   you 2 min before. When you come back, clocked asks whether to count the time
   you were away. Tracking is already running again, and ignoring the question
-  leaves that time out. Tune with `idle_timeout_secs` in `config.toml` (seconds;
+  leaves that time out. On Windows and macOS the question stays until you answer
+  it or quit clocked, and several are asked one at a time. Tune with `idle_timeout_secs` in `config.toml` (seconds;
   `0` disables).
 - **Manual pause:** the tray **Pause tracking** / **Resume tracking** toggle
   stops the clock (`reason = manual`). The pause holds while you keep working,
@@ -59,9 +60,11 @@ local database.
 - **After-hours prompt:** if you wake/unlock/launch the computer outside your
   configured working hours, clocked asks whether you're working. Nothing is
   tracked until you answer. **Yes** counts from when it asked, **From now** starts
-  at your answer, and **Not working** keeps you clocked out for that evening. The
-  question goes away when you lock the computer, leave it idle, resume tracking
-  yourself or reach your work hours. Set `work_start` / `work_end` / `work_days`
+  at your answer, and **Not working** keeps you clocked out for that evening. On
+  Windows and macOS the question stays if you lock the computer or leave it idle,
+  and time away isn't counted. When your work hours start, tracking begins and
+  clocked asks about the earlier stretch separately. On Linux the question closes
+  in those cases. Resuming tracking yourself closes it everywhere. Set `work_start` / `work_end` / `work_days`
   in `config.toml` (blank times disable it; overnight windows like
   `22:00`–`06:00` are supported).
 - On Windows and macOS, questions and warnings slide in at the right edge of the screen

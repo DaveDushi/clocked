@@ -276,7 +276,7 @@ impl DesktopState {
         }
     }
 
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub fn keep_questions_until_answered(&mut self) {
         self.pending_gaps = Some(Default::default());
     }

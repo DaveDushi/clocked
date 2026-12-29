@@ -908,7 +908,8 @@ pub fn run() -> windows::core::Result<()> {
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         let icons = TrayIcons::new();
         let nid = crate::tray::build(hwnd, WM_TRAY, icons.for_state(TrayState::Idle));
-        let core = crate::desktop::DesktopState::new();
+        let mut core = crate::desktop::DesktopState::new();
+        core.keep_questions_until_answered();
         apply_theme(&core.conn);
         let ptr = Box::into_raw(Box::new(AppState {
             core,
