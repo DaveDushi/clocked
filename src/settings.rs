@@ -1416,7 +1416,7 @@ impl Assets {
             small: create_font(regular, 12, 400, dpi),
             pill: create_font(semibold, 12, 600, dpi),
             line_h: line_height(body),
-            logo: crate::tray::render_icon_bgra(scale(LOGO, dpi) as usize, None),
+            logo: crate::icon::render_icon_bgra(scale(LOGO, dpi) as usize, None),
         }
     }
 }

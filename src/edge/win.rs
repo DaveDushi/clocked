@@ -1801,7 +1801,7 @@ fn paint(shown: &Shown, pointer: &Pointer<Hit>, native_border: bool, canvas: &mu
 
     let logo = layout.logo;
     let size = logo.right - logo.left;
-    let icon = crate::tray::render_icon_bgra(size as usize, None);
+    let icon = crate::icon::render_icon_bgra(size as usize, None);
     canvas.draw_bgra(logo.left, logo.top, size, &icon);
     let title_color = if shown.card == Card::IdleWarning {
         shown.colors.accent

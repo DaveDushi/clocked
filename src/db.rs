@@ -306,8 +306,7 @@ pub fn today_spans(
     Ok(spans)
 }
 
-/// Total seconds present so far today. Used for the Windows tray tooltip; the
-/// macOS menu doesn't surface it yet.
+/// Total seconds present so far today.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn today_total_secs(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Result<i64> {
     let spans = today_spans(conn, now)?;

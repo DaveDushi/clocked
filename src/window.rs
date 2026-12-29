@@ -25,13 +25,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{ShellExecuteW, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::desktop::{format_duration, idle_warning_text, Effect};
+use crate::desktop::{idle_warning_text, Effect};
 use crate::edge::actions::{Actions, Change, META_RAIL_PINNED, META_RAIL_POSITION};
 use crate::edge::{RailAction, RailPrefs};
 use crate::events::{map_power, map_session, Action};
 use crate::flyout::{FlyoutAction, FlyoutSnapshot};
+use crate::icon::TrayState;
 use crate::projects;
-use crate::tray::{TrayIcons, TrayState};
+use crate::tray::TrayIcons;
 use crate::ui::task_dialog;
 use crate::ui::theme::{parse_hex, Theme, AMBER};
 use crate::ui::window::{screen_reader_active, wide};
@@ -120,20 +121,10 @@ impl std::ops::DerefMut for AppState {
 }
 
 impl AppState {
-    fn tray_state(&self) -> TrayState {
-        if self.core.is_paused() {
-            TrayState::Paused
-        } else if self.core.is_clocked_in() {
-            TrayState::Tracking
-        } else {
-            TrayState::Idle
-        }
-    }
-
     fn flyout_snapshot(&self) -> FlyoutSnapshot {
         let now = Utc::now();
         let config = &self.core.config;
-        let state = self.tray_state();
+        let state = TrayState::of(&self.core);
         let subtitle = match state {
             TrayState::Tracking => {
                 if let Some(started) = self.core.session_started_local() {
@@ -277,15 +268,7 @@ impl AppState {
     fn update_tooltip(&mut self) {
         let snapshot = self.flyout_snapshot();
         self.nid.hIcon = self.icons.for_state(snapshot.state);
-        let state = match snapshot.state {
-            TrayState::Tracking => "tracking",
-            TrayState::Paused => "paused",
-            TrayState::Idle => "idle",
-        };
-        let tip = format!(
-            "clocked · {state} · {}",
-            format_duration(snapshot.today_secs)
-        );
+        let tip = snapshot.state.tip(snapshot.today_secs);
         crate::tray::set_tip(&mut self.nid, &tip);
         crate::tray::modify(&self.nid);
         crate::flyout::update_if_visible(snapshot);

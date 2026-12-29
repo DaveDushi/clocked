@@ -29,7 +29,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::tray::TrayState;
+use crate::icon::TrayState;
 use crate::ui::gdi::{
     contains, create_font, delete_fonts, font_ascent, scale, text_width, Canvas, MemoryDc,
 };
@@ -798,7 +798,7 @@ impl Flyout {
             header.left,
             logo_top,
             logo,
-            &crate::tray::render_icon_bgra(logo as usize, None),
+            &crate::icon::render_icon_bgra(logo as usize, None),
         );
         let title = RECT {
             left: header.left + logo + self.px(8),

@@ -15,7 +15,7 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::{
-    MainThreadMarker, NSDate, NSObjectProtocol, NSPoint, NSRect, NSString, NSTimer,
+    MainThreadMarker, NSDate, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSString, NSTimer,
 };
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
@@ -125,15 +125,48 @@ define_class!(
         }
         #[unsafe(method(resetCursorRects))]
         fn cursors(&self) {
-            let cursor = if *self.ivars() == Hit::Rail(R::Grip) {
-                NSCursor::openHandCursor()
-            } else {
-                NSCursor::arrowCursor()
-            };
-            self.addCursorRect_cursor(self.bounds(), &cursor);
+            self.addCursorRect_cursor(self.bounds(), &cursor_for(Some(*self.ivars())));
         }
     }
 );
+
+fn cursor_for(hit: Option<Hit>) -> Retained<NSCursor> {
+    match hit {
+        Some(Hit::Rail(R::Grip)) => NSCursor::openHandCursor(),
+        Some(Hit::Rail(R::Input)) => NSCursor::IBeamCursor(),
+        Some(_) => NSCursor::pointingHandCursor(),
+        None => NSCursor::arrowCursor(),
+    }
+}
+
+/// macOS ignores cursor changes from an app that is not in front, and Clocked
+/// never is while its rail is used. Only this private call lifts that.
+fn allow_cursor_changes_in_background() {
+    use std::ffi::{c_char, c_void};
+    type Connection = unsafe extern "C" fn() -> i32;
+    type SetProperty = unsafe extern "C" fn(i32, i32, *const c_void, *const c_void) -> i32;
+    extern "C" {
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
+    unsafe {
+        let connection = dlsym(RTLD_DEFAULT, c"_CGSDefaultConnection".as_ptr());
+        let set = dlsym(RTLD_DEFAULT, c"CGSSetConnectionProperty".as_ptr());
+        if connection.is_null() || set.is_null() {
+            return;
+        }
+        let connection = std::mem::transmute::<*mut c_void, Connection>(connection)();
+        let set = std::mem::transmute::<*mut c_void, SetProperty>(set);
+        let key = NSString::from_str("SetsCursorInBackground");
+        let yes = NSNumber::new_bool(true);
+        set(
+            connection,
+            connection,
+            Retained::as_ptr(&key).cast(),
+            Retained::as_ptr(&yes).cast(),
+        );
+    }
+}
 
 impl Target {
     fn button(mtm: MainThreadMarker, hit: Hit, area: NSRect) -> Retained<Self> {
@@ -192,6 +225,9 @@ define_class!(
         }
         #[unsafe(method(mouseExited:))]
         fn exited(&self, _: &NSEvent) {
+            if !self.ivars().dragging.get() {
+                NSCursor::arrowCursor().set();
+            }
             wake(0.);
         }
         #[unsafe(method(mouseMoved:))]
@@ -205,12 +241,10 @@ define_class!(
             if let Some(scene) = self.ivars().scene.borrow().as_ref() {
                 let cursor = if self.ivars().dragging.get() {
                     NSCursor::closedHandCursor()
-                } else if scene.hit(p) == Some(Hit::Rail(R::Grip)) {
-                    NSCursor::openHandCursor()
                 } else if scene.field.is_some_and(|area| contains(area,p)) {
                     NSCursor::IBeamCursor()
                 } else {
-                    NSCursor::arrowCursor()
+                    cursor_for(scene.hit(p))
                 };
                 cursor.set();
             }
@@ -270,6 +304,22 @@ fn new_panel(mtm: MainThreadMarker) -> (Retained<Panel>, Retained<Surface>) {
         let this = Surface::alloc(mtm).set_ivars(SurfaceState::default());
         msg_send![super(this),initWithFrame:frame]
     };
+    // AppKit excludes CursorUpdate from ActiveAlways. Forward movement instead.
+    let options = NSTrackingAreaOptions::ActiveAlways
+        | NSTrackingAreaOptions::InVisibleRect
+        | NSTrackingAreaOptions::MouseEnteredAndExited
+        | NSTrackingAreaOptions::EnabledDuringMouseDrag
+        | NSTrackingAreaOptions::MouseMoved;
+    let tracking = unsafe {
+        NSTrackingArea::initWithRect_options_owner_userInfo(
+            NSTrackingArea::alloc(),
+            NSRect::ZERO,
+            options,
+            Some(&surface),
+            None,
+        )
+    };
+    surface.addTrackingArea(&tracking);
     panel.setContentView(Some(&surface));
     (panel, surface)
 }
@@ -378,23 +428,8 @@ fn delay(ms: u32) -> Duration {
 
 impl Edge {
     pub fn new(mtm: MainThreadMarker, anchor: Option<NSPoint>) -> Self {
+        allow_cursor_changes_in_background();
         let (panel, surface) = new_panel(mtm);
-        // AppKit excludes CursorUpdate from ActiveAlways. Forward movement instead.
-        let options = NSTrackingAreaOptions::ActiveAlways
-            | NSTrackingAreaOptions::InVisibleRect
-            | NSTrackingAreaOptions::MouseEnteredAndExited
-            | NSTrackingAreaOptions::EnabledDuringMouseDrag
-            | NSTrackingAreaOptions::MouseMoved;
-        let tracking = unsafe {
-            NSTrackingArea::initWithRect_options_owner_userInfo(
-                NSTrackingArea::alloc(),
-                NSRect::ZERO,
-                options,
-                Some(&surface),
-                None,
-            )
-        };
-        surface.addTrackingArea(&tracking);
         let field = NSTextField::new(mtm);
         field.setEditable(true);
         field.setBezeled(false);
@@ -891,12 +926,8 @@ impl Edge {
         let press = self.press.take();
         if self.drag.take().is_some() {
             self.surface.ivars().dragging.set(false);
-            if self.pointer(at.unwrap_or_else(NSEvent::mouseLocation)).1 == Some(Hit::Rail(R::Grip))
-            {
-                NSCursor::openHandCursor().set();
-            } else {
-                NSCursor::arrowCursor().set();
-            }
+            let at = at.unwrap_or_else(NSEvent::mouseLocation);
+            cursor_for(self.pointer(at).1).set();
             if let Some(a) = self.anchor {
                 app.rail_action(RailAction::Moved(a.x as i32, a.y as i32));
             }

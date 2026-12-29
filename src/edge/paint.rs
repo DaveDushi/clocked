@@ -259,7 +259,7 @@ pub(super) fn paint(content: &Content, shown: &Shown, pointer: &Pointer<Hit>, ca
                 }
                 None => {
                     let size = px(PILL_ICON);
-                    let mut icon = crate::tray::render_icon_bgra(size as usize, None);
+                    let mut icon = crate::icon::render_icon_bgra(size as usize, None);
                     if *grey {
                         for px in icon.as_chunks_mut::<4>().0 {
                             let brightest = px[0].max(px[1]).max(px[2]);

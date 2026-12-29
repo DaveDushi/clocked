@@ -226,20 +226,22 @@ fn start_at_login_state() -> bool {
 
 mod imp {
     use crate::edge::RailAction;
+    use crate::icon::{render_icon_bgra, TrayState};
     use crate::macos::panel::Edge;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::time::Instant;
 
     use objc2::rc::Retained;
     use objc2::runtime::{AnyObject, ProtocolObject};
-    use objc2::{define_class, msg_send, sel, MainThreadOnly};
+    use objc2::{define_class, msg_send, sel, AnyThread, MainThreadOnly};
     use objc2_app_kit::{
-        NSApplication, NSApplicationActivationPolicy, NSEvent, NSMenu, NSMenuDelegate, NSMenuItem,
-        NSStatusBar, NSStatusItem, NSWorkspace,
+        NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBitmapImageRep,
+        NSDeviceRGBColorSpace, NSEvent, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
+        NSStatusItem, NSWorkspace,
     };
     use objc2_foundation::{
         MainThreadMarker, NSDistributedNotificationCenter, NSNotification, NSObjectProtocol,
-        NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
+        NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
     };
 
     use crate::events::{DID_WAKE, SCREEN_LOCKED, SCREEN_UNLOCKED, WILL_SLEEP};
@@ -361,6 +363,7 @@ mod imp {
                             edge.tick(app);
                         }
                     });
+                    show_status(app);
                     app.menu.is_some()
                 });
                 if popup == Some(true) {
@@ -433,12 +436,9 @@ mod imp {
 
         let controller = Controller::new(mtm);
 
-        // Status-bar item with a small glyph and the context menu.
+        // The menu-bar icon (drawn by `show_status`) and its menu.
         let status_bar = NSStatusBar::systemStatusBar();
         let status_item = status_bar.statusItemWithLength(VARIABLE_STATUS_ITEM_LENGTH);
-        if let Some(button) = status_item.button(mtm) {
-            button.setTitle(&NSString::from_str("◔"));
-        }
         let menu = build_menu(mtm, &controller);
         status_item.setMenu(Some(&menu));
 
@@ -449,11 +449,86 @@ mod imp {
         STATUS_ITEM.with(|s| *s.borrow_mut() = Some(status_item));
 
         super::startup();
+        super::with_state(|app| show_status(app));
         let anchor = super::with_state(|app| app.anchor()).flatten();
         EDGE.set(Some(Edge::new(mtm, anchor)));
         settings_menu();
 
         app.run();
+    }
+
+    /// The Clocked icon at menu-bar size, sharp on both normal and Retina screens.
+    fn status_image(state: TrayState) -> Retained<NSImage> {
+        const POINTS: usize = 18;
+        let size = NSSize::new(POINTS as f64, POINTS as f64);
+        let image = NSImage::initWithSize(NSImage::alloc(), size);
+        for scale in [1, 2] {
+            let side = POINTS * scale;
+            let Some(rep) = (unsafe {
+                NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
+                    NSBitmapImageRep::alloc(),
+                    std::ptr::null_mut(),
+                    side as isize,
+                    side as isize,
+                    8,
+                    4,
+                    true,
+                    false,
+                    NSDeviceRGBColorSpace,
+                    side as isize * 4,
+                    32,
+                )
+            }) else {
+                continue;
+            };
+            let data = rep.bitmapData();
+            if data.is_null() {
+                continue;
+            }
+            let out = unsafe { std::slice::from_raw_parts_mut(data, side * side * 4) };
+            let bgra = render_icon_bgra(side, Some(state));
+            for (to, from) in out
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(bgra.as_chunks::<4>().0)
+            {
+                // AppKit wants RGBA with the colour already multiplied by alpha.
+                let mul = |c: u8| (u16::from(c) * u16::from(from[3]) / 255) as u8;
+                to.copy_from_slice(&[mul(from[2]), mul(from[1]), mul(from[0]), from[3]]);
+            }
+            rep.setSize(size);
+            image.addRepresentation(&rep);
+        }
+        image
+    }
+
+    /// Keep the menu-bar icon and its tooltip current.
+    fn show_status(app: &super::AppState) {
+        thread_local! {
+            static SHOWN: Cell<Option<(TrayState, Instant)>> = const { Cell::new(None) };
+        }
+        let state = TrayState::of(&app.core);
+        let shown = SHOWN.get();
+        let changed = shown.is_none_or(|(old, _)| old != state);
+        if !changed && shown.is_some_and(|(_, at)| at.elapsed().as_secs() < 30) {
+            return;
+        }
+        SHOWN.set(Some((state, Instant::now())));
+        let mtm = MainThreadMarker::new().expect("the menu bar is on the main thread");
+        STATUS_ITEM.with_borrow(|item| {
+            let Some(button) = item.as_ref().and_then(|item| item.button(mtm)) else {
+                return;
+            };
+            if changed {
+                button.setImage(Some(&status_image(state)));
+            }
+            let today =
+                crate::db::today_total_secs(&app.core.conn, chrono::Utc::now()).unwrap_or(0);
+            let tip = NSString::from_str(&state.tip(today));
+            button.setToolTip(Some(&tip));
+            button.setAccessibilityLabel(Some(&tip));
+        });
     }
 
     pub fn terminate_app() {
