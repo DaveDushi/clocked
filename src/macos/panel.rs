@@ -15,7 +15,7 @@ use objc2::{
 };
 use objc2_app_kit::*;
 use objc2_foundation::{
-    MainThreadMarker, NSDate, NSNumber, NSObjectProtocol, NSPoint, NSRect, NSString, NSTimer,
+    MainThreadMarker, NSDate, NSObjectProtocol, NSPoint, NSRect, NSString, NSTimer,
 };
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
@@ -136,35 +136,6 @@ fn cursor_for(hit: Option<Hit>) -> Retained<NSCursor> {
         Some(Hit::Rail(R::Input)) => NSCursor::IBeamCursor(),
         Some(_) => NSCursor::pointingHandCursor(),
         None => NSCursor::arrowCursor(),
-    }
-}
-
-/// macOS ignores cursor changes from an app that is not in front, and Clocked
-/// never is while its rail is used. Only this private call lifts that.
-fn allow_cursor_changes_in_background() {
-    use std::ffi::{c_char, c_void};
-    type Connection = unsafe extern "C" fn() -> i32;
-    type SetProperty = unsafe extern "C" fn(i32, i32, *const c_void, *const c_void) -> i32;
-    extern "C" {
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    }
-    const RTLD_DEFAULT: *mut c_void = -2isize as *mut c_void;
-    unsafe {
-        let connection = dlsym(RTLD_DEFAULT, c"_CGSDefaultConnection".as_ptr());
-        let set = dlsym(RTLD_DEFAULT, c"CGSSetConnectionProperty".as_ptr());
-        if connection.is_null() || set.is_null() {
-            return;
-        }
-        let connection = std::mem::transmute::<*mut c_void, Connection>(connection)();
-        let set = std::mem::transmute::<*mut c_void, SetProperty>(set);
-        let key = NSString::from_str("SetsCursorInBackground");
-        let yes = NSNumber::new_bool(true);
-        set(
-            connection,
-            connection,
-            Retained::as_ptr(&key).cast(),
-            Retained::as_ptr(&yes).cast(),
-        );
     }
 }
 
@@ -428,7 +399,6 @@ fn delay(ms: u32) -> Duration {
 
 impl Edge {
     pub fn new(mtm: MainThreadMarker, anchor: Option<NSPoint>) -> Self {
-        allow_cursor_changes_in_background();
         let (panel, surface) = new_panel(mtm);
         let field = NSTextField::new(mtm);
         field.setEditable(true);
