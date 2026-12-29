@@ -31,10 +31,13 @@ mod working_hours;
 // Shared clock/idle/after-hours policy both platform UI layers drive.
 mod engine;
 
-// Windows UI layer: hidden Win32 window + message loop, tray, edge popups,
-// native settings.
-#[cfg(windows)]
+// Shared by the native edge windows on Windows and macOS.
+#[cfg(any(windows, target_os = "macos"))]
 mod edge;
+#[cfg(any(windows, target_os = "macos"))]
+mod palette;
+
+// Windows UI layer.
 #[cfg(windows)]
 mod flyout;
 #[cfg(windows)]

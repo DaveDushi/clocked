@@ -125,6 +125,7 @@ impl Prompt {
     }
 
     /// The answer that closing a native dialog without choosing stands for.
+    #[cfg(any(windows, target_os = "linux", test))]
     pub fn dismissed_answer(&self) -> PromptAnswer {
         match self.kind {
             PromptKind::AfterHours { .. } => PromptAnswer::NotWorking,
@@ -151,6 +152,7 @@ impl Prompt {
 }
 
 /// One-line idle warning for notifications, which cannot count down.
+#[cfg(any(windows, target_os = "linux"))]
 pub fn idle_warning_text(deadline: DateTime<Utc>) -> String {
     let secs = (deadline - Utc::now()).num_seconds().max(1) as u64;
     format!(
@@ -169,6 +171,10 @@ pub struct DesktopState {
     idle_warning: Option<DateTime<Utc>>,
     paused: bool,
     prompt: Option<Prompt>,
+    /// Edge cards can wait through another idle cycle. Keep older gaps answerable.
+    pending_gaps: Option<std::collections::VecDeque<Prompt>>,
+    /// A late "since" answer must not count time asleep or locked.
+    prompt_end: Option<DateTime<Utc>>,
     /// Clock-in reason to record if the after-hours prompt is accepted.
     prompt_reason: &'static str,
     next_prompt_id: u64,
@@ -193,6 +199,8 @@ impl DesktopState {
             idle_warning: None,
             paused: false,
             prompt: None,
+            pending_gaps: None,
+            prompt_end: None,
             prompt_reason: "",
             next_prompt_id: 1,
             after_hours_answer: None,
@@ -220,7 +228,7 @@ impl DesktopState {
         matches!(crate::db::open_session_start(&self.conn), Ok(Some(_)))
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(any(windows, target_os = "macos", test))]
     pub fn is_paused(&self) -> bool {
         self.paused
     }
@@ -264,23 +272,40 @@ impl DesktopState {
         }
     }
 
+    #[cfg(any(target_os = "macos", test))]
+    pub fn keep_questions_until_answered(&mut self) {
+        self.pending_gaps = Some(Default::default());
+    }
+
     /// The question waiting for an answer, if any.
     pub fn prompt(&self) -> Option<&Prompt> {
         self.prompt.as_ref()
     }
 
-    /// Ask a new question. It replaces the previous one, which then counts as
-    /// unanswered.
+    /// An after-hours decision takes priority over a past gap.
     fn ask(&mut self, kind: PromptKind) -> Effect {
-        self.prompt = Some(Prompt {
+        let mut next = Prompt {
             id: self.next_prompt_id,
             kind,
-        });
+        };
         self.next_prompt_id += 1;
+        if let (Some(queue), Some(current)) = (&mut self.pending_gaps, self.prompt) {
+            if !next.is_after_hours() {
+                queue.push_back(next);
+                next = current;
+            } else if !current.is_after_hours() {
+                queue.push_front(current);
+            }
+        }
+        self.prompt = Some(next);
         Effect::PromptChanged
     }
 
     fn clear_prompt(&mut self) -> Option<Effect> {
+        self.prompt_end = None;
+        if let Some(queue) = &mut self.pending_gaps {
+            queue.clear();
+        }
         self.prompt.take().map(|_| Effect::PromptChanged)
     }
 
@@ -328,6 +353,9 @@ impl DesktopState {
         if self.paused {
             self.paused = false;
             crate::logln!("resumed (open)");
+        }
+        if self.pending_gaps.is_some() && self.after_hours_prompt_open() {
+            return Vec::new();
         }
         match self.decide_open() {
             OpenDecision::ClockIn => {
@@ -388,7 +416,12 @@ impl DesktopState {
         // the lock screen must not count as coming back from idle.
         self.idle_out = false;
         self.idle_since = None;
-        let mut effects = Vec::from_iter(self.clear_prompt());
+        let mut effects = Vec::new();
+        if self.pending_gaps.is_none() {
+            effects.extend(self.clear_prompt());
+        } else if self.after_hours_prompt_open() {
+            self.prompt_end.get_or_insert(at);
+        }
         effects.extend(self.clear_idle_warning());
         if self.clock_out_at(reason, at) {
             effects.push(Effect::Sync);
@@ -405,6 +438,8 @@ impl DesktopState {
         else {
             return Vec::new();
         };
+        let end = self.prompt_end.take();
+        self.prompt = self.pending_gaps.as_mut().and_then(|q| q.pop_front());
         let mut effects = vec![Effect::PromptChanged];
         match prompt.kind {
             PromptKind::Reclaim { gap } => {
@@ -430,10 +465,12 @@ impl DesktopState {
                 self.set_after_hours_answer(true);
                 match (answer, away) {
                     (PromptAnswer::CountAway, Some(gap)) => {
-                        self.clock_in_at("reclaimed", gap.start);
+                        self.accept_start("reclaimed", gap.start, end);
                         crate::logln!("after-hours: counted away time");
                     }
-                    (PromptAnswer::SinceAsked, _) => self.clock_in_at(self.prompt_reason, asked_at),
+                    (PromptAnswer::SinceAsked, _) => {
+                        self.accept_start(self.prompt_reason, asked_at, end)
+                    }
                     _ => self.clock_in(self.prompt_reason),
                 }
                 effects.push(Effect::Sync);
@@ -442,9 +479,28 @@ impl DesktopState {
         effects
     }
 
+    fn accept_start(
+        &mut self,
+        reason: &'static str,
+        start: DateTime<Utc>,
+        end: Option<DateTime<Utc>>,
+    ) {
+        if let Some(end) = end {
+            if let Err(e) = crate::db::insert_closed(&self.conn, reason, start, end) {
+                crate::logln!("before lock: {e}");
+            }
+            self.clock_in(reason);
+        } else {
+            self.clock_in_at(reason, start);
+        }
+    }
+
     /// Start tracking when working hours begin while the after-hours prompt is
     /// open or was answered "not working".
     fn maybe_enter_working_hours(&mut self) -> Vec<Effect> {
+        if self.pending_gaps.is_some() && self.after_hours_prompt_open() {
+            return Vec::new();
+        }
         let within = self.within_working_hours(Local::now());
         if !engine::should_auto_accept_after_hours(within) {
             return Vec::new();
@@ -520,7 +576,7 @@ impl DesktopState {
             effects.extend(self.clear_idle_warning());
         }
         match decision {
-            IdleDecision::Nothing if after_hours_prompt => {
+            IdleDecision::Nothing if after_hours_prompt && self.pending_gaps.is_none() => {
                 let present = in_call && idle_secs < engine::MEDIA_PRESENCE_MAX_SECS;
                 if policy.timeout_secs > 0 && idle_secs >= policy.timeout_secs && !present {
                     // Nobody is there to answer. Ask again when they are.
@@ -572,7 +628,10 @@ impl DesktopState {
         };
         self.idle_out = true;
         self.idle_since = closed.then_some(last_input);
-        let mut effects = Vec::from_iter(self.clear_prompt());
+        let mut effects = Vec::new();
+        if self.pending_gaps.is_none() {
+            effects.extend(self.clear_prompt());
+        }
         if closed {
             effects.push(Effect::Sync);
         }
@@ -697,7 +756,6 @@ impl DesktopState {
     }
 }
 
-#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn format_duration(secs: i64) -> String {
     let seconds = secs.max(0);
     let hours = seconds / 3600;
@@ -995,6 +1053,61 @@ mod tests {
         );
         assert!(state.is_clocked_in());
         assert!(!state.after_hours_prompt_open());
+    }
+
+    #[test]
+    fn persistent_questions_survive_idle_and_the_start_of_working_hours() {
+        let mut state = state_outside_working_hours();
+        state.keep_questions_until_answered();
+        state.open_event("start");
+        let id = prompt_id(&state);
+        assert!(state.check_idle_with(1200, false).is_empty());
+        state.config.work_start.clear();
+        state.maybe_enter_working_hours();
+        assert_eq!(prompt_id(&state), id);
+        state.answer_prompt(id, PromptAnswer::FromNow);
+        assert!(state.is_clocked_in());
+        assert!(state.prompt().is_none());
+    }
+
+    #[test]
+    fn answering_after_unlock_does_not_count_the_lock() {
+        let mut state = state_outside_working_hours();
+        state.keep_questions_until_answered();
+        state.prompt_reason = "start";
+        state.ask(PromptKind::AfterHours {
+            asked_at: minutes_ago(30),
+            away: None,
+        });
+        let id = prompt_id(&state);
+        state.close_event_at("lock", minutes_ago(20));
+        state.close_event_at("suspend", minutes_ago(15));
+        state.open_event("wake");
+        assert_eq!(prompt_id(&state), id);
+        answer(&mut state, PromptAnswer::SinceAsked);
+        assert_eq!(closed(&state), vec![("start".into(), 10)]);
+        assert_eq!(open_minutes(&state), 0);
+    }
+
+    #[test]
+    fn persistent_gaps_wait_for_an_answer_in_order() {
+        let mut state = state_in_working_hours();
+        state.keep_questions_until_answered();
+        return_from_idle(&mut state);
+        let id = prompt_id(&state);
+        state.check_idle_with(1200, false);
+        assert_eq!(prompt_id(&state), id);
+        state.ask(PromptKind::Reclaim {
+            gap: Gap {
+                start: minutes_ago(20),
+                end: Utc::now(),
+            },
+        });
+        assert_eq!(prompt_id(&state), id);
+        state.answer_prompt(id, PromptAnswer::LeaveOut);
+        assert_ne!(prompt_id(&state), id);
+        answer(&mut state, PromptAnswer::LeaveOut);
+        assert!(state.prompt().is_none());
     }
 
     #[test]

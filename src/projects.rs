@@ -305,6 +305,19 @@ fn edits(conn: &Connection) -> rusqlite::Result<Vec<Edit>> {
     .collect()
 }
 
+#[cfg(target_os = "macos")]
+pub fn teams(conn: &Connection) -> rusqlite::Result<(String, Vec<(String, String)>)> {
+    let state = load(conn)?;
+    Ok((
+        state.active_scope,
+        state
+            .scopes
+            .into_iter()
+            .map(|s| (s.scope, s.name))
+            .collect(),
+    ))
+}
+
 pub fn view(conn: &Connection) -> rusqlite::Result<View> {
     let snapshot = load(conn)?;
     let Some(scope) = snapshot.current() else {
@@ -373,7 +386,6 @@ pub fn today(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Result<Today> {
 }
 
 /// Turn Projects on or off for the account.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub fn set_enabled(conn: &Connection, enabled: bool) -> rusqlite::Result<()> {
     write(conn, |tx| {
         let mut snapshot = load(tx)?;

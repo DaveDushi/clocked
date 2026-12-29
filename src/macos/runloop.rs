@@ -5,16 +5,7 @@
 //! Threading model — the tricky part — is kept simple by touching AppKit only on
 //! the main thread. The single `AppState` lives in a main-thread-local cell; the
 //! only background work is sync, guarded by a `Send` `AtomicBool` the worker
-//! clears itself (no cross-thread objc2 marshaling). Prompts are enqueued to the
-//! main thread via `performSelectorOnMainThread:` (non-reentrant) and shown with
-//! `NSAlert`; user notifications go through `osascript` (no bundle entitlement).
-//!
-//! NOTE: developed on Windows, so this is compiled/verified on macOS via CI or a
-//! local `cargo build --target aarch64-apple-darwin`. objc2 0.6 / objc2-app-kit
-//! 0.3 idioms follow the upstream example + `define_class!` docs, but a couple of
-//! method-name/mtm details are the likely first-build fixups (e.g. `NSStatusItem::
-//! button` taking `mtm`, `NSAlert::new`).
-#![allow(dead_code)]
+//! clears itself. Only the latest status message waits for the main thread.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -38,30 +29,21 @@ fn with_state<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
 
 // ---- Helpers called from AppState (parent module) --------------------------
 
-/// Post a user notification (macOS analog of the Windows tray balloon). Uses
-/// `osascript` so it works from a menu-bar agent without notification
-/// entitlements; fire-and-forget, so no main-thread hop is needed.
+static NOTICE: Mutex<Option<(String, String)>> = Mutex::new(None);
+static TEAM_CHANGED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn team_changed() {
+    TEAM_CHANGED.store(true, Ordering::Release);
+}
+
 pub(super) fn notify(title: &str, body: &str) {
-    crate::logln!("notify: {title} — {body}");
-    let script = format!(
-        "display notification \"{}\" with title \"{}\"",
-        applescript_escape(body),
-        applescript_escape(title),
-    );
-    let _ = std::process::Command::new("osascript")
-        .arg("-e")
-        .arg(script)
-        .spawn();
+    if let Ok(mut notice) = NOTICE.lock() {
+        *notice = Some((title.into(), body.into()));
+    }
 }
 
 fn applescript_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-/// The question changed: ask the new one once the current event is done, and
-/// close an alert that is still asking the old one.
-pub(super) fn prompt_changed() {
-    imp::prompt_changed();
 }
 
 pub(super) fn show_projects(view: &crate::projects::View) {
@@ -207,7 +189,7 @@ fn tick_policy() {
     with_state(|app| app.policy_tick());
 }
 fn tick_sync() {
-    with_state(|app| app.sync_now());
+    with_state(|app| app.start_sync(false));
 }
 fn tick_update() {
     with_state(|app| app.check_for_updates());
@@ -224,12 +206,6 @@ fn menu_open_timesheet() {
 fn menu_quit() {
     with_state(|app| app.quit());
     imp::terminate_app();
-}
-fn open_prompt() -> Option<crate::desktop::Prompt> {
-    with_state(|app| app.prompt()).flatten()
-}
-fn answer_prompt(id: u64, answer: crate::desktop::PromptAnswer) {
-    with_state(|app| app.answer_prompt(id, answer));
 }
 fn menu_set_token() {
     if let Some(token) = imp::prompt_text("Paste your clocked sync token:") {
@@ -249,29 +225,27 @@ fn start_at_login_state() -> bool {
 // ---- objc2 / AppKit implementation -----------------------------------------
 
 mod imp {
-    use std::cell::{Cell, RefCell};
+    use crate::edge::RailAction;
+    use crate::macos::panel::Edge;
+    use std::cell::RefCell;
+    use std::time::Instant;
 
     use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
+    use objc2::runtime::{AnyObject, ProtocolObject};
     use objc2::{define_class, msg_send, sel, MainThreadOnly};
     use objc2_app_kit::{
-        NSAlert, NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags,
-        NSEventType, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSWorkspace,
+        NSApplication, NSApplicationActivationPolicy, NSEvent, NSMenu, NSMenuDelegate, NSMenuItem,
+        NSStatusBar, NSStatusItem, NSWorkspace,
     };
     use objc2_foundation::{
         MainThreadMarker, NSDistributedNotificationCenter, NSNotification, NSObjectProtocol,
-        NSPoint, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
+        NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
     };
 
     use crate::events::{DID_WAKE, SCREEN_LOCKED, SCREEN_UNLOCKED, WILL_SLEEP};
 
     // NSVariableStatusItemLength — a self-sizing status item.
     const VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
-    // NSAlertFirstButtonReturn. Later buttons count up from it.
-    const ALERT_FIRST_BUTTON: isize = 1000;
-    /// Ends an alert whose question is out of date; no button returns this.
-    const ALERT_OUTDATED: isize = 0;
-
     // Long-lived objects kept alive for the process lifetime. The status item
     // vanishes if dropped; NSNotificationCenter does not retain observers, so the
     // controller must outlive registration too.
@@ -280,10 +254,9 @@ mod imp {
         static STATUS_ITEM: RefCell<Option<Retained<NSStatusItem>>> = const { RefCell::new(None) };
         /// "Working on", whose submenu `show_projects` replaces.
         static PROJECTS_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
-        /// `ask_open_prompts` is running; it picks up newer questions by itself.
-        static ASKING: Cell<bool> = const { Cell::new(false) };
-        /// Its alert is on screen.
-        static ALERT_UP: Cell<bool> = const { Cell::new(false) };
+        static EDGE: RefCell<Option<Edge>> = const { RefCell::new(None) };
+        static RAIL_MENU: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+        static ENABLE: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     }
 
     define_class!(
@@ -296,6 +269,12 @@ mod imp {
 
         unsafe impl NSObjectProtocol for Controller {}
 
+        unsafe impl NSMenuDelegate for Controller {
+            #[unsafe(method(menuNeedsUpdate:))]
+            fn needs_update(&self, _: &NSMenu) {
+                settings_menu();
+            }
+        }
         impl Controller {
             #[unsafe(method(heartbeat:))]
             fn heartbeat(&self, _t: Option<&NSTimer>) {
@@ -335,7 +314,7 @@ mod imp {
                 let id: Option<Retained<AnyObject>> =
                     sender.and_then(|item| unsafe { msg_send![item, representedObject] });
                 let id = id.and_then(|id| id.downcast::<NSString>().ok());
-                super::with_state(|app| app.pick_project(id.map(|id| id.to_string())));
+                super::with_state(|app| app.rail_action(RailAction::Switch(id.map(|id| id.to_string()))));
             }
             #[unsafe(method(menuQuit:))]
             fn menu_quit(&self, _s: Option<&AnyObject>) {
@@ -365,9 +344,51 @@ mod imp {
                     }
                 }
             }
-            #[unsafe(method(askPrompt:))]
-            fn ask_prompt(&self, _s: Option<&AnyObject>) {
-                ask_open_prompts();
+            #[unsafe(method(edgeTick:))]
+            fn edge_tick(&self, _: &NSTimer) {
+                let popup = super::with_state(|app| {
+                    if let Some((title, body)) = super::NOTICE.lock().ok().and_then(|mut n| n.take()) {
+                        app.board.set_toast(&title, &body, Instant::now());
+                    }
+                    if super::TEAM_CHANGED.load(super::Ordering::Acquire)
+                        && !app.syncing.load(super::Ordering::Acquire)
+                    {
+                        super::TEAM_CHANGED.store(false, super::Ordering::Release);
+                        app.start_sync(false);
+                    }
+                    EDGE.with_borrow_mut(|slot| {
+                        if let Some(edge) = slot {
+                            edge.tick(app);
+                        }
+                    });
+                    app.menu.take()
+                })
+                .flatten();
+                if let Some(action) = popup {
+                    popup_menu(action);
+                }
+            }
+
+            #[unsafe(method(railSetting:))]
+            fn setting(&self, item: &NSMenuItem) {
+                super::with_state(|app| {
+                    if let Err(e) = app.setting(item.tag()) {
+                        crate::logln!("side rail settings: {e}");
+                    }
+                });
+                settings_menu();
+            }
+            #[unsafe(method(team:))]
+            fn team(&self, item: &NSMenuItem) {
+                let Some(pair) = item
+                    .representedObject()
+                    .and_then(|v| v.downcast::<NSString>().ok())
+                else {
+                    return;
+                };
+                if let Some((expected, to)) = pair.to_string().split_once('\n') {
+                    super::with_state(|app| app.select_team(expected.into(), to.into()));
+                }
             }
             #[unsafe(method(onWorkspaceNote:))]
             fn on_workspace_note(&self, note: &NSNotification) {
@@ -415,8 +436,10 @@ mod imp {
         CONTROLLER.with(|c| *c.borrow_mut() = Some(controller));
         STATUS_ITEM.with(|s| *s.borrow_mut() = Some(status_item));
 
-        // Now that a controller exists to target deferred prompts, run startup.
         super::startup();
+        let anchor = super::with_state(|app| app.anchor()).flatten();
+        EDGE.set(Some(Edge::new(mtm, anchor)));
+        settings_menu();
 
         app.run();
     }
@@ -427,46 +450,97 @@ mod imp {
         app.terminate(None);
     }
 
-    /// Runs inside a borrow of `AppState`, so the alert waits for the next
-    /// run-loop pass.
-    pub fn prompt_changed() {
-        if ASKING.get() {
-            if let (true, Some(mtm)) = (ALERT_UP.get(), MainThreadMarker::new()) {
-                let app = NSApplication::sharedApplication(mtm);
-                app.stopModalWithCode(ALERT_OUTDATED);
-                // The alert only notices after its next event, and none may come
-                // when this runs from a timer.
-                let wake = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
-                    NSEventType::ApplicationDefined,
-                    NSPoint::ZERO,
-                    NSEventModifierFlags::empty(),
-                    0.0,
-                    0,
-                    None,
-                    0,
-                    0,
-                    0,
-                );
-                if let Some(event) = wake {
-                    app.postEvent_atStart(&event, true);
-                }
-            }
+    fn settings_menu() {
+        let Some((prefs, theme, enabled)) = super::with_state(|a| {
+            (
+                a.board.rail.prefs,
+                a.theme.clone(),
+                a.board.rail.view.is_some(),
+            )
+        }) else {
             return;
+        };
+        let Some(ctrl) = CONTROLLER.with_borrow(Clone::clone) else {
+            return;
+        };
+        let mtm = ctrl.mtm();
+        let menu = NSMenu::new(mtm);
+        let add = |parent: &NSMenu, label: &str, tag: isize, checked: bool| {
+            let item = add_item(parent, mtm, &ctrl, label, sel!(railSetting:));
+            item.setTag(tag);
+            item.setState(checked as isize);
+        };
+        add(&menu, "Show side rail", 2, !prefs.hidden);
+        add(&menu, "Show today’s time", 3, prefs.ring);
+        for (title, options, base, index) in [
+            (
+                "Show project name",
+                ["Always", "After switching", "Never"],
+                4,
+                prefs.name as usize,
+            ),
+            (
+                "Colors",
+                ["Match Mac", "Light", "Dark"],
+                7,
+                match theme.as_str() {
+                    "light" => 1,
+                    "dark" => 2,
+                    _ => 0,
+                },
+            ),
+        ] {
+            let sub = NSMenu::new(mtm);
+            for (i, label) in options.iter().enumerate() {
+                add(&sub, label, base + i as isize, i == index);
+            }
+            let item = NSMenuItem::new(mtm);
+            item.setTitle(&NSString::from_str(title));
+            item.setSubmenu(Some(&sub));
+            menu.addItem(&item);
         }
-        CONTROLLER.with(|c| {
-            if let Some(controller) = c.borrow().as_ref() {
-                let obj: &Controller = controller;
-                let no_arg: Option<&AnyObject> = None;
-                unsafe {
-                    let _: () = msg_send![
-                        obj,
-                        performSelectorOnMainThread: sel!(askPrompt:),
-                        withObject: no_arg,
-                        waitUntilDone: false,
-                    ];
-                }
+        RAIL_MENU.with_borrow(|item| {
+            if let Some(item) = item {
+                item.setHidden(!enabled);
+                item.setSubmenu(Some(&menu));
             }
         });
+        ENABLE.with_borrow(|item| {
+            if let Some(item) = item {
+                item.setHidden(enabled);
+            }
+        });
+    }
+
+    fn popup_menu(action: RailAction) {
+        let Some(ctrl) = CONTROLLER.with_borrow(Clone::clone) else {
+            return;
+        };
+        let mtm = ctrl.mtm();
+        let menu = if action == RailAction::PickTeam {
+            let Some(Ok((active, teams))) =
+                super::with_state(|app| crate::projects::teams(&app.core.conn))
+            else {
+                return;
+            };
+            let menu = NSMenu::new(mtm);
+            for (id, name) in teams {
+                let item = add_item(&menu, mtm, &ctrl, &name, sel!(team:));
+                item.setState((active == id) as isize);
+                let pair = NSString::from_str(&format!("{active}\n{id}"));
+                unsafe {
+                    item.setRepresentedObject(Some(&pair));
+                }
+            }
+            menu
+        } else {
+            settings_menu();
+            let Some(menu) = RAIL_MENU.with_borrow(|v| v.as_ref()?.submenu()) else {
+                return;
+            };
+            menu
+        };
+        menu.popUpMenuPositioningItem_atLocation_inView(None, NSEvent::mouseLocation(), None);
     }
 
     fn build_menu(mtm: MainThreadMarker, controller: &Retained<Controller>) -> Retained<NSMenu> {
@@ -485,6 +559,20 @@ mod imp {
             "Open timesheet",
             sel!(menuTimesheet:),
         );
+        menu.setDelegate(Some(ProtocolObject::from_ref(&**controller)));
+        let enable = add_item(
+            &menu,
+            mtm,
+            controller,
+            "Enable projects",
+            sel!(railSetting:),
+        );
+        enable.setTag(1);
+        ENABLE.set(Some(enable));
+        let side = NSMenuItem::new(mtm);
+        side.setTitle(&NSString::from_str("Side rail"));
+        menu.addItem(&side);
+        RAIL_MENU.set(Some(side));
         let projects = NSMenuItem::new(mtm);
         projects.setTitle(&NSString::from_str("Working on"));
         projects.setHidden(true);
@@ -614,6 +702,7 @@ mod imp {
     fn schedule_timers(controller: &Retained<Controller>) {
         let target: &AnyObject = controller;
         let timers = [
+            (0.5, sel!(edgeTick:)),
             (60.0, sel!(heartbeat:)),
             (5.0, sel!(policyTick:)),
             (crate::sync::SYNC_INTERVAL.as_secs_f64(), sel!(syncTick:)),
@@ -623,52 +712,17 @@ mod imp {
         ];
         let run_loop = NSRunLoop::currentRunLoop();
         for (seconds, action) in timers {
-            // Common modes keep tracking policy running while an alert or menu is
-            // open. The run loop retains the timer.
+            // Keep tracking policy running while a menu is open.
             unsafe {
                 let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
                     seconds, target, action, None, true,
                 );
                 run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
+                if action == sel!(edgeTick:) {
+                    crate::macos::panel::set_timer(timer);
+                }
             }
         }
-    }
-
-    /// Ask the open question, then whatever question replaced it meanwhile.
-    fn ask_open_prompts() {
-        if ASKING.replace(true) {
-            return;
-        }
-        while let Some(prompt) = super::open_prompt() {
-            let text = prompt.text();
-            let labels = text.options.iter().map(|(_, label)| label.as_str());
-            let choice = run_alert(&text.title, "", labels);
-            let answer = choice
-                .and_then(|i| text.options.get(i))
-                .map_or(prompt.dismissed_answer(), |(answer, _)| *answer);
-            // Does nothing when the question went out of date.
-            super::answer_prompt(prompt.id, answer);
-        }
-        ASKING.set(false);
-    }
-
-    /// Show an alert with one button per label. Returns the clicked index.
-    fn run_alert<'a>(
-        message: &str,
-        informative: &str,
-        labels: impl Iterator<Item = &'a str>,
-    ) -> Option<usize> {
-        let mtm = MainThreadMarker::new().expect("prompt on the main thread");
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str(message));
-        alert.setInformativeText(&NSString::from_str(informative));
-        for label in labels {
-            alert.addButtonWithTitle(&NSString::from_str(label));
-        }
-        ALERT_UP.set(true);
-        let response = alert.runModal();
-        ALERT_UP.set(false);
-        usize::try_from(response - ALERT_FIRST_BUTTON).ok()
     }
 
     /// Prompt for a single line of text via `osascript`; `None` on cancel/empty.

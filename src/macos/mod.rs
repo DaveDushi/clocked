@@ -6,7 +6,21 @@
 //! The shared state machine owns tracking policy; this module only adapts its
 //! effects to AppKit and macOS services.
 
+mod drawing;
+mod hotkey;
+mod panel;
 mod runloop;
+
+use crate::{
+    db,
+    edge::{
+        actions::{Actions, Change, META_RAIL_PINNED, META_RAIL_POSITION},
+        Board, RailAction, RailPrefs, ShowName,
+    },
+    palette::META_THEME,
+    projects,
+};
+use objc2_foundation::NSPoint;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -22,14 +36,43 @@ const SHUTDOWN_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct AppState {
     core: crate::desktop::DesktopState,
     syncing: Arc<AtomicBool>,
+    board: Board,
+    actions: Actions,
+    shortcut: Option<hotkey::Hotkey>,
+    theme: String,
+    menu: Option<RailAction>,
     /// What the menu's project list currently shows.
     shown_projects: Option<crate::projects::View>,
 }
 
 impl AppState {
     pub fn new() -> Self {
+        let mut core = crate::desktop::DesktopState::new();
+        core.keep_questions_until_answered();
+        let mut board = Board::default();
+        if db::meta_get(&core.conn, META_RAIL_PINNED)
+            .ok()
+            .flatten()
+            .as_deref()
+            == Some("1")
+        {
+            board.rail.pinned = true;
+            board.rail.expand();
+        }
+        board
+            .rail
+            .set_prefs(RailPrefs::load(&core.conn).unwrap_or_default());
+        let theme = db::meta_get(&core.conn, META_THEME)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
         Self {
-            core: crate::desktop::DesktopState::new(),
+            core,
+            board,
+            theme,
+            actions: Actions::default(),
+            shortcut: None,
+            menu: None,
             syncing: Arc::new(AtomicBool::new(false)),
             shown_projects: None,
         }
@@ -40,14 +83,17 @@ impl AppState {
             match effect {
                 crate::desktop::Effect::Sync => self.start_sync(false),
                 crate::desktop::Effect::Notify(body) => runloop::notify("clocked", &body),
-                crate::desktop::Effect::PromptChanged => runloop::prompt_changed(),
-                crate::desktop::Effect::IdleWarning { deadline } => {
-                    runloop::notify("clocked", &crate::desktop::idle_warning_text(deadline))
+                crate::desktop::Effect::PromptChanged => {
+                    self.board.set_prompt(self.core.prompt().copied())
                 }
-                // A delivered notification cannot be taken back.
-                crate::desktop::Effect::ClearIdleWarning => {}
+                crate::desktop::Effect::IdleWarning { deadline } => {
+                    self.board.idle_deadline = Some(deadline)
+                }
+                crate::desktop::Effect::ClearIdleWarning => self.board.idle_deadline = None,
             }
         }
+        self.board.rail.tracking = self.core.is_clocked_in();
+        self.board.rail.paused = self.core.is_paused();
     }
 
     fn start_sync(&mut self, manual: bool) {
@@ -78,24 +124,114 @@ impl AppState {
 
     /// Redraw the project list if a click, a sync or the command line changed it.
     fn refresh_projects(&mut self) {
-        match crate::projects::view(&self.core.conn) {
-            Ok(view) if self.shown_projects.as_ref() != Some(&view) => {
-                runloop::show_projects(&view);
-                self.shown_projects = Some(view);
+        let conn = &self.core.conn;
+        let view = match projects::view(conn) {
+            Ok(v) => v,
+            Err(e) => return crate::logln!("projects error: {e}"),
+        };
+        let enabled = view.in_use();
+        if self.shown_projects.as_ref() != Some(&view) {
+            if enabled != self.board.rail.view.is_some() {
+                self.shortcut = if enabled {
+                    hotkey::Hotkey::register()
+                } else {
+                    None
+                };
+                self.board.rail.hotkey = self.shortcut.is_some();
             }
-            Ok(_) => {}
-            Err(e) => crate::logln!("projects error: {e}"),
+            runloop::show_projects(&view);
+            self.board.rail.set_view(enabled.then_some(view.clone()));
+            self.shown_projects = Some(view);
+        }
+        if enabled {
+            if let Ok(today) = projects::today(conn, chrono::Utc::now()) {
+                self.board.rail.today = today;
+            }
+            if let Ok(Some(_)) = projects::morning_peek(conn, chrono::Local::now()) {
+                self.board.rail.peek();
+            }
         }
     }
 
-    /// Work on `project` from now on, or on none.
-    pub(crate) fn pick_project(&mut self, project: Option<String>) {
-        let now = chrono::Utc::now();
-        if let Err(e) = crate::projects::switch(&self.core.conn, project.as_deref(), now) {
-            crate::logln!("projects error: {e}");
+    fn anchor(&self) -> Option<NSPoint> {
+        let raw = db::meta_get(&self.core.conn, META_RAIL_POSITION).ok()??;
+        let (x, y) = raw.split_once(',')?;
+        Some(NSPoint::new(x.parse().ok()?, y.parse().ok()?))
+    }
+
+    fn rail_action(&mut self, action: RailAction) {
+        match action {
+            RailAction::TogglePause => self.toggle_pause_cmd(),
+            RailAction::Menu | RailAction::PickTeam => self.menu = Some(action),
+            _ => match self.actions.apply(&self.core.conn, action) {
+                Ok(Change::Saved) => {}
+                Ok(Change::Denied) => {
+                    runloop::notify("clocked", "You can't add that project here.")
+                }
+                Ok(Change::Projects { start, strip }) => {
+                    if let Some(start) = start {
+                        self.board.rail.set_start(start);
+                    }
+                    self.board.rail.set_strip(strip);
+                    self.refresh_projects();
+                    self.start_sync(false);
+                }
+                Err(e) => {
+                    crate::logln!("projects error: {e}");
+                    runloop::notify("clocked", "Couldn't save that. Try again.");
+                }
+            },
         }
-        self.refresh_projects();
-        self.start_sync(false);
+    }
+
+    fn setting(&mut self, tag: isize) -> rusqlite::Result<()> {
+        let conn = &self.core.conn;
+        let mut prefs = self.board.rail.prefs;
+        match tag {
+            1 => {
+                projects::set_enabled(conn, true)?;
+                self.refresh_projects();
+                self.start_sync(false);
+                return Ok(());
+            }
+            2 => prefs.hidden = !prefs.hidden,
+            3 => prefs.ring = !prefs.ring,
+            4..=6 => prefs.name = ShowName::ALL[(tag - 4) as usize],
+            7..=9 => {
+                self.theme = ["mac", "light", "dark"][(tag - 7) as usize].into();
+                return db::meta_set(conn, META_THEME, &self.theme);
+            }
+            _ => return Ok(()),
+        }
+        prefs.save(conn)?;
+        if prefs.hidden {
+            db::meta_set(conn, META_RAIL_PINNED, "0")?;
+        }
+        self.board.rail.set_prefs(prefs);
+        Ok(())
+    }
+
+    fn select_team(&self, expected: String, to: String) {
+        let cfg = self.core.config.clone();
+        std::thread::spawn(move || {
+            let url = format!(
+                "{}/desktop/work",
+                cfg.effective_worker_url().trim_end_matches('/')
+            );
+            let result = reqwest::blocking::Client::new()
+                .post(url)
+                .timeout(Duration::from_secs(8))
+                .bearer_auth(&cfg.bearer_token)
+                .json(&serde_json::json!({"action":"switch","to":to,"expected":expected}))
+                .send()
+                .and_then(|r| r.error_for_status());
+            if result.is_ok() {
+                projects::request_refresh();
+                runloop::team_changed();
+            } else {
+                runloop::notify("clocked","Could not confirm the active team. Check your connection and reopen Working for.");
+            }
+        });
     }
 
     pub(crate) fn heartbeat_tick(&mut self) {
@@ -130,6 +266,7 @@ impl AppState {
     pub(crate) fn toggle_pause_cmd(&mut self) {
         let effects = self.core.toggle_pause();
         self.apply_effects(effects);
+        self.refresh_projects();
     }
 
     pub(crate) fn quit(&mut self) {
@@ -140,10 +277,6 @@ impl AppState {
                 Err(e) => crate::logln!("shutdown sync error: {e}"),
             }
         }
-    }
-
-    pub(crate) fn prompt(&self) -> Option<crate::desktop::Prompt> {
-        self.core.prompt().copied()
     }
 
     pub(crate) fn answer_prompt(&mut self, id: u64, answer: crate::desktop::PromptAnswer) {

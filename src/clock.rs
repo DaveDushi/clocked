@@ -2,8 +2,7 @@
 
 use chrono::{DateTime, Local, Timelike};
 
-/// Whether the taskbar clock has AM and PM. Only known on Windows; elsewhere
-/// times have 24 hours.
+/// Whether the system clock shows AM and PM.
 pub fn twelve_hour() -> bool {
     #[cfg(windows)]
     {
@@ -12,7 +11,17 @@ pub fn twelve_hour() -> bool {
             .and_then(|key| key.get_value::<String, _>("sShortTime"));
         format.is_ok_and(|format| is_twelve_hour(&format))
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        use objc2_foundation::{NSDateFormatter, NSLocale, NSString};
+        NSDateFormatter::dateFormatFromTemplate_options_locale(
+            &NSString::from_str("j"),
+            0,
+            Some(&NSLocale::currentLocale()),
+        )
+        .is_some_and(|f| f.to_string().contains(['h', 'K']))
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
     false
 }
 

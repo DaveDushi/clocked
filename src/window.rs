@@ -26,10 +26,11 @@ use windows::Win32::UI::Shell::{ShellExecuteW, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::desktop::{format_duration, idle_warning_text, Effect};
-use crate::edge::{RailAction, RailPrefs, Start, Strip};
+use crate::edge::actions::{Actions, Change, META_RAIL_PINNED, META_RAIL_POSITION};
+use crate::edge::{RailAction, RailPrefs};
 use crate::events::{map_power, map_session, Action};
 use crate::flyout::{FlyoutAction, FlyoutSnapshot};
-use crate::projects::{self, Choice, Removed, Switched};
+use crate::projects;
 use crate::tray::{TrayIcons, TrayState};
 use crate::ui::task_dialog;
 use crate::ui::theme::{parse_hex, Theme, AMBER};
@@ -57,9 +58,6 @@ const WM_SYNC_REQUEST: u32 = WM_APP + 11;
 
 /// Ctrl+Alt+P: pick a project from the keyboard.
 const HOTKEY_PROJECTS: i32 = 1;
-// Keys in the local database.
-const META_RAIL_POSITION: &str = "rail_position";
-const META_RAIL_PINNED: &str = "rail_pinned";
 const TIMER_HEARTBEAT: usize = 1;
 const TIMER_SYNC: usize = 2;
 const TIMER_UPDATE_CHECK: usize = 3;
@@ -99,8 +97,7 @@ struct AppState {
     sync_again: bool,
     projects_in_use: bool,
     /// What the rail's strip can still correct or undo.
-    last_switch: Option<Switched>,
-    last_removed: Option<Removed>,
+    actions: Actions,
     /// Whether the popup window at the screen edge exists.
     edge: bool,
     native_prompt_up: bool,
@@ -215,91 +212,23 @@ impl AppState {
     }
 
     fn try_rail_action(&mut self, action: RailAction) -> rusqlite::Result<()> {
-        let conn = &self.core.conn;
-        let now = Utc::now();
-        let strip = match action {
-            RailAction::PickTeam => {
-                self.pick_work_team();
-                return Ok(());
-            }
-            // The window procedure handles these.
-            RailAction::Menu | RailAction::TogglePause => return Ok(()),
-            RailAction::Pinned(pinned) => {
-                if pinned {
-                    let prefs = RailPrefs {
-                        hidden: false,
-                        ..RailPrefs::load(conn)?
-                    };
-                    prefs.save(conn)?;
+        if action == RailAction::PickTeam {
+            self.pick_work_team();
+            return Ok(());
+        }
+        match self.actions.apply(&self.core.conn, action)? {
+            Change::Saved => {}
+            Change::Denied => self.notify("clocked", "You can't add that project here."),
+            Change::Projects { start, strip } => {
+                if let Some(start) = start {
+                    crate::edge::set_start(start);
                 }
-                return crate::db::meta_set(conn, META_RAIL_PINNED, if pinned { "1" } else { "0" });
+                crate::edge::show_strip(strip);
+                self.update_tooltip();
+                self.do_sync();
             }
-            RailAction::Moved(x, y) => {
-                return crate::db::meta_set(conn, META_RAIL_POSITION, &format!("{x},{y}"));
-            }
-            RailAction::Switch(project) => {
-                let Some(switched) = projects::switch(conn, project.as_deref(), now)? else {
-                    return Ok(());
-                };
-                self.offer_start(switched);
-                None
-            }
-            RailAction::Choose(name) => match projects::choose(conn, &name, now)? {
-                Choice::Switched(switched) => {
-                    self.offer_start(switched);
-                    None
-                }
-                Choice::AlreadyActive => return Ok(()),
-                Choice::NotAllowed | Choice::InvalidName => {
-                    self.notify("clocked", "You can't add that project here.");
-                    return Ok(());
-                }
-            },
-            RailAction::Remove(id) => {
-                let Some(removed) = projects::remove(conn, &id, now)? else {
-                    return Ok(());
-                };
-                let strip = Strip {
-                    name: removed.project.name.clone(),
-                    hidden: removed.hidden,
-                };
-                self.last_removed = Some(removed);
-                Some(strip)
-            }
-            RailAction::Since(minutes) => {
-                if let Some(switched) = &self.last_switch {
-                    projects::set_since(conn, switched, Some(minutes))?;
-                }
-                None
-            }
-            RailAction::UndoSwitch => {
-                if let Some(switched) = self.last_switch.take() {
-                    projects::set_since(conn, &switched, None)?;
-                }
-                crate::edge::set_start(None);
-                None
-            }
-            RailAction::UndoRemove => {
-                if let Some(removed) = self.last_removed.take() {
-                    projects::undo_remove(conn, &removed)?;
-                }
-                None
-            }
-        };
-        crate::edge::show_strip(strip);
-        self.update_tooltip();
-        self.do_sync();
+        }
         Ok(())
-    }
-
-    /// Let the rail correct when `switched` began.
-    fn offer_start(&mut self, switched: Switched) {
-        crate::edge::set_start(Some(Start::new(
-            switched.project(),
-            switched.previous(),
-            switched.at(),
-        )));
-        self.last_switch = Some(switched);
     }
 
     fn rail_prefs(&self) -> RailPrefs {
@@ -1038,8 +967,7 @@ pub fn run() -> windows::core::Result<()> {
             syncing: false,
             sync_again: false,
             projects_in_use: false,
-            last_switch: None,
-            last_removed: None,
+            actions: Actions::default(),
             edge: crate::edge::create(hwnd, WM_PROMPT_ANSWER, WM_RAIL_ACTION),
             native_prompt_up: false,
             update_status: crate::update::UpdateStatus::Unknown,
