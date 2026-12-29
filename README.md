@@ -64,12 +64,12 @@ local database.
   yourself or reach your work hours. Set `work_start` / `work_end` / `work_days`
   in `config.toml` (blank times disable it; overnight windows like
   `22:00`–`06:00` are supported).
-- On Windows, questions and warnings slide in at the right edge of the screen
+- On Windows and macOS, questions and warnings slide in at the right edge of the screen
   without taking keyboard focus. They don't appear in screen shares and wait while
   an app is full screen. To put a question off, click the dash in its corner, or
   press Esc with the pointer on it; a small **?** tab brings it back. With a screen
-  reader running, clocked uses standard Windows dialogs instead. macOS and Linux
-  use their own dialogs and notifications.
+  reader running on Windows, clocked uses standard dialogs instead. Linux uses
+  its own dialogs and notifications.
 - At most one open session at a time.
 - If the app dies with a session open (crash / hard power-off), the next launch
   closes it at the last heartbeat (`end_reason = crash`).
@@ -156,11 +156,18 @@ working hours) plus:
   relaunches clocked at **logon and on workstation unlock**. Combined with the
   single-instance guard, unlocking after a quit brings it back.
 
+On macOS, click the menu bar icon for the same card as on Windows, and right-click
+it for the menu. **Settings** has the same tabs, without **Keep running**.
+
+Signing in with a different account on a computer sets the previous account's
+unsent time and projects aside. They are sent when that account signs in there
+again.
+
 Local-only mode works with no config — it just won't sync or email.
 
 ### Enable syncing
 
-Click the tray icon and choose **Sign in** (**Sign in…** on macOS and Linux).
+Click the tray icon and choose **Sign in** (**Sign in…** on Linux).
 Your browser opens the Clocked website. Sign in there, choose **Connect
 computer**, and syncing starts. The computer appears by name under **Settings →
 Desktop app and devices**, where you can revoke it without disconnecting your
@@ -168,9 +175,8 @@ other devices.
 
 To connect by hand instead, add a named device on that page and copy the **sync
 token** it shows you (starts with `clk_`). Paste it into **Settings → Account →
-Sync token** on Windows, or **Settings → Advanced settings → Sync token** on
-Linux, and click **Save**. On macOS choose
-**Use a sync token instead…** from the menu.
+Sync token** on Windows and macOS, or **Settings → Advanced settings → Sync token** on
+Linux, and click **Save**.
 
 The app defaults to `https://clocked.easytomanage.com`. For self-hosted installs,
 change the server in the same place first. These settings are saved
