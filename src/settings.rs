@@ -23,11 +23,11 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, CreateRectRgn,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, GdiFlush, GetMonitorInfoW,
-    GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, MonitorFromPoint, MonitorFromRect,
-    MonitorFromWindow, RedrawWindow, ScreenToClient, SelectObject, SetBkColor, SetBkMode,
-    SetTextColor, SetWindowRgn, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    BeginPaint, BitBlt, ClientToScreen, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW,
+    CreateRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, GdiFlush,
+    GetMonitorInfoW, GetTextExtentPoint32W, GetTextMetricsW, InvalidateRect, MonitorFromPoint,
+    MonitorFromRect, MonitorFromWindow, RedrawWindow, ScreenToClient, SelectObject, SetBkColor,
+    SetBkMode, SetTextColor, SetWindowRgn, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     CLEARTYPE_QUALITY, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ,
     HMONITOR, LOGFONTW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
@@ -35,8 +35,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{
-    SetWindowTheme, DRAWITEMSTRUCT, EM_LIMITTEXT, EM_SETCUEBANNER, EM_SETMARGINS, EM_SETSEL,
-    ODS_SELECTED, WM_MOUSELEAVE,
+    SetWindowTheme, DRAWITEMSTRUCT, EM_SETCUEBANNER, EM_SETMARGINS, EM_SETSEL, ODS_SELECTED,
+    WM_MOUSELEAVE,
 };
 use windows::Win32::UI::HiDpi::{
     AdjustWindowRectExForDpi, GetDpiForMonitor, SetThreadDpiAwarenessContext,
@@ -44,11 +44,14 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE,
-    TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_SPACE, VK_TAB,
+    TRACKMOUSEEVENT, VK_0, VK_BACK, VK_CONTROL, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_NUMPAD0,
+    VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::account::AccountInfo;
 use crate::config::Config;
+use crate::time_picker;
 
 const CLASS: PCWSTR = w!("ClockedSettingsWindow");
 const WINDOW_STYLES: WINDOW_STYLE = WINDOW_STYLE(
@@ -59,10 +62,6 @@ const WINDOW_EX_STYLES: WINDOW_EX_STYLE = WS_EX_DLGMODALFRAME;
 // Child control ids.
 const ID_WORKER_URL: i32 = 1001;
 const ID_TOKEN: i32 = 1002;
-const ID_IDLE: i32 = 1003;
-const ID_TARGET: i32 = 1004;
-const ID_START: i32 = 1005;
-const ID_END: i32 = 1006;
 const ID_BUCKET_LIST: i32 = 1202;
 const ID_MEMBER_LIST: i32 = 1204;
 const ID_NEW_BUCKET: i32 = 1205;
@@ -70,14 +69,7 @@ const ID_POOL_LIST: i32 = 1211;
 const ID_SITE_EDIT: i32 = 1213;
 const ID_DEFAULT_BUCKET: i32 = 1216;
 
-const GENERAL_CHILDREN: &[i32] = &[
-    ID_IDLE,
-    ID_TARGET,
-    ID_START,
-    ID_END,
-    ID_WORKER_URL,
-    ID_TOKEN,
-];
+const GENERAL_CHILDREN: &[i32] = &[ID_WORKER_URL, ID_TOKEN];
 const PROJECT_CHILDREN: &[i32] = &[
     ID_BUCKET_LIST,
     ID_MEMBER_LIST,
@@ -89,11 +81,22 @@ const PROJECT_CHILDREN: &[i32] = &[
 
 /// Posted to an open settings window after a sign-in attempt ends. WPARAM: 1 if it worked.
 const WM_ACCOUNT_CHANGED: u32 = WM_APP + 1;
+/// Posted by the account lookup once the cached name and email are up to date.
+const WM_ACCOUNT_INFO: u32 = WM_APP + 2;
+/// Reply from the time picker. WPARAM: which `Schedule::times` entry it sets.
+const WM_TIME_PICKED: u32 = WM_APP + 3;
 
 /// Embedded by build.rs; shown in the taskbar and Alt+Tab.
 const ICON_RESOURCE: usize = 1;
 
 const TIMER_ANIMATE: usize = 1;
+/// Repeats the step while a stepper button is held down.
+const TIMER_REPEAT: usize = 2;
+const REPEAT_DELAY_MS: u32 = 400;
+const REPEAT_EVERY_MS: u32 = 70;
+/// While scrolling, a schedule field that slides under the pointer must not
+/// take over the wheel and change its value.
+const WHEEL_GUARD: Duration = Duration::from_millis(600);
 const RESIZE_TIME: Duration = Duration::from_millis(160);
 const SWITCH_TIME: Duration = Duration::from_millis(120);
 
@@ -134,6 +137,11 @@ enum Hit {
     SignIn,
     /// A native child control, by id.
     Child(i32),
+    Stepper(Amount),
+    /// The − or + (true) button inside a stepper. Not a tab stop of its own.
+    Step(Amount, bool),
+    /// Personal work start (0) or end (1).
+    Time(usize),
     Day(usize),
     Autostart,
     KeepRunning,
@@ -148,6 +156,108 @@ enum Hit {
     Cancel,
     Save,
     Scrollbar,
+}
+
+/// A number set with a stepper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Amount {
+    IdleTimeout,
+    DailyGoal,
+}
+
+const MAX_IDLE_MINUTES: u64 = 240;
+const MAX_GOAL_HOURS: f64 = 24.0;
+const MINUTES_PER_DAY: i32 = 24 * 60;
+/// What a personal work time starts from when it is turned back on.
+const DEFAULT_TIMES: [u32; 2] = [9 * 60, 17 * 60];
+const TIME_LABELS: [&str; 2] = ["Personal work start", "Personal work end"];
+
+/// The values on the Schedule card that have no native control behind them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Schedule {
+    /// Kept in seconds so that a hand-written value survives an unrelated Save.
+    idle_secs: u64,
+    goal_hours: f64,
+    /// Personal work start and end in minutes since midnight; `None` is off.
+    times: [Option<u32>; 2],
+}
+
+impl Schedule {
+    fn from_config(c: &Config) -> Self {
+        // "nan" and "inf" are valid TOML, but `Config::to_toml` cannot write them back.
+        let goal_ok = c.target_hours.is_finite() && c.target_hours > 0.0;
+        Self {
+            idle_secs: c.idle_timeout_secs,
+            goal_hours: if goal_ok { c.target_hours } else { 0.0 },
+            times: [&c.work_start, &c.work_end].map(|time| parse_hhmm(time)),
+        }
+    }
+
+    /// `HH:MM` for the config file, or blank when off.
+    fn time_text(&self, i: usize) -> String {
+        self.times[i]
+            .map(time_picker::format_hhmm)
+            .unwrap_or_default()
+    }
+
+    /// The text shown in a schedule field, and whether the field is off.
+    fn label(&self, hit: Hit) -> (String, bool) {
+        match hit {
+            Hit::Stepper(Amount::IdleTimeout) if self.idle_secs > 0 => {
+                (format!("{} min", self.idle_secs.div_ceil(60)), false)
+            }
+            Hit::Stepper(Amount::DailyGoal) if self.goal_hours > 0.0 => {
+                (format!("{} h", fmt_hours(self.goal_hours)), false)
+            }
+            Hit::Stepper(Amount::DailyGoal) => ("Hidden".to_string(), true),
+            Hit::Time(i) if self.times[i].is_some() => (self.time_text(i), false),
+            _ => ("Off".to_string(), true),
+        }
+    }
+
+    /// Move a field one step up or down. Returns whether it changed.
+    fn step(&mut self, hit: Hit, up: bool) -> bool {
+        let before = *self;
+        match hit {
+            Hit::Stepper(Amount::IdleTimeout) => {
+                let minutes = self.idle_secs.div_ceil(60);
+                if up && minutes < MAX_IDLE_MINUTES {
+                    self.idle_secs = (minutes / 5 + 1) * 5 * 60;
+                } else if !up {
+                    let below = minutes.saturating_sub(1) / 5 * 5;
+                    self.idle_secs = below.min(MAX_IDLE_MINUTES) * 60;
+                }
+            }
+            Hit::Stepper(Amount::DailyGoal) => {
+                let halves = self.goal_hours * 2.0;
+                if up && self.goal_hours < MAX_GOAL_HOURS {
+                    self.goal_hours = (halves.floor() + 1.0) / 2.0;
+                } else if !up {
+                    let below = (halves.ceil() - 1.0) / 2.0;
+                    self.goal_hours = below.clamp(0.0, MAX_GOAL_HOURS);
+                }
+            }
+            Hit::Time(i) => {
+                let time = match self.times[i] {
+                    Some(time) => time_picker::step_to_multiple(time as i32, 15, up)
+                        .rem_euclid(MINUTES_PER_DAY) as u32,
+                    None => DEFAULT_TIMES[i],
+                };
+                self.times[i] = Some(time);
+            }
+            _ => {}
+        }
+        *self != before
+    }
+
+    fn turn_off(&mut self, hit: Hit) {
+        match hit {
+            Hit::Stepper(Amount::IdleTimeout) => self.idle_secs = 0,
+            Hit::Stepper(Amount::DailyGoal) => self.goal_hours = 0.0,
+            Hit::Time(i) => self.times[i] = None,
+            _ => {}
+        }
+    }
 }
 
 /// The on/off choices, which have no native control behind them.
@@ -201,6 +311,8 @@ impl Switches {
 struct Account {
     connected: bool,
     status: &'static str,
+    /// Waiting for the browser; shows `status` instead of who is signed in.
+    signing_in: bool,
     token_hint: String,
 }
 
@@ -210,7 +322,8 @@ impl Account {
         if token.is_empty() {
             return Self {
                 connected: false,
-                status: "Not signed in. Time stays local until you sign in.",
+                status: "Time stays on this computer until you sign in.",
+                signing_in: false,
                 token_hint: "Paste a clk_… token from the website".to_string(),
             };
         }
@@ -218,6 +331,7 @@ impl Account {
         Self {
             connected: true,
             status: "This computer is connected to your account.",
+            signing_in: false,
             token_hint: format!("Saved token: {prefix}… · Leave blank to keep"),
         }
     }
@@ -255,6 +369,9 @@ struct Ctx {
     scroll: Cell<i32>,
     /// Wheel movement too small to have scrolled a whole pixel yet.
     wheel_rest: Cell<i32>,
+    /// The schedule field last stepped with the wheel, and its unused movement.
+    step_rest: Cell<(Option<Hit>, i32)>,
+    last_scroll: Cell<Option<Instant>>,
     /// Ids of the children that currently carry a clipping region.
     clipped: RefCell<Vec<i32>>,
 
@@ -273,9 +390,10 @@ struct Ctx {
     switch_anim: Cell<Option<(Hit, Instant)>>,
 
     switches: Cell<Switches>,
+    schedule: Cell<Schedule>,
     account: RefCell<Account>,
-    /// Last valid personal work start and end, restored when a typed time is not one.
-    times: RefCell<[String; 2]>,
+    /// Who is signed in, once known.
+    account_info: RefCell<Option<AccountInfo>>,
 
     /// Live project rules edited on the Projects tab (committed on Save).
     rules: RefCell<crate::rules::Rules>,
@@ -399,6 +517,8 @@ pub fn open(main_hwnd_raw: isize, saved_msg: u32, sign_in_msg: u32) {
             client_h: Cell::new(0),
             scroll: Cell::new(0),
             wheel_rest: Cell::new(0),
+            step_rest: Cell::new((None, 0)),
+            last_scroll: Cell::new(None),
             clipped: RefCell::new(Vec::new()),
             hover: Cell::new(None),
             pressed: Cell::new(None),
@@ -411,8 +531,9 @@ pub fn open(main_hwnd_raw: isize, saved_msg: u32, sign_in_msg: u32) {
             resize: Cell::new(None),
             switch_anim: Cell::new(None),
             switches: Cell::new(Switches::default()),
+            schedule: Cell::new(Schedule::default()),
             account: RefCell::new(Account::default()),
-            times: RefCell::new(Default::default()),
+            account_info: RefCell::new(None),
             rules: RefCell::new(crate::rules::Rules::load()),
             apps: RefCell::new(Vec::new()),
             member_keys: RefCell::new(Vec::new()),
@@ -637,8 +758,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 // The server may have moved; Save must not restore the old address.
                 set_text(hwnd, ID_WORKER_URL, c.effective_worker_url());
             }
-            ctx.account.replace(Account::from_config(&c));
+            show_account(hwnd, ctx, &c);
+            LRESULT(0)
+        }
+        WM_ACCOUNT_INFO => {
+            let info = known_account(&Config::load());
+            ctx.account_info.replace(info);
             invalidate(hwnd);
+            LRESULT(0)
+        }
+        WM_TIME_PICKED => {
+            let mut schedule = ctx.schedule.get();
+            if let Some(time) = schedule.times.get_mut(wp.0) {
+                *time = time_picker::picked_time(lp);
+                ctx.schedule.set(schedule);
+                invalidate(hwnd);
+            }
             LRESULT(0)
         }
 
@@ -684,13 +819,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 return LRESULT(0);
             }
-            ctx.focus.set(hit.filter(|h| *h != Hit::Scrollbar));
+            ctx.focus.set(match hit {
+                Some(Hit::Step(amount, _)) => Some(Hit::Stepper(amount)),
+                Some(Hit::Scrollbar) => None,
+                other => other,
+            });
             ctx.focus_visible.set(false);
             let _ = SetFocus(Some(hwnd));
+            if matches!(hit, Some(Hit::Time(i)) if time_picker::just_dismissed(i)) {
+                invalidate(hwnd);
+                return LRESULT(0);
+            }
             ctx.pressed.set(hit);
             if hit.is_some() {
                 ctx.drag.set((pt.y, ctx.scroll.get()));
                 SetCapture(hwnd);
+            }
+            if let Some(Hit::Step(amount, up)) = hit {
+                step_field(hwnd, ctx, Hit::Stepper(amount), up);
+                SetTimer(Some(hwnd), TIMER_REPEAT, REPEAT_DELAY_MS, None);
             }
             invalidate(hwnd);
             LRESULT(0)
@@ -714,9 +861,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEWHEEL => {
             let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
+            if wheel_step(hwnd, ctx, point_from(lp), delta) {
+                return LRESULT(0);
+            }
             let units = ctx.wheel_rest.get() + delta * ctx.px(60);
             ctx.wheel_rest.set(units % WHEEL_DELTA as i32);
-            scroll_to(hwnd, ctx, ctx.scroll.get() - units / WHEEL_DELTA as i32);
+            let before = ctx.scroll.get();
+            scroll_to(hwnd, ctx, before - units / WHEEL_DELTA as i32);
+            if ctx.scroll.get() != before {
+                ctx.last_scroll.set(Some(Instant::now()));
+            }
             LRESULT(0)
         }
         // Children forward this to the parent first; theirs must fall through.
@@ -727,7 +881,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let _ = ScreenToClient(hwnd, &mut pt);
             let shape = match ctx.hit(pt) {
                 Some(Hit::Child(id)) if !is_list(id) => IDC_IBEAM,
-                None | Some(Hit::Child(_) | Hit::Scrollbar) => IDC_ARROW,
+                None | Some(Hit::Child(_) | Hit::Stepper(_) | Hit::Scrollbar) => IDC_ARROW,
                 Some(_) => IDC_HAND,
             };
             SetCursor(LoadCursorW(None, shape).ok());
@@ -758,6 +912,21 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
         WM_TIMER if wp.0 == TIMER_ANIMATE => {
             animate(hwnd, ctx);
+            LRESULT(0)
+        }
+        WM_TIMER if wp.0 == TIMER_REPEAT => {
+            match ctx.pressed.get() {
+                Some(hit @ Hit::Step(amount, up)) => {
+                    // Pauses while the pointer is dragged off the button.
+                    if ctx.hover.get() == Some(hit) {
+                        step_field(hwnd, ctx, Hit::Stepper(amount), up);
+                    }
+                    SetTimer(Some(hwnd), TIMER_REPEAT, REPEAT_EVERY_MS, None);
+                }
+                _ => {
+                    let _ = KillTimer(Some(hwnd), TIMER_REPEAT);
+                }
+            }
             LRESULT(0)
         }
         WM_SIZE => {
@@ -792,6 +961,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CLOSE => {
             let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            time_picker::close();
             LRESULT(0)
         }
         WM_NCDESTROY => {
@@ -1022,11 +1195,7 @@ unsafe fn create_child(parent: HWND, id: i32) {
                 ),
         )
     } else {
-        let extra = match id {
-            ID_IDLE => ES_NUMBER,
-            ID_TOKEN => ES_PASSWORD,
-            _ => 0,
-        };
+        let extra = if id == ID_TOKEN { ES_PASSWORD } else { 0 };
         (w!("EDIT"), WINDOW_STYLE((ES_AUTOHSCROLL | extra) as u32))
     };
     let child = match CreateWindowExW(
@@ -1053,15 +1222,7 @@ unsafe fn create_child(parent: HWND, id: i32) {
     let original = SetWindowLongPtrW(child, GWLP_WNDPROC, child_proc as *const () as isize);
     SetWindowLongPtrW(child, GWLP_USERDATA, original);
 
-    let limit = match id {
-        ID_IDLE | ID_TARGET | ID_START | ID_END => 5,
-        _ => 0,
-    };
-    if limit > 0 {
-        SendMessageW(child, EM_LIMITTEXT, Some(WPARAM(limit)), None);
-    }
     let cue = match id {
-        ID_START | ID_END => "HH:MM",
         ID_NEW_BUCKET => "New bucket",
         ID_SITE_EDIT => "e.g. github.com or Invoice",
         _ => return,
@@ -1205,7 +1366,6 @@ unsafe fn on_child_notify(hwnd: HWND, ctx: &Ctx, id: i32, notify: u32) {
         invalidate(hwnd);
     } else if notify == kill_focus {
         ctx.focused_child.set(None);
-        commit_time(hwnd, ctx, id);
         invalidate(hwnd);
     } else if is_list(id) {
         match (id, notify) {
@@ -1314,6 +1474,7 @@ unsafe fn activate(hwnd: HWND, ctx: &Ctx, hit: Hit) {
     }
     match hit {
         Hit::Tab(tab) => {
+            time_picker::close();
             if ctx.tab.replace(tab) != tab {
                 ctx.scroll.set(0);
                 apply_view(hwnd, ctx, 0);
@@ -1348,12 +1509,85 @@ unsafe fn activate(hwnd: HWND, ctx: &Ctx, hit: Hit) {
         Hit::AddToBucket => bucket_add_selected_app(hwnd, ctx),
         Hit::RemoveFromBucket => bucket_remove_selected_member(hwnd, ctx),
         Hit::AddSite => bucket_add_site(hwnd, ctx),
-        Hit::Child(_) | Hit::Scrollbar => {}
+        Hit::Time(i) => open_time_picker(hwnd, ctx, i),
+        // A stepper button already acted when it was pressed.
+        Hit::Child(_) | Hit::Stepper(_) | Hit::Step(..) | Hit::Scrollbar => {}
         Hit::Cancel => {
             let _ = DestroyWindow(hwnd);
         }
         Hit::Save => save_and_close(hwnd, ctx),
     }
+}
+
+unsafe fn open_time_picker(hwnd: HWND, ctx: &Ctx, i: usize) {
+    let anchor = {
+        let layout = ctx.layout.borrow();
+        let Some(item) = layout.items.iter().find(|item| item.hit == Hit::Time(i)) else {
+            return;
+        };
+        let rect = layout.client_rect(item, ctx.viewport());
+        let mut origin = POINT::default();
+        let _ = ClientToScreen(hwnd, &mut origin);
+        RECT {
+            left: rect.left + origin.x,
+            top: rect.top + origin.y,
+            right: rect.right + origin.x,
+            bottom: rect.bottom + origin.y,
+        }
+    };
+    let initial = ctx.schedule.get().times[i].unwrap_or(DEFAULT_TIMES[i]);
+    let (title, dark) = (TIME_LABELS[i], ctx.dark.get());
+    time_picker::open(hwnd, WM_TIME_PICKED, i, anchor, title, initial, dark);
+}
+
+/// Step a schedule field and repaint it.
+unsafe fn step_field(hwnd: HWND, ctx: &Ctx, field: Hit, up: bool) {
+    let mut schedule = ctx.schedule.get();
+    if schedule.step(field, up) {
+        ctx.schedule.set(schedule);
+        invalidate(hwnd);
+    }
+}
+
+/// Let the wheel change the schedule field under the pointer. `pt` is in screen
+/// pixels. Returns false when the wheel should scroll the window instead.
+unsafe fn wheel_step(hwnd: HWND, ctx: &Ctx, pt: POINT, delta: i32) -> bool {
+    let mut pt = pt;
+    let _ = ScreenToClient(hwnd, &mut pt);
+    let field = match ctx.hit(pt) {
+        Some(Hit::Step(amount, _)) => Hit::Stepper(amount),
+        Some(hit @ (Hit::Stepper(_) | Hit::Time(_))) => hit,
+        _ => return false,
+    };
+    let scrolling = ctx.last_scroll.get();
+    if scrolling.is_some_and(|at| at.elapsed() < WHEEL_GUARD) {
+        return false;
+    }
+    let (last, rest) = ctx.step_rest.get();
+    let units = delta + if last == Some(field) { rest } else { 0 };
+    let notch = WHEEL_DELTA as i32;
+    ctx.step_rest.set((Some(field), units % notch));
+    for _ in 0..(units / notch).abs() {
+        step_field(hwnd, ctx, field, units > 0);
+    }
+    true
+}
+
+/// Keys that change the focused schedule field. Returns false for the others.
+unsafe fn on_schedule_key(hwnd: HWND, ctx: &Ctx, field: Hit, key: u16) -> bool {
+    if [VK_UP.0, VK_RIGHT.0].contains(&key) {
+        step_field(hwnd, ctx, field, true);
+    } else if [VK_DOWN.0, VK_LEFT.0].contains(&key) {
+        step_field(hwnd, ctx, field, false);
+    } else if [VK_0.0, VK_NUMPAD0.0, VK_DELETE.0, VK_BACK.0].contains(&key) {
+        let mut schedule = ctx.schedule.get();
+        schedule.turn_off(field);
+        ctx.schedule.set(schedule);
+        invalidate(hwnd);
+    } else {
+        return false;
+    }
+    true
 }
 
 /// Handle a key pressed in the window or, with `child`, in one of its controls.
@@ -1375,17 +1609,20 @@ unsafe fn on_key(hwnd: HWND, ctx: &Ctx, key: u16, lp: LPARAM, child: Option<i32>
     } else if key == VK_ESCAPE.0 {
         if ctx.pressed.get().is_some() {
             let _ = ReleaseCapture();
-        } else {
+        } else if !auto_repeat {
+            // A repeat is the tail of the press that closed the time picker.
             let _ = DestroyWindow(hwnd);
         }
     } else if key == VK_RETURN.0 {
         if auto_repeat {
             return true;
         }
-        let focused_button = ctx
-            .focus
-            .get()
-            .filter(|hit| ctx.focus_visible.get() && ctx.switches.get().get(*hit).is_none());
+        let focused_button = ctx.focus.get().filter(|hit| match hit {
+            // Its focus always shows, like that of a text box.
+            Hit::Time(_) => true,
+            Hit::Stepper(_) => false,
+            _ => ctx.focus_visible.get() && ctx.switches.get().get(*hit).is_none(),
+        });
         match (child, focused_button) {
             (Some(ID_NEW_BUCKET), _) => bucket_add(hwnd, ctx),
             (Some(ID_SITE_EDIT), _) => bucket_add_site(hwnd, ctx),
@@ -1396,6 +1633,8 @@ unsafe fn on_key(hwnd: HWND, ctx: &Ctx, key: u16, lp: LPARAM, child: Option<i32>
         if let (Some(hit), false) = (ctx.focus.get(), auto_repeat) {
             activate(hwnd, ctx, hit);
         }
+    } else if let (Some(hit @ (Hit::Stepper(_) | Hit::Time(_))), None) = (ctx.focus.get(), child) {
+        return on_schedule_key(hwnd, ctx, hit, key);
     } else {
         return false;
     }
@@ -1781,6 +2020,24 @@ impl Canvas {
         self.fill_shape(bounds, color, |x, y| (x - cx).hypot(y - cy) - radius);
     }
 
+    /// A line with round ends.
+    fn fill_line(&mut self, from: (f32, f32), to: (f32, f32), thickness: f32, color: u32) {
+        let radius = thickness / 2.0;
+        let bounds = RECT {
+            left: (from.0.min(to.0) - radius).floor() as i32 - 1,
+            top: (from.1.min(to.1) - radius).floor() as i32 - 1,
+            right: (from.0.max(to.0) + radius).ceil() as i32 + 1,
+            bottom: (from.1.max(to.1) + radius).ceil() as i32 + 1,
+        };
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length_sq = (dx * dx + dy * dy).max(f32::EPSILON);
+        self.fill_shape(bounds, color, |x, y| {
+            let (px, py) = (x - from.0, y - from.1);
+            let t = ((px * dx + py * dy) / length_sq).clamp(0.0, 1.0);
+            (px - dx * t).hypot(py - dy * t) - radius
+        });
+    }
+
     /// Chevron centred on (cx, cy): pointing down when `open`, else right.
     fn chevron(&mut self, cx: f32, cy: f32, size: f32, line: f32, open: bool, color: u32) {
         let reach = (size + line).ceil() as i32 + 1;
@@ -1872,6 +2129,7 @@ const FIELD_H: i32 = 32;
 /// Distance from the top of a label to the top of the field under it.
 const LABEL_H: i32 = 20;
 const LIST_INSET: i32 = 4;
+const STEP_W: i32 = 34;
 
 /// Which band of the window an item belongs to. Header and footer are pinned;
 /// the content between them scrolls when the window does not fit the screen.
@@ -1891,8 +2149,12 @@ enum Kind {
     /// A labelled row with a toggle switch and an optional second line.
     Switch(&'static str),
     Disclosure,
-    /// Frame around a native edit, with an optional hint at its right end.
-    Field(&'static str),
+    /// A number with − and + buttons at its right end.
+    Stepper,
+    /// A time that opens the clock-face picker.
+    Time,
+    /// Frame around a native edit.
+    Field,
     /// Frame around a native list.
     List,
 }
@@ -1910,18 +2172,27 @@ struct Item {
 impl Item {
     /// Where the native control goes inside this item's painted frame.
     fn child_rect(&self, frame: RECT, dpi: i32, line_h: i32) -> RECT {
-        let Kind::Field(hint) = self.kind else {
+        if self.kind == Kind::List {
             return inflate(frame, -scale(LIST_INSET, dpi));
-        };
+        }
         let top = frame.top + (frame.bottom - frame.top - line_h) / 2;
-        let hint_w = if hint.is_empty() { 0 } else { 28 };
         RECT {
             left: frame.left + scale(10, dpi),
             top,
-            right: frame.right - scale(10 + hint_w, dpi),
+            right: frame.right - scale(10, dpi),
             bottom: top + line_h,
         }
     }
+}
+
+/// The − and + buttons at the right end of a stepper.
+fn step_buttons(frame: RECT, dpi: i32) -> [RECT; 2] {
+    let w = scale(STEP_W, dpi);
+    [2, 1].map(|from_right| RECT {
+        left: frame.right - from_right * w,
+        right: frame.right - (from_right - 1) * w,
+        ..frame
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2037,15 +2308,16 @@ impl Layout {
     }
 
     /// A native edit in a painted frame.
-    fn field(&mut self, id: i32, hint: &'static str, left: i32, top: i32, width: i32) {
+    fn field(&mut self, id: i32, left: i32, top: i32, width: i32) {
         let rect = self.rect(left, top, width, FIELD_H);
-        let kind = Kind::Field(hint);
-        self.item(Zone::Content, Hit::Child(id), kind, "", rect);
+        self.item(Zone::Content, Hit::Child(id), Kind::Field, "", rect);
     }
 
-    fn labelled_field(&mut self, label: &'static str, id: i32, hint: &'static str, x: i32, y: i32) {
+    /// A stepper or time field in one of the two columns, under its label.
+    fn schedule_field(&mut self, hit: Hit, kind: Kind, label: &'static str, x: i32, y: i32) {
         self.text(Caption::Fixed(label), TextStyle::Label, x, y, COLUMN_W);
-        self.field(id, hint, x, y + LABEL_H, COLUMN_W);
+        let rect = self.rect(x, y + LABEL_H, COLUMN_W, FIELD_H);
+        self.item(Zone::Content, hit, kind, label, rect);
     }
 
     fn list(&mut self, id: i32, left: i32, top: i32, width: i32, height: i32) {
@@ -2092,11 +2364,16 @@ impl Layout {
         let top = 66 + CARD_GAP;
         self.heading("Schedule", top + 14);
         let mut y = top + 40;
-        self.labelled_field("Idle timeout (min, 0 = off)", ID_IDLE, "", INNER, y);
-        self.labelled_field("Daily goal (hours, 0 = hide)", ID_TARGET, "", COLUMN_2, y);
+        for (amount, label, x) in [
+            (Amount::IdleTimeout, "Idle timeout", INNER),
+            (Amount::DailyGoal, "Daily goal", COLUMN_2),
+        ] {
+            self.schedule_field(Hit::Stepper(amount), Kind::Stepper, label, x, y);
+        }
         y += LABEL_H + FIELD_H + 12;
-        self.labelled_field("Personal work start (HH:MM)", ID_START, "24h", INNER, y);
-        self.labelled_field("Personal work end (HH:MM)", ID_END, "24h", COLUMN_2, y);
+        for (i, x) in [INNER, COLUMN_2].into_iter().enumerate() {
+            self.schedule_field(Hit::Time(i), Kind::Time, TIME_LABELS[i], x, y);
+        }
         y += LABEL_H + FIELD_H + 14;
         self.text(
             Caption::Fixed("Personal days · team hours override after sync"),
@@ -2169,7 +2446,7 @@ impl Layout {
             y,
             INNER_W - 120,
         );
-        self.field(ID_WORKER_URL, "", INNER, y + LABEL_H, INNER_W);
+        self.field(ID_WORKER_URL, INNER, y + LABEL_H, INNER_W);
         y = self.switch(
             Hit::TrackProjects,
             "Track apps & projects",
@@ -2184,7 +2461,7 @@ impl Layout {
             y,
             INNER_W - 90,
         );
-        self.field(ID_TOKEN, "", INNER, y + LABEL_H, INNER_W);
+        self.field(ID_TOKEN, INNER, y + LABEL_H, INNER_W);
         y += LABEL_H + FIELD_H + 6;
         self.text(Caption::TokenHint, TextStyle::Hint, INNER, y, INNER_W);
         y += 16 + 14;
@@ -2219,7 +2496,7 @@ impl Layout {
         self.list(ID_BUCKET_LIST, INNER, y, LEFT_W, 132);
         self.list(ID_MEMBER_LIST, RIGHT, y, RIGHT_W, 132);
         y += 132 + 8;
-        self.field(ID_NEW_BUCKET, "", INNER, y, 100);
+        self.field(ID_NEW_BUCKET, INNER, y, 100);
         self.button(Hit::AddBucket, "+ New", INNER + 106, y, 60);
         self.button(Hit::DeleteBucket, "Delete", INNER + 172, y, 60);
         self.button(Hit::AddToBucket, "Add →", RIGHT, y, 82);
@@ -2262,7 +2539,7 @@ impl Layout {
             y,
             INNER_W - 120,
         );
-        self.field(ID_SITE_EDIT, "", INNER, y + LABEL_H, INNER_W - 96);
+        self.field(ID_SITE_EDIT, INNER, y + LABEL_H, INNER_W - 96);
         self.button(
             Hit::AddSite,
             "Add tag",
@@ -2285,7 +2562,7 @@ impl Layout {
             y,
             INNER_W - 120,
         );
-        self.field(ID_DEFAULT_BUCKET, "", INNER, y + LABEL_H, INNER_W);
+        self.field(ID_DEFAULT_BUCKET, INNER, y + LABEL_H, INNER_W);
         y += LABEL_H + FIELD_H + CARD_PAD;
         self.card(top, y);
         y + 14
@@ -2371,8 +2648,18 @@ impl Layout {
         };
         self.items
             .iter()
-            .find(|item| item.zone == zone && contains(self.client_rect(item, vp), pt))
-            .map(|item| item.hit)
+            .map(|item| (item, self.client_rect(item, vp)))
+            .find(|(item, rect)| item.zone == zone && contains(*rect, pt))
+            .map(|(item, rect)| match item.hit {
+                Hit::Stepper(amount) => {
+                    let buttons = step_buttons(rect, self.dpi);
+                    match buttons.iter().position(|r| contains(*r, pt)) {
+                        Some(i) => Hit::Step(amount, i == 1),
+                        None => item.hit,
+                    }
+                }
+                hit => hit,
+            })
     }
 }
 
@@ -2531,6 +2818,12 @@ fn paint_text(
     rect: RECT,
 ) {
     let account = ctx.account.borrow();
+    if let (Caption::AccountStatus, true, false) = (caption, account.connected, account.signing_in)
+    {
+        if let Some(info) = &*ctx.account_info.borrow() {
+            return paint_identity(ctx, canvas, palette, info, rect);
+        }
+    }
     let members;
     let text = match caption {
         Caption::Fixed(text) => text,
@@ -2555,6 +2848,142 @@ fn paint_text(
         color,
         align | DT_VCENTER | DT_END_ELLIPSIS,
     );
+}
+
+/// Who is signed in: the name in bold, then the email if it fits.
+fn paint_identity(
+    ctx: &Ctx,
+    canvas: &mut Canvas,
+    palette: &Palette,
+    info: &AccountInfo,
+    rect: RECT,
+) {
+    let assets = ctx.assets.borrow();
+    let format = DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
+    let primary = info.display_primary().unwrap_or_default();
+    canvas.text(primary, rect, assets.pill, palette.text, format);
+    let rest = RECT {
+        left: rect.left + text_width(canvas.dc, assets.pill, primary),
+        ..rect
+    };
+    if let Some(secondary) = info.display_secondary() {
+        if rest.right - rest.left >= ctx.px(60) {
+            let text = format!(" · {secondary}");
+            canvas.text(&text, rest, assets.small, palette.text_dim, format);
+        }
+    }
+}
+
+/// A stepper or time field: its value on the left, its controls on the right.
+fn paint_schedule_field(
+    ctx: &Ctx,
+    canvas: &mut Canvas,
+    palette: &Palette,
+    item: &Item,
+    rect: RECT,
+) {
+    let assets = ctx.assets.borrow();
+    let schedule = ctx.schedule.get();
+    let (hover, pressed) = (ctx.hover.get(), ctx.pressed.get());
+    let line = ctx.px(1);
+    let unit = ctx.dpi.get() as f32 / 96.0;
+    // Like a text box, these show their focus even after a click.
+    let (thickness, border) = if ctx.focus.get() == Some(item.hit) {
+        (line.max(ctx.px(3) / 2), AMBER)
+    } else {
+        (line, palette.input_border)
+    };
+    let shade = |hit: Hit| match (hover == Some(hit), pressed) {
+        (true, Some(p)) if p == hit => 0.14,
+        (true, None) => 0.07,
+        _ => 0.0,
+    };
+    let fill = if item.kind == Kind::Time {
+        blend(palette.input, palette.text, shade(item.hit) / 2.0)
+    } else {
+        palette.input
+    };
+    canvas.framed(rect, ctx.px(6) as f32, thickness, border, fill);
+
+    let (label, off) = schedule.label(item.hit);
+    let color = if off { palette.text_dim } else { palette.text };
+    let text_rect = RECT {
+        left: rect.left + ctx.px(10),
+        right: rect.right
+            - ctx.px(if item.kind == Kind::Time {
+                36
+            } else {
+                2 * STEP_W
+            }),
+        bottom: rect.bottom - line,
+        ..rect
+    };
+    let format = DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
+    canvas.text(&label, text_rect, assets.body, color, format);
+
+    let mid_y = (rect.top + rect.bottom) as f32 / 2.0;
+    if let Hit::Time(i) = item.hit {
+        let centre = (rect.right as f32 - 18.0 * unit, mid_y);
+        let color = if off {
+            palette.text_dim
+        } else {
+            blend(palette.text_dim, palette.text, 0.4)
+        };
+        canvas.fill_circle(centre.0, centre.1, 7.5 * unit, color);
+        canvas.fill_circle(centre.0, centre.1, 6.1 * unit, fill);
+        // The little clock shows the chosen time.
+        let time = schedule.times[i].unwrap_or(DEFAULT_TIMES[i]) as f32;
+        for (turn, reach) in [(time / 720.0, 2.9), (time / 60.0, 4.4)] {
+            let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
+            let tip = (centre.0 + sin * reach * unit, centre.1 - cos * reach * unit);
+            canvas.fill_line(centre, tip, 1.3 * unit, color);
+        }
+        return;
+    }
+
+    let Hit::Stepper(amount) = item.hit else {
+        return;
+    };
+    for (i, button) in step_buttons(rect, ctx.dpi.get()).into_iter().enumerate() {
+        let up = i == 1;
+        let separator = RECT {
+            left: button.left,
+            top: rect.top + ctx.px(7),
+            right: button.left + line,
+            bottom: rect.bottom - ctx.px(7),
+        };
+        canvas.fill_rect(separator, palette.input_border);
+        let shade = shade(Hit::Step(amount, up));
+        if shade > 0.0 {
+            let lit = inflate(button, -ctx.px(3));
+            let lit = RECT {
+                left: lit.left + line,
+                ..lit
+            };
+            let fill = blend(palette.input, palette.text, shade);
+            canvas.fill_rounded(lit, ctx.px(4) as f32, fill);
+        }
+        let mut stepped = schedule;
+        let color = if stepped.step(item.hit, up) {
+            palette.text
+        } else {
+            blend(palette.input, palette.text_dim, 0.5)
+        };
+        // Whole pixels keep the bars sharp.
+        let (thick, reach) = (line.max(ctx.px(3) / 2), ctx.px(5));
+        let x = (button.left + line + button.right - thick) / 2;
+        let y = (button.top + button.bottom - thick) / 2;
+        let bar = |left, top, right, bottom| RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        canvas.fill_rect(bar(x - reach, y, x + reach + thick, y + thick), color);
+        if up {
+            canvas.fill_rect(bar(x, y - reach, x + thick, y + reach + thick), color);
+        }
+    }
 }
 
 fn paint_item(ctx: &Ctx, canvas: &mut Canvas, palette: &Palette, item: &Item, rect: RECT) {
@@ -2684,7 +3113,10 @@ fn paint_item(ctx: &Ctx, canvas: &mut Canvas, palette: &Palette, item: &Item, re
                 DT_LEFT | DT_VCENTER,
             );
         }
-        Kind::Field(_) | Kind::List => {
+        Kind::Stepper | Kind::Time => {
+            return paint_schedule_field(ctx, canvas, palette, item, rect);
+        }
+        Kind::Field | Kind::List => {
             let focused = ctx.focused_child.get().map(Hit::Child) == Some(item.hit);
             let (thickness, border) = if focused {
                 (line.max(ctx.px(3) / 2), AMBER)
@@ -2693,14 +3125,6 @@ fn paint_item(ctx: &Ctx, canvas: &mut Canvas, palette: &Palette, item: &Item, re
             };
             let radius = ctx.px(6) as f32;
             canvas.framed(rect, radius, thickness, border, palette.input);
-            if let Kind::Field(hint) = item.kind {
-                let hint_rect = RECT {
-                    right: rect.right - ctx.px(10),
-                    ..centred
-                };
-                let align = DT_RIGHT | DT_VCENTER;
-                canvas.text(hint, hint_rect, assets.small, palette.text_dim, align);
-            }
         }
     }
 
@@ -3043,8 +3467,8 @@ unsafe fn bucket_add_site(parent: HWND, ctx: &Ctx) {
 // Loading and saving
 // ---------------------------------------------------------------------------
 
-/// Parse a 24-hour `H:MM` or `HH:MM` time into zero-padded `HH:MM`.
-fn normalize_hhmm(s: &str) -> Option<String> {
+/// Parse a 24-hour `H:MM` or `HH:MM` time into minutes since midnight.
+fn parse_hhmm(s: &str) -> Option<u32> {
     let (h, m) = s.trim().split_once(':')?;
     let (h, m) = (h.trim(), m.trim());
     let digits = |v: &str| v.bytes().all(|b| b.is_ascii_digit());
@@ -3052,51 +3476,36 @@ fn normalize_hhmm(s: &str) -> Option<String> {
         return None;
     }
     let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
-    (h < 24 && m < 60).then(|| format!("{h:02}:{m:02}"))
+    (h < 24 && m < 60).then_some(h * 60 + m)
 }
 
-/// What a typed time means: blank clears it, and anything that is not a time
-/// keeps `last`.
-fn resolve_time(typed: &str, last: &str) -> String {
-    if typed.trim().is_empty() {
-        return String::new();
-    }
-    normalize_hhmm(typed).unwrap_or_else(|| last.to_string())
-}
-
-/// Tidy a time field, or undo it if it does not hold a time, so the user sees
-/// what will be saved.
-unsafe fn commit_time(hwnd: HWND, ctx: &Ctx, id: i32) {
-    let i = match id {
-        ID_START => 0,
-        ID_END => 1,
-        _ => return,
-    };
-    let typed = get_text(hwnd, id);
-    let time = resolve_time(&typed, &ctx.times.borrow()[i]);
-    if time != typed {
-        set_text(hwnd, id, &time);
-    }
-    ctx.times.borrow_mut()[i] = time;
-}
-
+/// Hours with at most two decimals, and none when whole.
 fn fmt_hours(h: f64) -> String {
-    if h.fract().abs() < 1e-9 {
-        format!("{}", h as i64)
-    } else {
-        format!("{h}")
-    }
+    ((h * 100.0).round() / 100.0).to_string()
 }
 
-/// Parse the daily goal; anything that is not a sensible number hides it.
-fn parse_hours(s: &str) -> f64 {
-    let hours = s.trim().replace(',', ".").parse().unwrap_or(0.0);
-    // "nan" and "inf" parse too, and would make config.toml unreadable.
-    if f64::is_finite(hours) && hours > 0.0 {
-        hours
-    } else {
-        0.0
+fn known_account(c: &Config) -> Option<AccountInfo> {
+    crate::account::cached_for_config(c).filter(|info| !info.is_empty())
+}
+
+/// Show the connection in `c` with whatever is known about its account, and look
+/// up the current name and email in the background.
+unsafe fn show_account(hwnd: HWND, ctx: &Ctx, c: &Config) {
+    ctx.account.replace(Account::from_config(c));
+    ctx.account_info.replace(known_account(c));
+    invalidate(hwnd);
+    if c.bearer_token.trim().is_empty() {
+        return;
     }
+    let c = c.clone();
+    let settings = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        crate::account::fetch_and_cache(&c);
+        // The window rereads the cache, which is keyed by account, so a late
+        // answer cannot show the wrong one. It may be closed by now.
+        let settings = HWND(settings as *mut c_void);
+        let _ = PostMessageW(Some(settings), WM_ACCOUNT_INFO, WPARAM(0), LPARAM(0));
+    });
 }
 
 /// Sign in to the server in the Worker URL box, which may not be saved yet.
@@ -3111,7 +3520,11 @@ unsafe fn start_sign_in(hwnd: HWND, ctx: &Ctx) {
         drop(Box::from_raw(url));
         return;
     }
-    ctx.account.borrow_mut().status = "Finish signing in in your browser.";
+    {
+        let mut account = ctx.account.borrow_mut();
+        account.status = "Finish signing in in your browser.";
+        account.signing_in = true;
+    }
     invalidate(hwnd);
 }
 
@@ -3120,14 +3533,8 @@ unsafe fn populate(hwnd: HWND, ctx: &Ctx) {
     let c = Config::load();
     set_text(hwnd, ID_WORKER_URL, c.effective_worker_url());
     // The token box stays empty so the saved token is never shown and Save keeps it.
-    ctx.account.replace(Account::from_config(&c));
-    // Shown in minutes; stored in seconds.
-    set_text(hwnd, ID_IDLE, &(c.idle_timeout_secs / 60).to_string());
-    set_text(hwnd, ID_TARGET, &fmt_hours(c.target_hours));
-    let times = [&c.work_start, &c.work_end].map(|time| resolve_time(time, time));
-    set_text(hwnd, ID_START, &times[0]);
-    set_text(hwnd, ID_END, &times[1]);
-    ctx.times.replace(times);
+    show_account(hwnd, ctx, &c);
+    ctx.schedule.set(Schedule::from_config(&c));
     ctx.switches.set(Switches {
         days: DAYS.map(|day| c.work_days.iter().any(|w| w.eq_ignore_ascii_case(day))),
         // The actual HKCU\...\Run registry entry and scheduled task, not config.
@@ -3149,9 +3556,7 @@ unsafe fn populate(hwnd: HWND, ctx: &Ctx) {
 
 /// Read controls, write config.toml, tell the app to reload, then close.
 unsafe fn save_and_close(hwnd: HWND, ctx: &Ctx) {
-    commit_time(hwnd, ctx, ID_START);
-    commit_time(hwnd, ctx, ID_END);
-    let [work_start, work_end] = ctx.times.borrow().clone();
+    let schedule = ctx.schedule.get();
     let switches = ctx.switches.get();
 
     let existing = Config::load();
@@ -3165,11 +3570,10 @@ unsafe fn save_and_close(hwnd: HWND, ctx: &Ctx) {
     let cfg = Config {
         worker_url: get_text(hwnd, ID_WORKER_URL).trim().to_string(),
         bearer_token,
-        // Entered in minutes; stored in seconds.
-        idle_timeout_secs: get_text(hwnd, ID_IDLE).trim().parse::<u32>().unwrap_or(0) as u64 * 60,
-        target_hours: parse_hours(&get_text(hwnd, ID_TARGET)),
-        work_start,
-        work_end,
+        idle_timeout_secs: schedule.idle_secs,
+        target_hours: schedule.goal_hours,
+        work_start: schedule.time_text(0),
+        work_end: schedule.time_text(1),
         work_days: switches.work_days(),
         track_projects: switches.track_projects,
         // Title storage only meaningful with project tracking; clear when off.
@@ -3277,42 +3681,151 @@ mod tests {
         a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
     }
 
+    const IDLE: Hit = Hit::Stepper(Amount::IdleTimeout);
+    const GOAL: Hit = Hit::Stepper(Amount::DailyGoal);
+
     #[test]
-    fn normalizes_typed_times() {
-        for (typed, expected) in [
-            ("9:00", "09:00"),
-            ("09:00", "09:00"),
-            (" 17 : 30 ", "17:30"),
-            ("0:00", "00:00"),
-            ("23:59", "23:59"),
+    fn parses_times() {
+        for (text, minutes) in [
+            ("9:00", 540),
+            ("09:00", 540),
+            (" 17 : 30 ", 1050),
+            ("0:00", 0),
+            ("23:59", 1439),
         ] {
-            assert_eq!(normalize_hhmm(typed).as_deref(), Some(expected), "{typed}");
+            assert_eq!(parse_hhmm(text), Some(minutes), "{text}");
         }
-        for typed in [
+        for text in [
             "", "9", "0900", "24:00", "12:60", "9:5", "123:00", ":30", "9:", "+9:00", "9am:00",
             "09:00:00", "-1:00", "٩:00",
         ] {
-            assert_eq!(normalize_hhmm(typed), None, "{typed}");
+            assert_eq!(parse_hhmm(text), None, "{text}");
         }
     }
 
     #[test]
-    fn invalid_times_keep_the_last_one_and_blank_clears_it() {
-        assert_eq!(resolve_time("8:15", "09:00"), "08:15");
-        assert_eq!(resolve_time("25:00", "09:00"), "09:00");
-        assert_eq!(resolve_time("soon", ""), "");
-        assert_eq!(resolve_time("  ", "09:00"), "");
+    fn schedule_round_trips_the_config() {
+        let schedule = |config: Config| Schedule::from_config(&config);
+        let saved = schedule(Config {
+            idle_timeout_secs: 90,
+            target_hours: 7.25,
+            work_start: "8:30".into(),
+            work_end: "soon".into(),
+            ..Default::default()
+        });
+        assert_eq!(saved.idle_secs, 90);
+        assert_eq!(saved.goal_hours, 7.25);
+        assert_eq!(saved.time_text(0), "08:30");
+        assert_eq!(saved.time_text(1), "");
+        for hours in [f64::NAN, f64::INFINITY, -2.0] {
+            let c = Config {
+                target_hours: hours,
+                ..Default::default()
+            };
+            assert_eq!(schedule(c).goal_hours, 0.0);
+        }
     }
 
     #[test]
-    fn formats_and_parses_hours() {
-        assert_eq!(fmt_hours(8.0), "8");
-        assert_eq!(fmt_hours(7.5), "7.5");
-        assert_eq!(fmt_hours(0.0), "0");
-        assert_eq!(parse_hours(" 7.5 "), 7.5);
-        assert_eq!(parse_hours("7,5"), 7.5);
-        for typed in ["", "eight", "-2", "nan", "inf"] {
-            assert_eq!(parse_hours(typed), 0.0, "{typed}");
+    fn schedule_values_are_labelled() {
+        let mut schedule = Schedule {
+            idle_secs: 15 * 60,
+            goal_hours: 7.5,
+            times: [Some(600), None],
+        };
+        let text = |schedule: &Schedule, hit| schedule.label(hit).0;
+        assert_eq!(text(&schedule, IDLE), "15 min");
+        assert_eq!(text(&schedule, GOAL), "7.5 h");
+        assert_eq!(schedule.label(Hit::Time(0)), ("10:00".into(), false));
+        assert_eq!(schedule.label(Hit::Time(1)), ("Off".into(), true));
+
+        schedule.goal_hours = 8.0;
+        assert_eq!(text(&schedule, GOAL), "8 h");
+        schedule.goal_hours = 22.0 / 3.0;
+        assert_eq!(text(&schedule, GOAL), "7.33 h");
+        // Under a minute is still on.
+        schedule.idle_secs = 30;
+        assert_eq!(text(&schedule, IDLE), "1 min");
+
+        for hit in [IDLE, GOAL, Hit::Time(0)] {
+            schedule.turn_off(hit);
+        }
+        assert_eq!(schedule, Schedule::default());
+        assert_eq!(schedule.label(IDLE), ("Off".into(), true));
+        assert_eq!(schedule.label(GOAL), ("Hidden".into(), true));
+    }
+
+    #[test]
+    fn idle_timeout_steps_by_five_minutes() {
+        let step = |minutes: u64, up| {
+            let mut schedule = Schedule {
+                idle_secs: minutes * 60,
+                ..Default::default()
+            };
+            let changed = schedule.step(IDLE, up);
+            assert_eq!(changed, schedule.idle_secs != minutes * 60);
+            schedule.idle_secs / 60
+        };
+        assert_eq!((step(15, true), step(15, false)), (20, 10));
+        assert_eq!((step(12, true), step(12, false)), (15, 10));
+        assert_eq!((step(0, true), step(0, false)), (5, 0));
+        assert_eq!((step(240, true), step(240, false)), (240, 235));
+        // A larger value from the config file only comes down.
+        assert_eq!((step(600, true), step(600, false)), (600, 240));
+    }
+
+    #[test]
+    fn daily_goal_steps_by_half_an_hour() {
+        let step = |hours, up| {
+            let mut schedule = Schedule {
+                goal_hours: hours,
+                ..Default::default()
+            };
+            schedule.step(GOAL, up);
+            schedule.goal_hours
+        };
+        assert_eq!((step(8.0, true), step(8.0, false)), (8.5, 7.5));
+        assert_eq!((step(7.25, true), step(7.25, false)), (7.5, 7.0));
+        assert_eq!((step(0.0, true), step(0.0, false)), (0.5, 0.0));
+        assert_eq!((step(24.0, true), step(24.0, false)), (24.0, 23.5));
+        assert_eq!((step(30.0, true), step(30.0, false)), (30.0, 24.0));
+    }
+
+    #[test]
+    fn times_step_by_a_quarter_hour_round_the_clock() {
+        let step = |time, up| {
+            let mut schedule = Schedule {
+                times: [None, time],
+                ..Default::default()
+            };
+            assert!(schedule.step(Hit::Time(1), up));
+            assert_eq!(schedule.times[0], None);
+            schedule.time_text(1)
+        };
+        assert_eq!(step(Some(1080), true), "18:15");
+        assert_eq!(step(Some(1087), false), "18:00");
+        assert_eq!(step(Some(23 * 60 + 50), true), "00:00");
+        assert_eq!(step(Some(0), false), "23:45");
+        assert_eq!(step(None, true), "17:00");
+    }
+
+    #[test]
+    fn stepper_buttons_are_hit_inside_the_field() {
+        for dpi in [96, 120, 144, 192] {
+            let layout = Layout::compute(GENERAL, dpi);
+            let vp = unscrolled(&layout);
+            for amount in [Amount::IdleTimeout, Amount::DailyGoal] {
+                let item = find(&layout, Hit::Stepper(amount)).unwrap();
+                let frame = layout.client_rect(item, vp);
+                let [minus, plus] = step_buttons(frame, dpi);
+                assert_eq!(plus.right, frame.right);
+                assert_eq!(minus.right, plus.left);
+                assert_eq!(
+                    layout.hit(centre(minus), vp),
+                    Some(Hit::Step(amount, false))
+                );
+                assert_eq!(layout.hit(centre(plus), vp), Some(Hit::Step(amount, true)));
+            }
         }
     }
 
@@ -3409,8 +3922,8 @@ mod tests {
         assert!(find(&general, Hit::Tab(Tab::Projects)).is_none());
         assert!(find(&general, Hit::StoreTitles).is_none());
         assert!(find(&general, Hit::Child(ID_TOKEN)).is_none());
-        for id in [ID_IDLE, ID_TARGET, ID_START, ID_END] {
-            assert!(find(&general, Hit::Child(id)).is_some());
+        for hit in [IDLE, GOAL, Hit::Time(0), Hit::Time(1)] {
+            assert!(find(&general, hit).is_some());
         }
 
         let expanded = Layout::compute(EXPANDED, 96);
@@ -3513,7 +4026,7 @@ mod tests {
             assert!(switches.toggle(hit));
             assert_eq!(switches, before);
         }
-        for hit in [Hit::Save, Hit::Day(7), Hit::Child(ID_IDLE)] {
+        for hit in [Hit::Save, Hit::Day(7), Hit::Child(ID_TOKEN)] {
             assert!(!switches.toggle(hit));
             assert_eq!(switches.get(hit), None);
         }

@@ -5,7 +5,7 @@
 mod log;
 
 // Portable core — compiles on every platform.
-pub mod account;
+mod account;
 mod activity;
 mod autostart;
 mod bridge;
@@ -40,6 +40,8 @@ mod engine;
 mod flyout;
 #[cfg(windows)]
 mod settings;
+#[cfg(windows)]
+mod time_picker;
 #[cfg(windows)]
 mod tray;
 #[cfg(windows)]

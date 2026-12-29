@@ -21,12 +21,14 @@ impl AccountInfo {
         self.name.trim().is_empty() && self.email.trim().is_empty()
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn display_primary(&self) -> Option<&str> {
         [self.name.trim(), self.email.trim()]
             .into_iter()
             .find(|value| !value.is_empty())
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub fn display_secondary(&self) -> Option<&str> {
         let name = self.name.trim();
         let email = self.email.trim();
@@ -50,6 +52,7 @@ pub fn cached(conn: &Connection, cfg: &Config) -> Option<AccountInfo> {
     (cache.account == account_key(cfg) && !cache.info.is_empty()).then_some(cache.info)
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn cached_for_config(cfg: &Config) -> Option<AccountInfo> {
     if !cfg.is_configured() {
         return None;
@@ -88,6 +91,7 @@ pub fn save(conn: &Connection, cfg: &Config, info: &AccountInfo) {
 
 /// Refresh on a background thread. Older Workers and transient failures leave
 /// the last known identity available offline.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn fetch_and_cache(cfg: &Config) -> Option<AccountInfo> {
     if !cfg.is_configured() {
         return None;
