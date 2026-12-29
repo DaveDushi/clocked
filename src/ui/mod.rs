@@ -3,6 +3,7 @@
 //! and the native choice dialog.
 
 pub mod gdi;
+pub mod hand;
 pub mod pointer;
 pub mod task_dialog;
 pub mod theme;

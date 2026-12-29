@@ -4,7 +4,7 @@
 use core::ffi::c_void;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, RECT, TRUE};
+use windows::Win32::Foundation::{HINSTANCE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, HGDIOBJ,
@@ -268,7 +268,13 @@ fn seg_dist(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
 }
 
 fn create_hicon(size: usize, state: Option<TrayState>) -> Option<HICON> {
-    let bgra = render_icon_bgra(size, state);
+    icon_from_bgra(&render_icon_bgra(size, state), size as u32, None)
+}
+
+/// Make an icon of a square image, or a cursor that points with `hotspot`.
+pub fn icon_from_bgra(bgra: &[u8], size: u32, hotspot: Option<(u32, u32)>) -> Option<HICON> {
+    assert_eq!(bgra.len(), (size * size * 4) as usize);
+    let (x, y) = hotspot.unwrap_or_default();
     let bmi = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -297,9 +303,9 @@ fn create_hicon(size: usize, state: Option<TrayState>) -> Option<HICON> {
         }
 
         let info = ICONINFO {
-            fIcon: TRUE,
-            xHotspot: 0,
-            yHotspot: 0,
+            fIcon: hotspot.is_none().into(),
+            xHotspot: x,
+            yHotspot: y,
             hbmMask: hbm_mask,
             hbmColor: hbm_color,
         };

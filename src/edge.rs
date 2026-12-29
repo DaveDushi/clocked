@@ -55,6 +55,7 @@ use crate::ui::gdi::{
     contains, create_font, create_grey_font, delete_fonts, inflate, line_height, scale, text_width,
     wrapped_text_height, Canvas, MemoryDc,
 };
+use crate::ui::hand::Hands;
 use crate::ui::pointer::{client_cursor_pos, cursor_pos, point_from, track_leave, Pointer};
 use crate::ui::theme::{blend, colorref, is_dark_theme, Palette, AMBER, INK};
 use crate::ui::window::{
@@ -714,6 +715,8 @@ struct Edge {
     /// The window to give the keyboard back to.
     typed_from: Option<HWND>,
     drag: Option<Drag>,
+    /// Made when the grip is first pointed at.
+    hands: Option<Hands>,
 }
 
 /// The rail held by the mouse.
@@ -783,6 +786,7 @@ pub fn create(main_hwnd: HWND, answer_msg: u32, rail_msg: u32) -> bool {
             edit_brush: unsafe { CreateSolidBrush(colorref(colors.hover)) },
             typed_from: None,
             drag: None,
+            hands: None,
         }))
     });
     true
@@ -1652,6 +1656,21 @@ fn on_edit_left() {
     }
 }
 
+/// Show the hand that can grab, or has grabbed, the rail.
+fn show_hand(closed: bool) {
+    let cursor = with_edge(|e| {
+        let dpi = e.shown.as_ref()?.dpi;
+        if e.hands.as_ref().is_none_or(|hands| hands.dpi != dpi) {
+            e.hands = Some(Hands::new(dpi));
+        }
+        e.hands.as_ref()?.get(closed)
+    });
+    unsafe {
+        let cursor = cursor.flatten().or(LoadCursorW(None, IDC_SIZEALL).ok());
+        SetCursor(cursor);
+    }
+}
+
 /// Follow the pointer with a held rail. Returns false when none is held.
 fn drag_rail() -> bool {
     let cursor = cursor_pos();
@@ -1676,7 +1695,7 @@ fn drag_rail() -> bool {
     let moved = state.flatten();
     if moved == Some(true) {
         // Windows does not ask for the cursor while the mouse is captured.
-        unsafe { SetCursor(LoadCursorW(None, IDC_SIZEALL).ok()) };
+        show_hand(true);
         present();
     }
     moved.is_some()
@@ -1809,7 +1828,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     matches!(shown.card, Card::Prompt(_)) && shown.since.elapsed() < CLICK_GUARD;
                 let pt = point_from(lp);
                 e.pointer.pressed = shown.hit(pt).filter(|_| !guarded);
-                if let Some(Hit::Rail(RailHit::Pill | RailHit::Header)) = e.pointer.pressed {
+                if let Some(Hit::Rail(RailHit::Grip)) = e.pointer.pressed {
                     e.drag = Some(Drag {
                         from: cursor_pos(),
                         grip: pt.y,
@@ -1819,6 +1838,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 e.pointer.pressed
             });
             let pressed = pressed.flatten();
+            if pressed == Some(Hit::Rail(RailHit::Grip)) {
+                show_hand(true);
+            }
             if let Some(Hit::Rail(RailHit::StartEarlier | RailHit::StartLater)) = pressed {
                 commit_start();
                 step_start();
@@ -1878,9 +1900,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
             let pt = client_cursor_pos(hwnd);
             let over_target = with_edge(|e| e.shown.as_ref()?.hit(pt)).flatten();
+            if over_target == Some(Hit::Rail(RailHit::Grip)) {
+                show_hand(false);
+                return LRESULT(1);
+            }
             let shape = match over_target {
                 Some(Hit::Rail(RailHit::Input)) => IDC_IBEAM,
-                Some(Hit::Rail(RailHit::Header)) => IDC_SIZEALL,
                 None => IDC_ARROW,
                 Some(_) => IDC_HAND,
             };

@@ -152,6 +152,8 @@ impl Start {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RailHit {
     Pill,
+    /// The dots to drag the rail by.
+    Grip,
     Header,
     Pin,
     /// Pause or resume tracking.
@@ -619,6 +621,7 @@ impl Rail {
         match hit {
             RailHit::Pill | RailHit::PeekSwitch => self.expand(),
             RailHit::PeekYes => self.peek = None,
+            RailHit::Grip => {}
             RailHit::Header => {
                 let several = self.view.as_ref().is_some_and(|v| v.several_scopes);
                 return several.then_some(RailAction::PickTeam);
@@ -746,6 +749,14 @@ pub fn layout(content: &Content, fonts: &Fonts, dpi: i32) -> Layout {
     }
 }
 
+fn heading(open: &Open) -> String {
+    if open.several_scopes {
+        format!("{} ▾", open.title)
+    } else {
+        open.title.clone()
+    }
+}
+
 fn status(open: &Open) -> String {
     let state = match (open.tracking, open.paused) {
         (true, _) => "Tracking",
@@ -792,14 +803,21 @@ fn layout_open(open: &Open, fonts: &Fonts, dpi: i32) -> Layout {
         icon_top + px(ICON),
     );
     add(RailHit::Pin, pin);
-    let title = rect(px(PAD), 0, pin.left - px(6), px(HEADER_H));
+    let grip = rect(px(5), px(6), px(27), px(HEADER_H) - px(6));
+    add(RailHit::Grip, grip);
+    let title = rect(grip.right + px(3), 0, pin.left - px(6), px(HEADER_H));
     let status = MemoryDc::new().map_or(0, |dc| text_width(*dc, fonts.small, &status(open)));
     let pause = title.right - status - px(1);
     add(
         RailHit::Pause,
         rect(pause - px(ICON), pin.top, pause, pin.bottom),
     );
-    add(RailHit::Header, rect(0, 0, width, px(HEADER_H)));
+    if open.several_scopes {
+        let name = heading(open);
+        let name = MemoryDc::new().map_or(0, |dc| text_width(*dc, fonts.small, &name));
+        let end = (title.left + name + px(4)).min(pause - px(ICON));
+        add(RailHit::Header, rect(title.left, pin.top, end, pin.bottom));
+    }
 
     let label_width = |label: &str| {
         MemoryDc::new().map_or(px(60), |dc| text_width(*dc, fonts.small, label) + px(16))
@@ -1034,29 +1052,8 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
     );
     let hover = pointer.hover;
 
-    let grip = rect(
-        layout.width / 2 - px(14),
-        px(4),
-        layout.width / 2 + px(14),
-        px(7),
-    );
-    let light = if hover == Some(Hit::Rail(RailHit::Header)) {
-        0.6
-    } else {
-        0.25
-    };
-    canvas.fill_rounded(
-        grip,
-        1.5 * unit,
-        blend(shown.colors.card, shown.colors.text, light),
-    );
-
-    let title = if open.several_scopes {
-        format!("{} ▾", open.title)
-    } else {
-        open.title.clone()
-    };
-    let over_title = open.several_scopes && hover == Some(Hit::Rail(RailHit::Header));
+    let title = heading(open);
+    let over_title = hover == Some(Hit::Rail(RailHit::Header));
     let color = if over_title {
         shown.colors.text
     } else {
@@ -1249,6 +1246,18 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
                 };
                 let centre = (area.left + area.right) as f32 / 2.0;
                 pushpin(canvas, centre, area.top as f32 + 5.5 * unit, unit, color);
+            }
+            RailHit::Grip => {
+                let held = pointer.pressed == Some(target);
+                let light = if over || held { 0.75 } else { 0.35 };
+                let color = blend(shown.colors.card, shown.colors.text, light);
+                let cx = (area.left + area.right) as f32 / 2.0;
+                let cy = (area.top + area.bottom) as f32 / 2.0;
+                for x in [-2.25, 2.25] {
+                    for y in [-4.5, 0.0, 4.5] {
+                        canvas.fill_circle(cx + x * unit, cy + y * unit, 1.3 * unit, color);
+                    }
+                }
             }
             RailHit::Pause => {
                 if over {
