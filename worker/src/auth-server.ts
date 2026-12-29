@@ -5,6 +5,7 @@ import { organization } from "better-auth/plugins";
 import { approveUser, isApproved } from "./approval.js";
 import { desktopAuth } from "./desktop-auth.js";
 import { sendAuthEmail } from "./email.js";
+import { announce, type Audience, type Background } from "./live.js";
 import { effectiveMemberCap } from "./plans.js";
 import { getOperatorTeamInvitation, hasPendingInvitation, isOperator } from "./onboarding.js";
 import type { Env } from "./types";
@@ -67,7 +68,10 @@ function floorOrgMetadata(
 // --- better-auth instance --------------------------------------------------
 // Bindings only exist inside `fetch`, so build a fresh instance per request.
 // Both password and social account creation require a pending invitation.
-export function makeAuth(env: Env) {
+export function makeAuth(env: Env, ctx?: Background) {
+  // A membership change can move the account to another workspace, a rename cannot.
+  const changed = (who: Audience, urgent = true) => announce(env, ctx, who, ["projects", "policy"], { urgent });
+  let deletedMembers: string[] = [];
   return betterAuth({
     database: env.DB, // native D1 (better-auth >= 1.5), no adapter
     secret: env.BETTER_AUTH_SECRET,
@@ -79,6 +83,11 @@ export function makeAuth(env: Env) {
         if (!session?.user.emailVerified) return;
         const invitation = await getOperatorTeamInvitation(env, ctx.query.id, session.user.email);
         if (invitation) return ctx.json(invitation);
+      }),
+      // Leaving is the one membership change without an organization hook.
+      after: createAuthMiddleware(async (ctx) => {
+        const left = ctx.path === "/organization/leave" ? ctx.context.returned : null;
+        if (left && typeof left === "object" && "userId" in left && typeof left.userId === "string") changed([left.userId]);
       }),
     },
     databaseHooks: {
@@ -193,7 +202,17 @@ export function makeAuth(env: Env) {
           // A manager inviting someone vouches for them, so invitees skip approval.
           async afterAcceptInvitation({ user }) {
             await approveUser(env, user.id);
+            changed([user.id]);
           },
+          async afterCreateOrganization({ user }) { changed([user.id]); },
+          async afterRemoveMember({ member }) { changed([member.userId]); },
+          async afterUpdateMemberRole({ member }) { changed([member.userId]); },
+          async afterUpdateOrganization({ member }) { changed({ team: member.organizationId }, false); },
+          async beforeDeleteOrganization({ organization }) {
+            deletedMembers = (await env.DB.prepare("SELECT userId FROM member WHERE organizationId = ?")
+              .bind(organization.id).all<{ userId: string }>()).results.map((row) => row.userId);
+          },
+          async afterDeleteOrganization() { changed(deletedMembers); },
           async beforeUpdateOrganization({ organization: patch }) {
             // Clients may not change plan via metadata — re-read and re-apply
             // the server plan whenever metadata is part of the update.

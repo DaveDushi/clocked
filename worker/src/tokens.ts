@@ -148,62 +148,78 @@ export async function mintToken(env: Env, userId: string, name: string): Promise
   return { token, ...summary, exists: true, created: true };
 }
 
+/**
+ * Forget the push tokens of a revoked device, or of the whole account. Only
+ * tidies up: rows without a device token are never sent to.
+ */
+export async function forgetActivities(env: Env, userId: string, deviceId: string | null): Promise<void> {
+  try {
+    await env.DB.prepare("DELETE FROM live_activity WHERE user_id = ?1 AND (?2 IS NULL OR device_id = ?2)").bind(userId, deviceId).run();
+  } catch (e) {
+    console.error("activity cleanup failed:", String((e as Error)?.message ?? e));
+  }
+}
+
 /** Revoke one device token owned by this user. */
 export async function revokeToken(env: Env, userId: string, id: string): Promise<boolean> {
   const result = await env.DB.prepare("DELETE FROM api_token WHERE userId = ? AND id = ?")
     .bind(userId, id)
     .run();
-  return (result.meta.changes ?? 0) > 0;
+  if (!result.meta.changes) return false;
+  await forgetActivities(env, userId, id);
+  return true;
 }
 
 /** Revoke existing token(s) and issue a new one (full secret returned once). */
 export async function rotateToken(env: Env, userId: string): Promise<TokenView> {
   await env.DB.prepare("DELETE FROM api_token WHERE userId = ?").bind(userId).run();
+  await forgetActivities(env, userId, null);
   const token = generateToken();
   const summary = await insertHashed(env, userId, token, "Regenerated device");
   return { token, ...summary, exists: true, created: true };
 }
 
+export interface TokenOwner { userId: string; deviceId: string }
+
+const SEEN_INTERVAL_MS = 10 * 60_000;
+
+/** Record that a device used its token, at most every ten minutes. */
+async function markSeen(env: Env, deviceId: string, seen: string | null): Promise<void> {
+  // Older servers stored "1", which is not a date and counts as due.
+  if (seen && Date.now() - Date.parse(seen) < SEEN_INTERVAL_MS) return;
+  await setSetting(env, `device:${deviceId}:connected`, new Date().toISOString());
+}
+
+export async function userIdForToken(env: Env, token: string): Promise<string | null> {
+  return (await tokenOwner(env, token))?.userId ?? null;
+}
+
 /**
- * Resolve a raw Bearer token value to its owning userId, or null.
+ * Resolve a raw Bearer token value to its owning account and device, or null.
  * Supports hashed rows and legacy plaintext; upgrades legacy on hit.
  */
-export async function userIdForToken(env: Env, token: string): Promise<string | null> {
+export async function tokenOwner(env: Env, token: string): Promise<TokenOwner | null> {
   if (!token || token.length < 8) return null;
 
   const tokenHash = await hashToken(token);
 
-  const byHash = await env.DB.prepare(
-    `SELECT userId, id FROM api_token WHERE token_hash = ? LIMIT 1`,
+  const findByHash = () => env.DB.prepare(
+    `SELECT userId, id, (SELECT value FROM settings WHERE key = 'device:' || api_token.id || ':connected') AS seen
+       FROM api_token WHERE token_hash = ? LIMIT 1`,
   )
     .bind(tokenHash)
-    .first<{ userId: string; id: string }>();
-  if (byHash?.userId) {
-    await setSetting(env, `device:${byHash.id}:connected`, new Date().toISOString());
-    return byHash.userId;
+    .first<{ userId: string; id: string; seen: string | null }>();
+  let owner = await findByHash();
+  if (!owner) {
+    // Upgrade a legacy plaintext row in place, so one revoked meanwhile stays
+    // revoked. Looking again also finds a row another request just upgraded.
+    await env.DB.prepare(
+      `UPDATE api_token SET token = ?, token_hash = ?, token_prefix = ?, name = COALESCE(NULLIF(name, ''), 'Existing device')
+        WHERE token = ? AND token_hash IS NULL`,
+    ).bind(`h:${tokenHash}`, tokenHash, tokenPrefix(token), token).run();
+    owner = await findByHash();
   }
-
-  // Legacy plaintext PK lookup.
-  const byPlain = await env.DB.prepare(
-    `SELECT userId, token, id, name FROM api_token WHERE token = ? AND token_hash IS NULL LIMIT 1`,
-  )
-    .bind(token)
-    .first<{ userId: string; token: string; id: string; name: string | null }>();
-  if (!byPlain?.userId) return null;
-
-  // Upgrade: replace plaintext row with hashed form.
-  try {
-    await env.DB.prepare("DELETE FROM api_token WHERE token = ?").bind(token).run();
-    await insertHashed(
-      env,
-      byPlain.userId,
-      token,
-      byPlain.name || "Existing device",
-      byPlain.id,
-    );
-  } catch {
-    /* concurrent upgrade — auth still succeeded */
-  }
-  await setSetting(env, `device:${byPlain.id}:connected`, new Date().toISOString());
-  return byPlain.userId;
+  if (!owner) return null;
+  await markSeen(env, owner.id, owner.seen);
+  return { userId: owner.userId, deviceId: owner.id };
 }
