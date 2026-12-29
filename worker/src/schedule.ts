@@ -1,4 +1,12 @@
-import { localYMD, previousMonthPeriod, wallToUtc } from "./time.js";
+import { localYMD, wallToUtc } from "./time.js";
+import { createWorkspaceModel } from "./workspace-model.js";
+
+const calendar = createWorkspaceModel();
+
+function deliveryDate(now: Date, timezone: string) {
+  const { y, m, d } = localYMD(now, timezone);
+  return new Date(Date.UTC(y, m - 1, d)).toISOString().slice(0, 10);
+}
 
 /** Defaults preserve the original once-daily 06:00 UTC report trigger. */
 export const DEFAULT_SEND_TIME = "06:00";
@@ -7,7 +15,8 @@ export const SEND_DAY_LAST = 99;
 
 export interface SendSchedule {
   /** Omitted for legacy monthly schedules. Weekly days are ISO weekdays 1..7. */
-  frequency?: "monthly" | "weekly";
+  frequency?: "monthly" | "weekly" | "biweekly" | "semimonthly";
+  startDate?: string;
   /** 0 disables automatic delivery; 99 means the last day of the month. */
   day: number;
   /** 24-hour wall-clock time in HH:MM form. */
@@ -45,25 +54,18 @@ export function isValidTimeZone(value: unknown): value is string {
  */
 export function isScheduleDue(schedule: SendSchedule, now: Date): boolean {
   if (schedule.day === 0) return false;
-  const { y, m, d } = localYMD(now, schedule.timezone);
-  if (schedule.frequency === "weekly") {
-    const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay() || 7;
-    if (weekday !== schedule.day) return false;
-  } else {
-    const target = schedule.day === SEND_DAY_LAST
-      ? new Date(Date.UTC(y, m, 0)).getUTCDate() : schedule.day;
-    if (d !== target) return false;
-  }
+  const date = deliveryDate(now, schedule.timezone);
+  if (!calendar.matchesDelivery(date, schedule)) return false;
+  const [y, m, d] = date.split("-").map(Number);
   const [hour, minute] = schedule.time.split(":").map(Number);
   const due = wallToUtc(y, m, d, hour, minute, 0, schedule.timezone);
   return Math.floor(due.getTime() / 60_000) === Math.floor(now.getTime() / 60_000);
 }
 
-/** YYYY-MM for the prior month, or YYYY-MM-DD for the start of a completed week. */
+/** Preserve existing month and week keys for sent-report deduplication. */
 export function periodForSchedule(schedule: SendSchedule, now: Date): string {
-  if (schedule.frequency === "weekly") {
-    const { y, m, d } = localYMD(now, schedule.timezone);
-    return new Date(Date.UTC(y, m - 1, d - 7)).toISOString().slice(0, 10);
-  }
-  return previousMonthPeriod(now, schedule.timezone);
+  const { start, end } = calendar.deliveryRange(deliveryDate(now, schedule.timezone), schedule.frequency);
+  if (schedule.frequency === "weekly") return start;
+  if (schedule.frequency === "biweekly" || schedule.frequency === "semimonthly") return start + "_to_" + end;
+  return start.slice(0, 7);
 }

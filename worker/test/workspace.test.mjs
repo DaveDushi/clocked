@@ -203,3 +203,15 @@ test("the day axis covers office hours and widens to whole hours for anything ou
   assert.deepEqual(model.axis([{ start: "07:40", end: "12:00" }, { start: "13:00", end: "18:05" }]), { from: 420, to: 1140 });
   assert.deepEqual(model.axis([{ start: "22:00", end: "00:00" }]), { from: 540, to: 1440 });
 });
+
+test("delivery preview respects the first fortnight, exact cutoff and short months", () => {
+  const next = (frequency, date, time = "06:00") => {
+    const result = model.nextSend({ frequency, startDate: "2028-03-03", day: frequency === "biweekly" ? 5 : 1, time: "06:00" }, { date, time });
+    return [result.date, ...Object.values(model.deliveryRange(result.date, frequency))];
+  };
+  assert.deepEqual(next("biweekly", "2027-12-30"), ["2028-03-03", "2028-02-18", "2028-03-02"]);
+  assert.deepEqual(next("biweekly", "2028-03-03"), ["2028-03-17", "2028-03-03", "2028-03-16"]);
+  assert.deepEqual(next("semimonthly", "2028-02-16"), ["2028-03-01", "2028-02-16", "2028-02-29"]);
+  assert.deepEqual(next("semimonthly", "2028-01-16", "05:59"), ["2028-01-16", "2028-01-01", "2028-01-15"]);
+  assert.deepEqual(next("semimonthly", "2027-12-31"), ["2028-01-01", "2027-12-16", "2027-12-31"]);
+});

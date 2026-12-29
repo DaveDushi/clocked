@@ -435,12 +435,19 @@ original 06:00 UTC schedule. Each account's recipient is the address it set in
 the dashboard, falling back to its sign-up email. Team managers control the
 shared delivery schedule for their members.
 
-Delivery settings also offer an opt-in **Weekly** frequency. Choose a weekday,
-time, and timezone. Each weekly email and CSV covers the seven completed local
-dates before that weekday. Monday delivery covers the previous Monday through
-Sunday, including weeks across month and year boundaries. Existing schedules
-remain monthly. Turn off **Email automatically** to stop scheduled delivery.
-Apply migration `0023_weekly_delivery.sql` before deploying the updated Worker.
+Choose a delivery time and timezone. The preview shows the next email and the
+dates it covers as you change the schedule.
+
+- **Weekly** sends the previous seven complete days on your chosen weekday.
+- **Every 2 weeks** sends the previous 14 complete days. Choose a weekday and
+  starting date to select the first delivery and which weeks repeat.
+- **Twice a month** sends the 1st–15th on the 16th and the rest of the month
+  on the 1st of the next month.
+- **Monthly** sends the previous calendar month on your chosen day.
+
+Turn off **Email automatically** to stop scheduled delivery. Apply migrations
+through `0033_delivery_frequencies.sql` before deploying the updated Worker.
+Existing weekly and monthly schedules keep their settings.
 
 ---
 

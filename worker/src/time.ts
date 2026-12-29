@@ -102,7 +102,7 @@ export function formatHM(date: Date, tz: string): string {
 }
 
 export type ReportPeriod = {
-  kind: "month" | "week";
+  kind: "month" | "week" | "range";
   start: string;
   end: string;
 };
@@ -110,6 +110,12 @@ export type ReportPeriod = {
 /** Interpret a validated YYYY-MM month or YYYY-MM-DD seven-day start once.
  * Calendar dates use an exclusive end, independently of the report timezone. */
 export function parseReportPeriod(period: string): ReportPeriod {
+  // Scheduled ranges use inclusive dates so attachment names match the report.
+  if (period.includes("_to_")) {
+    const [start, last] = period.split("_to_");
+    const end = new Date(Date.parse(last + "T00:00:00Z") + 86400000).toISOString().slice(0, 10);
+    return { kind: "range", start, end };
+  }
   const [y, m, d] = period.split("-").map(Number);
   const kind = d === undefined ? "month" : "week";
   const start = new Date(Date.UTC(y, m - 1, d ?? 1));
@@ -124,7 +130,7 @@ export function reportDateBounds(period: string): { start: string; end: string }
 
 export function reportPeriodTitle(period: string): string {
   const { kind, start, end } = parseReportPeriod(period);
-  if (kind === "week") {
+  if (kind !== "month") {
     const last = new Date(Date.parse(end + "T00:00:00Z") - 86400000).toISOString().slice(0, 10);
     return `${start} to ${last}`;
   }

@@ -1562,7 +1562,10 @@ function recipientValues() {
 function ordinal(n) { const v = n % 100; return n + (["th","st","nd","rd"][(v > 3 && v < 21) ? 0 : (n % 10 < 4 ? n % 10 : 0)]); }
 const sendWeekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
 function fillSendDays(selected) {
-  const weekly = $("sendFrequency").value === "weekly";
+  const frequency = $("sendFrequency").value;
+  const weekly = frequency === "weekly" || frequency === "biweekly";
+  $("sendDayField").hidden = frequency === "semimonthly";
+  $("sendStartField").hidden = frequency !== "biweekly";
   const sel = $("sendDay");
   sel.replaceChildren();
   if (weekly) sendWeekdays.forEach((name, i) => sel.add(new Option(name, String(i + 1))));
@@ -1573,11 +1576,57 @@ function fillSendDays(selected) {
   sel.value = String(selected || 1);
   $("sendDayLabel").textContent = weekly ? "Day of week" : "Day of month";
   sel.setAttribute("aria-label", weekly ? "Day of week" : "Day of month");
-  $("sendPeriodHint").textContent = weekly
+  $("sendPeriodHint").textContent = frequency === "semimonthly"
+    ? "On the 16th, get the 1st–15th. On the 1st, get the 16th through the end of the previous month."
+    : frequency === "biweekly" ? "Every other " + sendWeekdays[Number(sel.value) - 1] + ", covering the previous 14 days."
+    : weekly
     ? "Weekly emails cover the seven completed days before delivery."
     : "Monthly emails cover the previous calendar month.";
 }
-$("sendFrequency").onchange = () => fillSendDays(1);
+function updateSendPreview() {
+  const preview = $("sendPreview");
+  preview.textContent = "";
+  const frequency = $("sendFrequency").value;
+  const day = Number($("sendDay").value), time = $("sendTime").value;
+  const timezone = $("sendTimezone").value.trim(), startDate = $("sendStartDate").value;
+  if (!$("autoSend").checked || !time || !timezone || (frequency === "biweekly" && !startDate)) return;
+  let now;
+  try { now = wsModel.zonedParts(new Date().toISOString(), timezone); }
+  catch { preview.textContent = "Choose a valid timezone to preview delivery."; return; }
+  const next = wsModel.nextSend({ frequency, day, time, startDate }, now);
+  if (!next) return;
+  const range = wsModel.deliveryRange(next.date, frequency);
+  const dates = new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "short", day: "numeric", year: "numeric" });
+  preview.textContent = "Next email · " + wsModel.dayLabel(next.date) + ", " + next.date.slice(0,4) + " at " + time + " (" + timezone + ")" +
+    String.fromCharCode(10) + "Covers " + dates.formatRange(new Date(range.start), new Date(range.end));
+}
+function alignSendStart() {
+  if ($("sendFrequency").value === "biweekly") {
+    let date = $("sendStartDate").value;
+    if (!date) {
+      try { date = wsModel.zonedParts(new Date().toISOString(), $("sendTimezone").value.trim()).date; }
+      catch { date = new Date().toISOString().slice(0, 10); }
+    }
+    const day = Number($("sendDay").value);
+    $("sendStartDate").value = wsModel.addDays(date, (day - new Date(date).getUTCDay() + 7) % 7);
+    fillSendDays(day);
+  }
+  updateSendPreview();
+}
+$("sendFrequency").onchange = () => {
+  const day = Number($("sendDay").value);
+  const frequency = $("sendFrequency").value;
+  const keepWeekday = $("sendDay").options.length === 7 && (frequency === "weekly" || frequency === "biweekly");
+  fillSendDays(keepWeekday ? day : 1);
+  alignSendStart();
+};
+$("sendDay").onchange = alignSendStart;
+$("sendStartDate").oninput = () => {
+  if ($("sendStartDate").value) fillSendDays(new Date($("sendStartDate").value).getUTCDay() || 7);
+  updateSendPreview();
+};
+$("sendTime").oninput = $("sendTimezone").oninput = updateSendPreview;
+setInterval(() => { if ($("sendDayWrap").getClientRects().length) updateSendPreview(); }, 60000);
 function fillTimeZones() {
   const list = $("sendTimezones");
   if (list.children.length) return;
@@ -1595,6 +1644,9 @@ function syncSendDayState() {
   const on = $("autoSend").checked;
   $("sendFrequency").disabled = !on;
   $("sendDay").disabled = !on;
+  $("sendStartDate").disabled = !on;
+  $("sendPeriodHint").hidden = !on;
+  updateSendPreview();
   $("sendTime").disabled = !on;
   $("sendTimezone").disabled = !on;
   $("sendDayWrap").classList.toggle("off", !on);
@@ -1620,7 +1672,7 @@ async function loadEmailSettings(context) {
       $("teamReportFormatField").hidden = context.kind !== "team" || orgPlanKey === "single";
       $("teamReportFormat").value = data.reportFormat || "per-member";
       renderRecipients(data.recipients.length ? data.recipients : (data.defaultRecipients || []));
-      setSchedule(data.sendDay, data.sendTime, data.sendTimezone, data.sendFrequency);
+      setSchedule(data.sendDay, data.sendTime, data.sendTimezone, data.sendFrequency, data.sendStartDate);
       $("saveEmail").disabled = false;
     } else renderEmailReadonly(data.recipients || [], data.sendDay, data.sendTime, data.sendTimezone, data.sendFrequency);
   } catch (error) {
@@ -1629,12 +1681,13 @@ async function loadEmailSettings(context) {
   }
 }
 
-function setSchedule(day, time, timezone, frequency) {
+function setSchedule(day, time, timezone, frequency, startDate) {
+  $("sendStartDate").value = startDate || "";
   $("sendFrequency").value = frequency || "monthly";
-  fillSendDays(Number(day));
   day = Number(day);
+  fillSendDays(day || (startDate ? new Date(startDate).getUTCDay() || 7 : 1));
   $("autoSend").checked = day !== 0;
-  $("sendDay").value = String(day === 0 ? 1 : day);
+
   $("sendTime").value = time || "06:00";
   $("sendTimezone").value = timezone || "UTC";
   syncSendDayState();
@@ -1644,7 +1697,7 @@ function renderEmailReadonly(recipients, sendDay, sendTime, sendTimezone, freque
   const day = Number(sendDay);
   const when = day === 0
     ? "not emailed automatically"
-    : (frequency === "weekly" ? "emailed every " + sendWeekdays[day - 1] : day === 99 ? "emailed on the last day of each month" : "emailed on the " + ordinal(day) + " of each month") +
+    : (frequency === "semimonthly" ? "emailed on the 1st and 16th" : frequency === "biweekly" ? "emailed every other " + sendWeekdays[day - 1] : frequency === "weekly" ? "emailed every " + sendWeekdays[day - 1] : day === 99 ? "emailed on the last day of each month" : "emailed on the " + ordinal(day) + " of each month") +
       " at " + pvEsc(sendTime || "06:00") + " (" + pvEsc(sendTimezone || "UTC") + ")";
   const who = (recipients && recipients.length) ? recipients.map(pvEsc).join(", ") : "your manager";
   $("emailReadonly").innerHTML = "<p class='muted' style='font-size:13.5px;margin:0;line-height:1.6'>Your timesheet is " + when + " to <b style='color:var(--fg)'>" + who + "</b> — set by your team manager.</p>";
@@ -1683,6 +1736,7 @@ $("saveEmail").onclick = async () => {
   $("saveEmail").disabled = true;
   try {
     const response = await api(context.path, { method:"POST", body: JSON.stringify({ recipients, sendDay, sendTime, sendTimezone, sendFrequency,
+      ...(sendFrequency === "biweekly" ? { sendStartDate: $("sendStartDate").value } : {}),
       ...(context.kind === "team" && orgPlanKey !== "single" ? { reportFormat: $("teamReportFormat").value } : {}) }) });
     const data = await response.json();
     if (version !== emailLoadVersion) return;

@@ -391,6 +391,11 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-settings .schedule { gap:12px; margin:0; }
   .ws-settings .sendday { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:end; gap:12px; padding:0 0 0 24px; }
   .ws-settings .sendday > div { min-width:0; }
+  .ws-settings .sendday > [hidden] { display:none; }
+  .ws-settings #sendStartField, .ws-settings .sendday:has(#sendDayField[hidden]) > div:first-child { grid-column:1 / -1; }
+  .ws-settings #sendPreview { color:var(--fg); line-height:1.55; white-space:pre-line; overflow-wrap:anywhere; }
+  .ws-settings #sendPreview:empty { display:none; }
+  @media (max-width:480px) { .ws-settings .sendday { grid-template-columns:minmax(0,1fr); } }
   .ws-settings .sendday input, .ws-settings .sendday select { width:100%; min-height:40px; }
   .ws-settings .ws-actions-row, .ws-settings .inline-actions, .ws-settings .setupbox,
   .ws-settings .tokenbox, .ws-settings .token-create, .ws-settings .token-row,

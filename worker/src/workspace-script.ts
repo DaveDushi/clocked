@@ -419,11 +419,14 @@ function wsDeliveryText() {
   if (!Number(d.sendDay)) return "Timesheets go to " + who + " when " + (ws.mode === "worker" ? "a manager sends them." : "you send them. Automatic email is off.");
   let now;
   try { now = wsModel.zonedParts(new Date().toISOString(), d.sendTimezone || "UTC"); } catch { return ""; }
-  const next = wsModel.nextSend({ day: Number(d.sendDay), time: d.sendTime, weekly: d.sendFrequency === "weekly" }, now);
+  const next = wsModel.nextSend({ day: Number(d.sendDay), time: d.sendTime, frequency: d.sendFrequency, startDate: d.sendStartDate }, now);
   // On an earlier month, only say something when the coming email is about that month.
   if (!next || (ws.period !== wsCurrentPeriod() && next.period !== ws.period)) return "";
   const zone = d.sendTimezone && d.sendTimezone !== Intl.DateTimeFormat().resolvedOptions().timeZone ? " (" + d.sendTimezone + ")" : "";
-  return (next.period ? wsEsc(wsModel.monthLabel(next.period)) : "The last seven days") + " will be emailed to " + who + " on " + wsEsc(wsModel.dayLabel(next.date)) + " at " + wsEsc(d.sendTime + zone) + ".";
+  const range = wsModel.deliveryRange(next.date, d.sendFrequency);
+  const label = next.period ? wsModel.monthLabel(next.period) : d.sendFrequency === "weekly" ? "The last seven days"
+    : wsModel.dayLabel(range.start) + " – " + wsModel.dayLabel(range.end);
+  return wsEsc(label) + " will be emailed to " + who + " on " + wsEsc(wsModel.dayLabel(next.date)) + " at " + wsEsc(d.sendTime + zone) + ".";
 }
 function wsState(text, error, retry) {
   return "<div class='ws-state' role='status'>" + (error ? "<span class='err'>" + wsEsc(error) + "</span><button type='button' data-action='" + retry + "'>Try again</button>" : wsEsc(text)) + "</div>";

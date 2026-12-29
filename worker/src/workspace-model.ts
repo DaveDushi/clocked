@@ -68,13 +68,38 @@ export function createWorkspaceModel() {
       return date > now.date || (date === now.date && time > now.time);
     },
 
+    // Local calendar dates keep the same fortnight across daylight saving changes.
+    matchesDelivery(date: string, schedule: { frequency?: string; startDate?: string; day: number }): boolean {
+      if (!schedule.day) return false;
+      const day = Number(date.slice(-2));
+      switch (schedule.frequency) {
+        case "biweekly":
+          return !!schedule.startDate && date >= schedule.startDate &&
+            (Date.parse(date) - Date.parse(schedule.startDate)) % (14 * 86400000) === 0;
+        case "weekly": return (new Date(date).getUTCDay() || 7) === schedule.day;
+        case "semimonthly": return day === 1 || day === 16;
+        default: return day === (schedule.day === 99 ? model.daysInMonth(date.slice(0, 7)) : schedule.day);
+      }
+    },
+
+    deliveryRange(date: string, frequency?: string) {
+      const month = date.slice(0, 7);
+      const previous = model.shiftPeriod(month, -1);
+      const end = model.addDays(date, -1);
+      if (frequency === "semimonthly") return { start: date.endsWith("-16") ? month + "-01" : previous + "-16", end };
+      if (frequency === "biweekly" || frequency === "weekly") return { start: model.addDays(date, frequency === "weekly" ? -7 : -14), end };
+      return { start: previous + "-01", end: model.addDays(month + "-01", -1) };
+    },
+
     /** The next automatic email after `now` (local to the schedule), or null when it is off. */
-    nextSend(schedule: { day: number; time: string; weekly: boolean }, now: { date: string; time: string }) {
+    nextSend(schedule: { day: number; time: string; weekly?: boolean; frequency?: string; startDate?: string }, now: { date: string; time: string }) {
       if (!schedule.day) return null;
-      if (schedule.weekly) {
-        for (let i = 0; i <= 7; i++) {
-          const date = model.addDays(now.date, i);
-          if ((new Date(date + "T00:00:00Z").getUTCDay() || 7) === schedule.day && model.isDue(date, schedule.time, now)) return { date, period: "" };
+      const frequency = schedule.weekly ? "weekly" : schedule.frequency;
+      if (frequency && frequency !== "monthly") {
+        const first = frequency === "biweekly" && schedule.startDate && schedule.startDate > now.date ? schedule.startDate : now.date;
+        for (let i = 0; i <= 16; i++) {
+          const date = model.addDays(first, i);
+          if (model.matchesDelivery(date, { ...schedule, frequency }) && model.isDue(date, schedule.time, now)) return { date, period: "" };
         }
         return null;
       }

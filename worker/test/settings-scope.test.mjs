@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { dashboardResponse } from "../.tmp-test/dashboard.js";
+import { createWorkspaceModel } from "../.tmp-test/workspace-model.js";
 
 const html = await dashboardResponse().text();
 const script = html.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
@@ -41,6 +42,32 @@ function harness({ mode = "team", role = "owner", plan = "team", managed = true,
   return { context, $, requests, tablist, run: (code) => runInNewContext(code, context) };
 }
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test("delivery controls synchronize dates, preview unsaved changes and clear when off", () => {
+  const { $, context, run } = harness();
+  Object.assign(context, { wsModel: createWorkspaceModel(), Option: class {}, setInterval() {} });
+  Object.assign($("sendDay"), { options: [], replaceChildren() { this.options = []; }, add(opt) { this.options.push(opt); } });
+  run(between("// ---- auto-send schedule ----", "let emailSettingsContext") + between("function setSchedule", "function renderEmailReadonly"));
+  run('setSchedule(5, "08:30", "Asia/Tokyo", "biweekly", "2099-01-02")');
+  assert.match($("sendPreview").textContent, /Fri, Jan 2, 2099 at 08:30 .*Asia\/Tokyo/);
+  assert.match($("sendPreview").textContent, /Dec 19, 2098.*Jan 1, 2099/);
+  $("sendDay").value = "1";
+  $("sendDay").onchange();
+  assert.equal($("sendStartDate").value, "2099-01-05");
+  $("sendStartDate").value = "2099-01-09";
+  $("sendStartDate").oninput();
+  assert.equal($("sendDay").value, "5");
+  $("sendFrequency").value = "semimonthly";
+  $("sendFrequency").onchange();
+  assert.equal($("sendDayField").hidden, true);
+  assert.equal($("sendStartField").hidden, true);
+  $("sendTime").value = "17:40";
+  $("sendTime").oninput();
+  assert.match($("sendPreview").textContent, /17:40/);
+  $("autoSend").checked = false;
+  $("autoSend").onchange();
+  assert.equal($("sendPreview").textContent, "");
+});
 
 test("owner/admin settings separate personal effective delivery from selected team edits", async () => {
   for (const role of ["owner", "admin", "member, admin "]) {

@@ -88,7 +88,7 @@ export interface RecordedDay {
 }
 
 export interface HoursReport {
-  period: string; // YYYY-MM month or YYYY-MM-DD week start
+  period: string; // YYYY-MM month or YYYY-MM-DD week start or inclusive date range
   tz: string;
   days: DayHours[];
   tzav8?: string[];
@@ -348,10 +348,12 @@ function mergeZonedTimeIntervals(intervals: ZonedTimeInterval[]): ZonedTimeInter
   return merged;
 }
 
-function expandWeek(seed: DayHours[], period: string): { days: DayHours[]; activeDays: number } {
+function expandRange(seed: DayHours[], period: string): { days: DayHours[]; activeDays: number } {
   const byDate = new Map(seed.map((day) => [day.date, day]));
-  const start = Date.parse(period + "T00:00:00Z");
-  const days = Array.from({ length: 7 }, (_, i) => {
+  const bounds = reportDateBounds(period);
+  const start = Date.parse(bounds.start);
+  const length = (Date.parse(bounds.end) - start) / 86400000;
+  const days = Array.from({ length }, (_, i) => {
     const date = new Date(start + i * 86400000);
     const key = date.toISOString().slice(0, 10);
     return byDate.get(key) ?? { date: key, label: formatDateLabel(date, "UTC"), minutes: 0 };
@@ -476,7 +478,7 @@ export function summarizeMonth(
     minutes: day.minutes,
     ...(day.paidLunchMinutes !== undefined ? { paidLunchMinutes: day.paidLunchMinutes, overtimeMinutes: day.overtimeMinutes } : {}),
   }));
-  const expanded = parseReportPeriod(period).kind === "week" ? expandWeek(seed, period) : expandCalendarDays(
+  const expanded = parseReportPeriod(period).kind !== "month" ? expandRange(seed, period) : expandCalendarDays(
     seed.sort((a, b) => a.date.localeCompare(b.date)), period, localYMD(now, timezone),
   );
   // Monthly totals include recorded days even when calendar expansion hides them.

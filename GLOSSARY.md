@@ -15,7 +15,7 @@ Elapsed time covered by at least one session. Overlapping sessions from multiple
 Time attributed to projects through optional activity tracking. These totals are separate from worked time based on presence.
 
 **Timesheet delivery**:
-The recipients and monthly or weekly schedule used to send an account's timesheet. A team controls delivery for its members; a solo account controls its own delivery.
+The recipients and weekly, every-two-weeks, twice-monthly, or monthly schedule used to send an account's timesheet. A team controls delivery for its members; a solo account controls its own delivery.
 
 **Primary membership**:
 The default workspace and delivery settings for an account. A team takes precedence over a legacy personal workspace. The earliest team membership is primary. Managers can manage several teams independently.

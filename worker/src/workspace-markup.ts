@@ -150,14 +150,16 @@ export const WORKSPACE_MARKUP = /* html */ `
             <div class="schedule">
               <label class="check"><input type="checkbox" id="autoSend"> Email automatically</label>
               <div id="sendDayWrap" class="sendday">
-                <div class="ws-settings-field"><label for="sendFrequency">Frequency</label><select id="sendFrequency"><option value="monthly">Monthly</option><option value="weekly">Weekly</option></select></div>
-                <div class="ws-settings-field"><label id="sendDayLabel" for="sendDay">Day of month</label><select id="sendDay" aria-label="Day of month"></select></div>
+                <div class="ws-settings-field"><label for="sendFrequency">Frequency</label><select id="sendFrequency"><option value="weekly">Weekly</option><option value="biweekly">Every 2 weeks</option><option value="semimonthly">Twice a month</option><option value="monthly" selected>Monthly</option></select></div>
+                <div id="sendDayField" class="ws-settings-field"><label id="sendDayLabel" for="sendDay">Day of month</label><select id="sendDay" aria-label="Day of month"></select></div>
+                <div id="sendStartField" class="ws-settings-field" hidden><label for="sendStartDate">Starting on</label><input id="sendStartDate" type="date" /></div>
                 <div class="ws-settings-field"><label for="sendTime">Delivery time</label><input id="sendTime" type="time" step="60" aria-label="Delivery time" /></div>
                 <div class="ws-settings-field"><label for="sendTimezone">Timezone</label><input id="sendTimezone" type="text" list="sendTimezones" maxlength="100" placeholder="Timezone" aria-label="Delivery timezone" autocomplete="off" /></div>
                 <datalist id="sendTimezones"></datalist>
               </div>
             </div>
             <p id="sendPeriodHint" class="hint">Monthly emails cover the previous calendar month.</p>
+            <p id="sendPreview" role="status" class="hint"></p>
             <div class="ws-actions-row split">
               <button id="addRecipient" type="button">+ Recipient</button>
               <button id="saveEmail" class="primary" type="button">Save delivery</button>

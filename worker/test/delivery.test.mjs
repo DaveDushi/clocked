@@ -341,3 +341,52 @@ test("weekly cron emails and CSV contain only the completed week across New Year
   await sendScheduledReports(env, new Date("2026-01-12T06:00:00Z"));
   assert.equal(messages.length, 1);
 });
+
+for (const target of [personal, team]) {
+  test(target.kind + " saves fortnightly and twice-monthly schedules, including disabled schedules", async (t) => {
+    const { request } = fixture(t);
+    const fortnight = { ...chosen, sendDay: 5, sendFrequency: "biweekly", sendStartDate: "2028-03-03" };
+    for (const sendStartDate of [undefined, "2028-02-31", "2028-03-04"]) {
+      assert.equal((await request(target, { ...fortnight, sendStartDate })).status, 400);
+    }
+    for (const data of [fortnight, { ...fortnight, sendDay: 0 }, { ...chosen, sendDay: 1, sendFrequency: "semimonthly" }]) {
+      assert.equal((await request(target, data)).status, 200);
+      const saved = await (await request(target)).json();
+      assert.equal(saved.sendFrequency, data.sendFrequency);
+      assert.equal(saved.sendStartDate, data.sendStartDate);
+      assert.equal(saved.sendDay, data.sendDay);
+    }
+  });
+}
+
+test("cron sends complete half-month and fortnight reports in local time only once", async (t) => {
+  const { request, env, sqlite } = fixture(t);
+  const messages = [];
+  Object.assign(env, { MAIL_FROM: "reports@example.test", EMAIL_PROVIDER: "cloudflare", EMAIL: {
+    async send(message) { messages.push(message); return { messageId: "id" }; },
+  } });
+  sqlite.exec(`INSERT INTO sessions (id,user_id,start_utc,end_utc,timezone) VALUES
+    ('leap','solo','2028-02-29T00:00:00.000Z','2028-02-29T01:00:00.000Z','Asia/Tokyo'),
+    ('march','solo','2028-03-01T00:00:00.000Z','2028-03-01T02:00:00.000Z','Asia/Tokyo')`);
+  const settings = { ...chosen, sendDay: 1, sendTime: "08:00", sendTimezone: "Asia/Tokyo", sendFrequency: "semimonthly" };
+  await request(personal, settings);
+  const send = date => sendScheduledReports(env, new Date(date + "T23:00:00Z"));
+  await send("2028-02-28");
+  await send("2028-02-29");
+  await send("2028-02-29");
+  await send("2028-03-15");
+  assert.equal(messages.length, 2);
+  assert.match(messages[0].subject, /2028-02-16 to 2028-02-29/);
+  assert.match(messages[0].text, /Total hours: 1:00/);
+  assert.match(messages[1].subject, /2028-03-01 to 2028-03-15/);
+  assert.match(messages[1].text, /Total hours: 2:00/);
+  await request(personal, { ...settings, sendDay: 5, sendFrequency: "biweekly", sendStartDate: "2028-03-03" });
+  await send("2028-02-17");
+  await send("2028-03-02");
+  await send("2028-03-09");
+  await send("2028-03-16");
+  assert.equal(messages.length, 4);
+  assert.match(messages[2].subject, /2028-02-18 to 2028-03-02/);
+  assert.match(messages[2].text, /Total hours: 3:00/);
+  assert.match(messages[3].subject, /2028-03-03 to 2028-03-16/);
+});
