@@ -107,7 +107,7 @@ private struct SessionDisplay {
     @ViewBuilder var swap: some View {
         if !ended, !capped, let id = context.state.alternateProjectId,
            let name = context.state.alternateProjectName {
-            Button(intent: SwitchProjectIntent(projectId: id, projectName: name)) {
+            Button(intent: SwitchProjectIntent(projectId: id, projectName: name, scope: context.state.scope)) {
                 Text("⇄ " + name).font(.subheadline.bold()).lineLimit(1)
                     .foregroundStyle(Color.clockAmber)
                     .padding(.horizontal, 12).frame(minHeight: 34)

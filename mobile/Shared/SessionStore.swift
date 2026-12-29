@@ -15,13 +15,15 @@ struct ClockAttributes {
         var projectColor: String?
         var alternateProjectId: String?
         var alternateProjectName: String?
+        /// The workspace the projects belong to. Missing on activities drawn by earlier versions.
+        var scope: String?
 
         static func running(_ session: PhoneSession, scope: ProjectScope?) -> Self {
             let project = scope?.selected
             let alternate = scope?.alternate
             return Self(endedAt: nil, current: session, projectName: project?.name,
                         projectColor: project?.color, alternateProjectId: alternate?.id,
-                        alternateProjectName: alternate?.name)
+                        alternateProjectName: alternate?.name, scope: scope?.scope)
         }
     }
 }
@@ -32,6 +34,7 @@ extension ClockAttributes: ActivityAttributes {}
 
 extension Notification.Name {
     static let clockedChanged = Notification.Name("clockedChanged")
+    static let clockedTimesheetChanged = Notification.Name("clockedTimesheetChanged")
 }
 
 enum SessionStore {

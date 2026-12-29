@@ -2,7 +2,8 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p DerivedData
-xcrun --sdk macosx swiftc -D SESSION_TESTS Shared/PhoneSession.swift Shared/Projects.swift Shared/SessionStore.swift App/Hours.swift App/EntryDraft.swift Tests/*.swift -o DerivedData/session-tests
+xcrun --sdk macosx swiftc -D SESSION_TESTS Shared/PhoneSession.swift Shared/Projects.swift Shared/SessionStore.swift App/Hours.swift App/EntryDraft.swift \
+  App/RefreshQueue.swift App/LiveConnection.swift App/ActivityTokens.swift App/LockScreen.swift App/ClockService.swift Tests/*.swift -o DerivedData/session-tests
 DerivedData/session-tests
 xcodegen generate
 xcodebuild -project Clocked.xcodeproj -scheme Clocked -configuration Debug \
