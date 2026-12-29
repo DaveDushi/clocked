@@ -20,10 +20,14 @@ pub fn color(rgb: u32) -> Retained<NSColor> {
 
 pub(super) fn text(label: &str, size: f64, ink: u32) -> Retained<NSAttributedString> {
     let font = NSFont::systemFontOfSize_weight(size.abs(), if size < 0. { 0.3 } else { 0. });
+    with_font(label, &font, ink)
+}
+
+pub(super) fn with_font(label: &str, font: &NSFont, ink: u32) -> Retained<NSAttributedString> {
     unsafe {
         let attrs = NSDictionary::<NSString, AnyObject>::from_slices(
             &[NSFontAttributeName, NSForegroundColorAttributeName],
-            &[&font, &color(ink)],
+            &[font, &color(ink)],
         );
         NSAttributedString::initWithString_attributes(
             NSAttributedString::alloc(),
@@ -49,16 +53,36 @@ pub struct Scene {
 }
 
 impl Scene {
-    pub fn new(card: Card, content: &Content, dark: bool, hover: Option<Hit>) -> Self {
-        let mut s = Self {
+    pub(super) fn blank(dark: bool) -> Self {
+        Self {
             size: NSSize::ZERO,
             buttons: vec![],
             field: None,
-            title: content.title.clone(),
+            title: String::new(),
             marks: vec![],
             p: Palette::new(dark),
-            hover,
-        };
+            hover: None,
+        }
+    }
+
+    pub(super) fn play(&mut self, x: f64, y: f64, ink: u32) {
+        let path = NSBezierPath::bezierPath();
+        path.moveToPoint(NSPoint::new(x, y));
+        path.lineToPoint(NSPoint::new(x + 10., y + 6.));
+        path.lineToPoint(NSPoint::new(x, y + 12.));
+        path.closePath();
+        self.marks.push(Mark::Path(path, ink, false));
+    }
+
+    pub(super) fn at(&mut self, value: Retained<NSAttributedString>, x: f64, y: f64) {
+        self.marks
+            .push(Mark::Label(value, NSPoint::new(x, y), false));
+    }
+
+    pub fn new(card: Card, content: &Content, dark: bool, hover: Option<Hit>) -> Self {
+        let mut s = Self::blank(dark);
+        s.title = content.title.clone();
+        s.hover = hover;
         match &content.rail {
             Some(rail::Content::Open(open)) => s.open(&open.0),
             Some(rail::Content::Pill {
@@ -105,6 +129,10 @@ impl Scene {
         color(self.p.border).setStroke();
         path.setLineWidth(1.5);
         path.stroke();
+        self.draw_marks();
+    }
+
+    pub(super) fn draw_marks(&self) {
         for mark in &self.marks {
             match mark {
                 Mark::Path(path, rgb, stroke) => {
@@ -141,7 +169,7 @@ impl Scene {
         self.buttons.push((hit, area, label.into()));
     }
 
-    fn fill(&mut self, r: NSRect, radius: f64, rgb: u32) {
+    pub(super) fn fill(&mut self, r: NSRect, radius: f64, rgb: u32) {
         self.marks.push(Mark::Path(
             NSBezierPath::bezierPathWithRoundedRect_xRadius_yRadius(r, radius, radius),
             rgb,
@@ -149,7 +177,7 @@ impl Scene {
         ));
     }
 
-    fn dot(&mut self, x: f64, y: f64, d: f64, rgb: u32) {
+    pub(super) fn dot(&mut self, x: f64, y: f64, d: f64, rgb: u32) {
         self.fill(rect(x - d / 2., y - d / 2., d, d), d / 2., rgb);
     }
 
@@ -163,7 +191,7 @@ impl Scene {
         self.marks.push(Mark::Path(path, rgb, true));
     }
 
-    fn label(&mut self, label: &str, r: NSRect, size: f64, ink: u32, center: bool) {
+    pub(super) fn label(&mut self, label: &str, r: NSRect, size: f64, ink: u32, center: bool) {
         let mut value = text(label, size, ink);
         if !label.is_empty() && value.size().width > r.size.width {
             let ends: Vec<_> = label.char_indices().map(|(i, _)| i).collect();

@@ -42,13 +42,7 @@ pub(super) fn notify(title: &str, body: &str) {
     }
 }
 
-fn applescript_escape(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-pub(super) fn show_projects(view: &crate::projects::View) {
-    imp::show_projects(view);
-}
+pub(super) use imp::{clock_image, show_menu};
 
 type SignInResult = Result<crate::signin::SignedIn, String>;
 
@@ -206,37 +200,23 @@ fn menu_quit() {
     with_state(|app| app.quit());
     imp::terminate_app();
 }
-fn menu_set_token() {
-    if let Some(token) = imp::prompt_text("Paste your clocked sync token:") {
-        let token = token.trim().to_string();
-        if !token.is_empty() {
-            with_state(|app| app.set_sync_token(token));
-        }
-    }
-}
-fn menu_toggle_start_at_login(enable: bool) -> bool {
-    with_state(|app| app.set_start_at_login(enable)).unwrap_or(false)
-}
-fn start_at_login_state() -> bool {
-    with_state(|app| app.start_at_login_enabled()).unwrap_or(false)
-}
 
 // ---- objc2 / AppKit implementation -----------------------------------------
 
-pub(super) mod imp {
+mod imp {
     use crate::edge::RailAction;
     use crate::icon::{render_icon_bgra, TrayState};
-    use crate::macos::panel::Edge;
+    use crate::macos::{panel::Edge, popup, settings};
     use std::cell::{Cell, RefCell};
     use std::time::Instant;
 
     use objc2::rc::Retained;
-    use objc2::runtime::{AnyObject, ProtocolObject};
+    use objc2::runtime::AnyObject;
     use objc2::{define_class, msg_send, sel, AnyThread, MainThreadOnly};
     use objc2_app_kit::{
         NSAccessibility, NSApplication, NSApplicationActivationPolicy, NSBitmapImageRep,
-        NSDeviceRGBColorSpace, NSEvent, NSImage, NSMenu, NSMenuDelegate, NSMenuItem, NSStatusBar,
-        NSStatusItem, NSWorkspace,
+        NSDeviceRGBColorSpace, NSEvent, NSEventMask, NSImage, NSMenu, NSMenuItem, NSStatusBar,
+        NSStatusBarButton, NSStatusItem, NSWorkspace,
     };
     use objc2_foundation::{
         MainThreadMarker, NSDistributedNotificationCenter, NSNotification, NSObjectProtocol,
@@ -253,11 +233,7 @@ pub(super) mod imp {
     thread_local! {
         static CONTROLLER: RefCell<Option<Retained<Controller>>> = const { RefCell::new(None) };
         static STATUS_ITEM: RefCell<Option<Retained<NSStatusItem>>> = const { RefCell::new(None) };
-        /// "Working on", whose submenu `show_projects` replaces.
-        static PROJECTS_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
         static EDGE: RefCell<Option<Edge>> = const { RefCell::new(None) };
-        static RAIL_MENU: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
-        static ENABLE: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
     }
 
     define_class!(
@@ -270,12 +246,6 @@ pub(super) mod imp {
 
         unsafe impl NSObjectProtocol for Controller {}
 
-        unsafe impl NSMenuDelegate for Controller {
-            #[unsafe(method(menuNeedsUpdate:))]
-            fn needs_update(&self, _: &NSMenu) {
-                settings_menu();
-            }
-        }
         impl Controller {
             #[unsafe(method(heartbeat:))]
             fn heartbeat(&self, _t: Option<&NSTimer>) {
@@ -305,9 +275,23 @@ pub(super) mod imp {
             fn menu_timesheet(&self, _s: Option<&AnyObject>) {
                 super::menu_open_timesheet();
             }
-            #[unsafe(method(menuWork:))]
-            fn menu_work(&self, _s: Option<&AnyObject>) {
-                super::with_state(|app| app.open_timesheet(true));
+            #[unsafe(method(menuSettings:))]
+            fn open_settings(&self, _: Option<&AnyObject>) {
+                settings::open();
+            }
+            #[unsafe(method(statusClick:))]
+            fn status_click(&self, button: &NSStatusBarButton) {
+                let event = NSApplication::sharedApplication(self.mtm()).currentEvent();
+                if event.as_deref().is_some_and(popup::is_menu_click) {
+                    popup::hide();
+                    show_menu(Some(button));
+                } else {
+                    popup::toggle(button);
+                }
+            }
+            #[unsafe(method(appChanged:))]
+            fn app_changed(&self, _: &NSNotification) {
+                popup::hide();
             }
             #[unsafe(method(menuProject:))]
             fn menu_project(&self, sender: Option<&AnyObject>) {
@@ -321,9 +305,9 @@ pub(super) mod imp {
             fn menu_quit(&self, _s: Option<&AnyObject>) {
                 super::menu_quit();
             }
-            #[unsafe(method(menuSettings:))]
-            fn menu_settings(&self, _s: Option<&AnyObject>) {
-                crate::macos::settings::open();
+            #[unsafe(method(menuWork:))]
+            fn menu_work(&self, _s: Option<&AnyObject>) {
+                super::with_state(|app| app.open_timesheet(true));
             }
             #[unsafe(method(menuSignIn:))]
             fn menu_sign_in(&self, _s: Option<&AnyObject>) {
@@ -332,22 +316,6 @@ pub(super) mod imp {
             #[unsafe(method(signInTick:))]
             fn sign_in_tick(&self, _t: Option<&NSTimer>) {
                 super::take_sign_in_result();
-            }
-            #[unsafe(method(menuSetToken:))]
-            fn menu_set_token(&self, _s: Option<&AnyObject>) {
-                super::menu_set_token();
-            }
-            #[unsafe(method(menuStartAtLogin:))]
-            fn menu_start_at_login(&self, sender: Option<&AnyObject>) {
-                let now_on = super::start_at_login_state();
-                let result = super::menu_toggle_start_at_login(!now_on);
-                if let Some(item) = sender {
-                    // Reflect the resulting state as a checkmark on the item.
-                    let state: isize = if result { 1 } else { 0 };
-                    unsafe {
-                        let _: () = msg_send![item, setState: state];
-                    }
-                }
             }
             #[unsafe(method(edgeTick:))]
             fn edge_tick(&self, _: &NSTimer) {
@@ -367,6 +335,7 @@ pub(super) mod imp {
                         }
                     });
                     show_status(app);
+                    popup::tick(app);
                     app.menu.is_some()
                 });
                 if popup == Some(true) {
@@ -394,7 +363,6 @@ pub(super) mod imp {
                         crate::logln!("side rail settings: {e}");
                     }
                 });
-                settings_menu();
             }
             #[unsafe(method(team:))]
             fn team(&self, item: &NSMenuItem) {
@@ -442,8 +410,13 @@ pub(super) mod imp {
         // The menu-bar icon (drawn by `show_status`) and its menu.
         let status_bar = NSStatusBar::systemStatusBar();
         let status_item = status_bar.statusItemWithLength(VARIABLE_STATUS_ITEM_LENGTH);
-        let menu = build_menu(mtm, &controller);
-        status_item.setMenu(Some(&menu));
+        if let Some(button) = status_item.button(mtm) {
+            unsafe {
+                button.setTarget(Some(&controller));
+                button.setAction(Some(sel!(statusClick:)));
+            }
+            button.sendActionOn(NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown);
+        }
 
         register_observers(&controller);
         schedule_timers(&controller);
@@ -455,17 +428,15 @@ pub(super) mod imp {
         super::with_state(|app| show_status(app));
         let anchor = super::with_state(|app| app.anchor()).flatten();
         EDGE.set(Some(Edge::new(mtm, anchor)));
-        settings_menu();
-
         app.run();
     }
 
-    /// The Clocked icon at menu-bar size, sharp on both normal and Retina screens.
-    pub(crate) fn clock_image<const POINTS: usize>(state: Option<TrayState>) -> Retained<NSImage> {
-        let size = NSSize::new(POINTS as f64, POINTS as f64);
+    /// The Clocked icon as an image that is sharp on both normal and Retina screens.
+    pub(crate) fn clock_image(points: usize, state: Option<TrayState>) -> Retained<NSImage> {
+        let size = NSSize::new(points as f64, points as f64);
         let image = NSImage::initWithSize(NSImage::alloc(), size);
         for scale in [1, 2] {
-            let side = POINTS * scale;
+            let side = points * scale;
             let Some(rep) = (unsafe {
                 NSBitmapImageRep::initWithBitmapDataPlanes_pixelsWide_pixelsHigh_bitsPerSample_samplesPerPixel_hasAlpha_isPlanar_colorSpaceName_bytesPerRow_bitsPerPixel(
                     NSBitmapImageRep::alloc(),
@@ -523,7 +494,7 @@ pub(super) mod imp {
                 return;
             };
             if changed {
-                button.setImage(Some(&clock_image::<18>(Some(state))));
+                button.setImage(Some(&clock_image(18, Some(state))));
             }
             let today =
                 crate::db::today_total_secs(&app.core.conn, chrono::Utc::now()).unwrap_or(0);
@@ -537,68 +508,6 @@ pub(super) mod imp {
         let mtm = MainThreadMarker::new().expect("terminate on the main thread");
         let app = NSApplication::sharedApplication(mtm);
         app.terminate(None);
-    }
-
-    fn settings_menu() {
-        let Some((prefs, theme, enabled)) = super::with_state(|a| {
-            (
-                a.board.rail.prefs,
-                a.theme.clone(),
-                a.board.rail.view.is_some(),
-            )
-        }) else {
-            return;
-        };
-        let Some(ctrl) = CONTROLLER.with_borrow(Clone::clone) else {
-            return;
-        };
-        let mtm = ctrl.mtm();
-        let menu = NSMenu::new(mtm);
-        let add = |parent: &NSMenu, label: &str, tag: isize, checked: bool| {
-            let item = add_item(parent, mtm, &ctrl, label, sel!(railSetting:));
-            item.setTag(tag);
-            item.setState(checked as isize);
-        };
-        add(&menu, "Show side rail", 2, !prefs.hidden);
-        add(&menu, "Show today’s time", 3, prefs.ring);
-        for (title, options, base, index) in [
-            (
-                "Show project name",
-                ["Always", "After switching", "Never"],
-                4,
-                prefs.name as usize,
-            ),
-            (
-                "Colors",
-                ["Match Mac", "Light", "Dark"],
-                7,
-                match theme.as_str() {
-                    "light" => 1,
-                    "dark" => 2,
-                    _ => 0,
-                },
-            ),
-        ] {
-            let sub = NSMenu::new(mtm);
-            for (i, label) in options.iter().enumerate() {
-                add(&sub, label, base + i as isize, i == index);
-            }
-            let item = NSMenuItem::new(mtm);
-            item.setTitle(&NSString::from_str(title));
-            item.setSubmenu(Some(&sub));
-            menu.addItem(&item);
-        }
-        RAIL_MENU.with_borrow(|item| {
-            if let Some(item) = item {
-                item.setHidden(!enabled);
-                item.setSubmenu(Some(&menu));
-            }
-        });
-        ENABLE.with_borrow(|item| {
-            if let Some(item) = item {
-                item.setHidden(enabled);
-            }
-        });
     }
 
     fn popup_menu(action: RailAction) {
@@ -623,93 +532,77 @@ pub(super) mod imp {
             }
             menu
         } else {
-            settings_menu();
-            let Some(menu) = RAIL_MENU.with_borrow(|v| v.as_ref()?.submenu()) else {
-                return;
-            };
-            menu
+            show_menu(None);
+            return;
         };
         menu.popUpMenuPositioningItem_atLocation_inView(None, NSEvent::mouseLocation(), None);
     }
 
-    fn build_menu(mtm: MainThreadMarker, controller: &Retained<Controller>) -> Retained<NSMenu> {
+    pub(crate) fn show_menu(button: Option<&NSStatusBarButton>) {
+        let Some(controller) = CONTROLLER.with_borrow(Clone::clone) else {
+            return;
+        };
+        let Some(menu) = super::with_state(|app| build_menu(&controller, app)) else {
+            return;
+        };
+        let at = button
+            .and_then(popup::anchor)
+            .map_or_else(NSEvent::mouseLocation, |(r, _)| {
+                objc2_foundation::NSPoint::new(r.min().x, r.min().y)
+            });
+        if let Some(b) = button {
+            b.highlight(true);
+        }
+        menu.popUpMenuPositioningItem_atLocation_inView(None, at, None);
+        if let Some(b) = button {
+            b.highlight(false);
+        }
+    }
+
+    fn build_menu(controller: &Controller, app: &super::AppState) -> Retained<NSMenu> {
+        let mtm = controller.mtm();
         let menu = NSMenu::new(mtm);
-        add_item(
-            &menu,
-            mtm,
-            controller,
-            "Pause / Resume tracking",
+        let add = |label, sel| add_item(&menu, mtm, controller, label, sel);
+        let signed_in = app.core.config.is_configured();
+        if !signed_in {
+            add("Sign in…", sel!(menuSignIn:));
+        }
+        add(
+            if app.core.is_clocked_in() {
+                "Pause"
+            } else {
+                "Resume"
+            },
             sel!(menuPause:),
         );
-        add_item(
-            &menu,
-            mtm,
-            controller,
-            "Open timesheet",
-            sel!(menuTimesheet:),
-        );
-        menu.setDelegate(Some(ProtocolObject::from_ref(&**controller)));
-        let enable = add_item(
-            &menu,
-            mtm,
-            controller,
-            "Enable projects",
-            sel!(railSetting:),
-        );
-        enable.setTag(1);
-        ENABLE.set(Some(enable));
-        let side = NSMenuItem::new(mtm);
-        side.setTitle(&NSString::from_str("Side rail"));
-        menu.addItem(&side);
-        RAIL_MENU.set(Some(side));
-        let projects = NSMenuItem::new(mtm);
-        projects.setTitle(&NSString::from_str("Working on"));
-        projects.setHidden(true);
-        menu.addItem(&projects);
-        PROJECTS_ITEM.with(|slot| *slot.borrow_mut() = Some(projects));
-        add_item(&menu, mtm, controller, "Working for...", sel!(menuWork:));
-        add_item(&menu, mtm, controller, "Sync now", sel!(menuSyncNow:));
-        menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add_item(&menu, mtm, controller, "Settings…", sel!(menuSettings:))
-            .setKeyEquivalent(&NSString::from_str(","));
-        add_item(&menu, mtm, controller, "Sign in…", sel!(menuSignIn:));
-        add_item(
-            &menu,
-            mtm,
-            controller,
-            "Use a sync token instead…",
-            sel!(menuSetToken:),
-        );
-        let login = add_item(
-            &menu,
-            mtm,
-            controller,
-            "Start at login",
-            sel!(menuStartAtLogin:),
-        );
-        // Reflect the current launch-at-login state as a checkmark.
-        let state: isize = if super::start_at_login_state() { 1 } else { 0 };
-        unsafe {
-            let _: () = msg_send![&*login, setState: state];
+        if !app.core.config.effective_worker_url().trim().is_empty() {
+            add("Open timesheet", sel!(menuTimesheet:));
+        }
+        add("Settings…", sel!(menuSettings:)).setKeyEquivalent(&NSString::from_str(","));
+        if signed_in {
+            add("Working for…", sel!(menuWork:));
+            add("Sync now", sel!(menuSyncNow:));
+        }
+        if let Some(view) = &app.board.rail.view {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+            let projects = NSMenuItem::new(mtm);
+            projects.setTitle(&NSString::from_str("Working on"));
+            projects.setSubmenu(Some(&project_menu(controller, view)));
+            menu.addItem(&projects);
+            let rail = add("Side rail", sel!(railSetting:));
+            rail.setTag(2);
+            rail.setState((!app.board.rail.prefs.hidden) as isize);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
-        add_item(&menu, mtm, controller, "Quit clocked", sel!(menuQuit:));
+        add("Quit clocked", sel!(menuQuit:));
         menu
     }
 
-    /// List the projects under "Working on", which is hidden while not in use.
-    pub fn show_projects(view: &crate::projects::View) {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let item = PROJECTS_ITEM.with(|slot| slot.borrow().clone());
-        let controller = CONTROLLER.with(|slot| slot.borrow().clone());
-        let (Some(item), Some(controller)) = (item, controller) else {
-            return;
-        };
+    fn project_menu(controller: &Controller, view: &crate::projects::View) -> Retained<NSMenu> {
+        let mtm = controller.mtm();
         let menu = NSMenu::new(mtm);
         let add = |title: &str, id: Option<&str>, on: bool| {
-            let entry = add_item(&menu, mtm, &controller, title, sel!(menuProject:));
+            let entry = add_item(&menu, mtm, controller, title, sel!(menuProject:));
             let id = id.map(NSString::from_str);
             unsafe {
                 let _: () = msg_send![&*entry, setRepresentedObject: id.as_deref()];
@@ -732,18 +625,17 @@ pub(super) mod imp {
         add_item(
             &menu,
             mtm,
-            &controller,
+            controller,
             "Manage projects…",
             sel!(menuTimesheet:),
         );
-        item.setSubmenu(Some(&menu));
-        item.setHidden(!view.in_use());
+        menu
     }
 
     fn add_item(
         menu: &NSMenu,
         mtm: MainThreadMarker,
-        controller: &Retained<Controller>,
+        controller: &Controller,
         title: &str,
         action: objc2::runtime::Sel,
     ) -> Retained<NSMenuItem> {
@@ -766,6 +658,14 @@ pub(super) mod imp {
         // Sleep/wake arrive on NSWorkspace's own notification center.
         let ws = NSWorkspace::sharedWorkspace();
         let wc = ws.notificationCenter();
+        unsafe {
+            wc.addObserver_selector_name_object(
+                target,
+                sel!(appChanged:),
+                Some(objc2_app_kit::NSWorkspaceDidActivateApplicationNotification),
+                None,
+            );
+        }
         for name in [WILL_SLEEP, DID_WAKE] {
             unsafe {
                 wc.addObserver_selector_name_object(
@@ -814,28 +714,5 @@ pub(super) mod imp {
                 }
             }
         }
-    }
-
-    /// Prompt for a single line of text via `osascript`; `None` on cancel/empty.
-    /// Avoids wiring an NSTextField accessory view for a one-off token entry.
-    pub fn prompt_text(prompt: &str) -> Option<String> {
-        let script = format!(
-            "display dialog \"{}\" default answer \"\" buttons {{\"Cancel\", \"Save\"}} default button \"Save\"",
-            super::applescript_escape(prompt),
-        );
-        let out = std::process::Command::new("osascript")
-            .arg("-e")
-            .arg(script)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None; // Cancel → non-zero exit
-        }
-        // osascript prints e.g. "button returned:Save, text returned:TOKEN".
-        // text returned is the trailing field, so take everything after it.
-        let s = String::from_utf8_lossy(&out.stdout);
-        let s = s.trim();
-        let marker = "text returned:";
-        s.find(marker).map(|i| s[i + marker.len()..].to_string())
     }
 }

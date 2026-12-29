@@ -9,6 +9,7 @@
 mod drawing;
 mod hotkey;
 mod panel;
+mod popup;
 mod runloop;
 mod settings;
 
@@ -140,7 +141,6 @@ impl AppState {
                 };
                 self.board.rail.hotkey = self.shortcut.is_some();
             }
-            runloop::show_projects(&view);
             self.board.rail.set_view(enabled.then_some(view.clone()));
             self.shown_projects = Some(view);
         }
@@ -344,16 +344,6 @@ impl AppState {
             .any(|effect| matches!(effect, crate::desktop::Effect::Sync));
         self.apply_effects(effects);
         saved
-    }
-
-    pub(crate) fn set_sync_token(&mut self, token: String) {
-        self.core.config.bearer_token = token;
-        if let Err(e) = self.core.config.save() {
-            crate::logln!("save token error: {e}");
-            return;
-        }
-        self.core.reload();
-        self.start_sync(false);
     }
 
     pub(crate) fn set_start_at_login(&mut self, enable: bool) -> bool {

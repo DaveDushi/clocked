@@ -70,7 +70,7 @@ define_class!(
     #[thread_kind = MainThreadOnly]
     #[name = "ClockedPanel"]
     #[ivars = Cell<bool>]
-    struct Panel;
+    pub(super) struct Panel;
     impl Panel {
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_key(&self) -> bool {
@@ -146,9 +146,7 @@ impl Target {
             msg_send![super(this),initWithFrame:area]
         };
         button.setTransparent(true);
-        button.setBordered(false);
-        button.setRefusesFirstResponder(true);
-        button.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
+        prepare_button(&button);
         button
     }
 }
@@ -245,10 +243,15 @@ define_class!(
     }
 );
 
-fn new_panel(mtm: MainThreadMarker) -> (Retained<Panel>, Retained<Surface>) {
-    let frame = rect(0., 0., 38., 42.);
+pub(super) fn prepare_button(button: &NSButton) {
+    button.setBordered(false);
+    button.setRefusesFirstResponder(true);
+    button.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
+}
+
+pub(super) fn floating_panel(mtm: MainThreadMarker, frame: NSRect, key: bool) -> Retained<Panel> {
     let panel: Retained<Panel> = unsafe {
-        let this = Panel::alloc(mtm).set_ivars(Cell::new(false));
+        let this = Panel::alloc(mtm).set_ivars(Cell::new(key));
         msg_send![
             super(this),
             initWithContentRect: frame,
@@ -271,10 +274,22 @@ fn new_panel(mtm: MainThreadMarker) -> (Retained<Panel>, Retained<Surface>) {
             | NSWindowCollectionBehavior::FullScreenAuxiliary
             | NSWindowCollectionBehavior::IgnoresCycle,
     );
+    panel
+}
+
+fn new_panel(mtm: MainThreadMarker) -> (Retained<Panel>, Retained<Surface>) {
+    let frame = rect(0., 0., 38., 42.);
+    let panel = floating_panel(mtm, frame, false);
     let surface: Retained<Surface> = unsafe {
         let this = Surface::alloc(mtm).set_ivars(SurfaceState::default());
         msg_send![super(this),initWithFrame:frame]
     };
+    track(&surface);
+    panel.setContentView(Some(&surface));
+    (panel, surface)
+}
+
+pub(super) fn track(surface: &NSView) {
     // AppKit excludes CursorUpdate from ActiveAlways. Forward movement instead.
     let options = NSTrackingAreaOptions::ActiveAlways
         | NSTrackingAreaOptions::InVisibleRect
@@ -286,13 +301,23 @@ fn new_panel(mtm: MainThreadMarker) -> (Retained<Panel>, Retained<Surface>) {
             NSTrackingArea::alloc(),
             NSRect::ZERO,
             options,
-            Some(&surface),
+            Some(surface),
             None,
         )
     };
     surface.addTrackingArea(&tracking);
-    panel.setContentView(Some(&surface));
-    (panel, surface)
+}
+
+pub(super) fn dark_mode(panel: &NSPanel, theme: &str) -> bool {
+    match theme {
+        "dark" => true,
+        "light" => false,
+        _ => panel
+            .effectiveAppearance()
+            .name()
+            .to_string()
+            .contains("Dark"),
+    }
 }
 
 fn cards(board: &Board) -> (Option<Card>, Option<Card>) {
@@ -621,16 +646,7 @@ impl Edge {
             }
             return;
         };
-        let dark = match app.theme.as_str() {
-            "dark" => true,
-            "light" => false,
-            _ => self
-                .panel
-                .effectiveAppearance()
-                .name()
-                .to_string()
-                .contains("Dark"),
-        };
+        let dark = dark_mode(&self.panel, &app.theme);
         let content = board.content(card);
         let open = content.rail.as_ref().is_some_and(rail::Content::is_open);
         let changed = self.card != Some(card);

@@ -59,6 +59,7 @@ rusqlite    = { version = "0.32", features = ["bundled"] }
 # — avoids ring/OpenSSL and its C build, so no extra toolchain is needed.
 reqwest          = { version = "0.12", default-features = false, features = ["native-tls"] }
 objc2            = "0.6"
+block2           = "0.6"
 # objc2 crates gate each class behind a same-named feature (enabling a class pulls
 # its superclasses automatically). Enable exactly the classes the run loop uses.
 objc2-foundation = { version = "0.3", features = [

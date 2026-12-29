@@ -445,7 +445,7 @@ impl Window {
             p: Palette::new(dark),
             tab: f.tab.get(),
             connected: f.connected.get(),
-            logo: runloop::imp::clock_image::<24>(None),
+            logo: runloop::clock_image(24, None),
         };
         let page: Retained<Page> = unsafe {
             let this = Page::alloc(self.mtm()).set_ivars(bg);
