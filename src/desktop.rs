@@ -120,6 +120,22 @@ impl DesktopState {
         self.paused
     }
 
+    #[cfg(windows)]
+    pub fn current_activity_label(&self) -> Option<String> {
+        if !self.config.track_projects {
+            return None;
+        }
+        self.activity.current_label()
+    }
+
+    #[cfg(windows)]
+    pub fn session_started_local(&self) -> Option<DateTime<Local>> {
+        crate::db::open_session_start(&self.conn)
+            .ok()
+            .flatten()
+            .map(|dt| dt.with_timezone(&Local))
+    }
+
     #[cfg(any(windows, target_os = "linux"))]
     pub fn status_line(&self) -> String {
         if self.paused {

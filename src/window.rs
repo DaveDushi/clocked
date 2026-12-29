@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use chrono::Utc;
+use chrono::{DateTime, Local, Utc};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, FALSE, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
@@ -29,6 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::desktop::format_duration;
 use crate::events::{map_power, map_session, Action};
+use crate::flyout::{FlyoutAction, FlyoutSnapshot};
+use crate::tray::{TrayIcons, TrayState};
 
 const CLASS_NAME: PCWSTR = w!("ClockedHiddenWindow");
 
@@ -43,6 +45,7 @@ const WM_PROMPT_IDLE_RECLAIM: u32 = WM_APP + 6;
 const WM_SIGN_IN: u32 = WM_APP + 7;
 /// WPARAM: `Box<Result<SignedIn, String>>`.
 const WM_SIGN_IN_DONE: u32 = WM_APP + 8;
+const WM_FLYOUT_ACTION: u32 = WM_APP + 9;
 const TIMER_HEARTBEAT: usize = 1;
 const TIMER_SYNC: usize = 2;
 const TIMER_UPDATE_CHECK: usize = 3;
@@ -75,6 +78,7 @@ struct AppState {
     core: crate::desktop::DesktopState,
     hwnd: HWND,
     nid: NOTIFYICONDATAW,
+    icons: TrayIcons,
     taskbar_created: u32,
     syncing: bool,
     after_hours_dialog_up: bool,
@@ -97,18 +101,77 @@ impl std::ops::DerefMut for AppState {
 }
 
 impl AppState {
-    fn update_tooltip(&mut self) {
-        let secs = crate::db::today_total_secs(&self.core.conn, Utc::now()).unwrap_or(0);
-        let state = if self.core.is_paused() {
-            "paused"
+    fn tray_state(&self) -> TrayState {
+        if self.core.is_paused() {
+            TrayState::Paused
         } else if self.core.is_clocked_in() {
-            "tracking"
+            TrayState::Tracking
         } else {
-            "idle"
+            TrayState::Idle
+        }
+    }
+
+    fn project_breakdown(&self, now: DateTime<Utc>) -> Vec<(String, i64)> {
+        if !self.core.config.track_projects {
+            return Vec::new();
+        }
+        let mut rows = crate::db::today_by_project(&self.core.conn, now).unwrap_or_default();
+        if rows.len() > BREAKDOWN_MAX_ROWS {
+            let other = rows.drain(BREAKDOWN_MAX_ROWS..).map(|(_, secs)| secs).sum();
+            rows.push(("Other".into(), other));
+        }
+        rows
+    }
+
+    fn flyout_snapshot(&self) -> FlyoutSnapshot {
+        let now = Utc::now();
+        let config = &self.core.config;
+        let state = self.tray_state();
+        let subtitle = match state {
+            TrayState::Tracking => {
+                if let Some(label) = self.core.current_activity_label() {
+                    format!("Today · {label}")
+                } else if let Some(started) = self.core.session_started_local() {
+                    format!("Tracking since {}", started.format("%H:%M"))
+                } else {
+                    "Tracking".to_string()
+                }
+            }
+            TrayState::Paused => "Paused · Not logging time".to_string(),
+            TrayState::Idle
+                if config.within_working_hours(now.with_timezone(&Local)) == Some(false) =>
+            {
+                "Idle · Outside working hours".to_string()
+            }
+            TrayState::Idle => "Not tracking".to_string(),
         };
-        let tip = format!("clocked · {state} · {}", format_duration(secs));
+        FlyoutSnapshot {
+            state,
+            today_secs: crate::db::today_total_secs(&self.core.conn, now).unwrap_or(0),
+            target_hours: config.target_hours,
+            subtitle,
+            breakdown: self.project_breakdown(now),
+            configured: config.is_configured(),
+            has_timesheet_url: !config.effective_worker_url().trim().is_empty(),
+            syncing: self.syncing,
+        }
+    }
+
+    fn update_tooltip(&mut self) {
+        let snapshot = self.flyout_snapshot();
+        self.nid.hIcon = self.icons.for_state(snapshot.state);
+        let state = match snapshot.state {
+            TrayState::Tracking => "tracking",
+            TrayState::Paused => "paused",
+            TrayState::Idle => "idle",
+        };
+        let tip = format!(
+            "clocked · {state} · {}",
+            format_duration(snapshot.today_secs)
+        );
         crate::tray::set_tip(&mut self.nid, &tip);
         crate::tray::modify(&self.nid);
+        crate::flyout::update_if_visible(snapshot);
     }
 
     fn do_sync(&mut self) {
@@ -137,6 +200,7 @@ impl AppState {
             return;
         }
         self.syncing = true;
+        crate::flyout::update_if_visible(self.flyout_snapshot());
         crate::sync::spawn(
             self.hwnd.0 as isize,
             WM_SYNC_DONE,
@@ -550,6 +614,16 @@ fn open_url(url: &str) {
     }
 }
 
+/// Exchange the sync token for a one-time login URL off the UI thread.
+/// Fall back to the plain dashboard if the exchange is unavailable.
+fn open_timesheet(config: &crate::config::Config) {
+    let cfg = config.clone();
+    std::thread::spawn(move || {
+        let url = crate::sync::desktop_login_url(&cfg);
+        open_url(url.as_deref().unwrap_or_else(|| cfg.effective_worker_url()));
+    });
+}
+
 /// Sign in through the browser and post the outcome back to the window thread.
 fn sign_in(hwnd: HWND, worker_url: String) {
     let hwnd_raw = hwnd.0 as isize;
@@ -578,19 +652,18 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
         let app = &*ptr;
         let update = app.effective_update_status();
         let now = Utc::now();
-        let (breakdown, contexts, suggestions) = if app.config.track_projects {
+        let (contexts, suggestions) = if app.config.track_projects {
             (
-                crate::db::today_by_project(&app.conn, now).unwrap_or_default(),
                 crate::db::today_by_context(&app.conn, now).unwrap_or_default(),
                 crate::db::suggest_assignments(&app.conn, &app.rules, 3).unwrap_or_default(),
             )
         } else {
-            (Vec::new(), Vec::new(), Vec::new())
+            (Vec::new(), Vec::new())
         };
         (
             app.status_line(),
             app.today_line(),
-            breakdown,
+            app.project_breakdown(now),
             contexts,
             suggestions,
             app.config.effective_worker_url().to_string(),
@@ -615,21 +688,14 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
     if !breakdown.is_empty() || !contexts.is_empty() {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     }
-    if !breakdown.is_empty() {
-        for (project, secs) in breakdown.iter().take(BREAKDOWN_MAX_ROWS) {
-            // Fixed-width feel: "  Coding              1h 20m"
-            let line = to_wide(&format!(
-                "  {:<18}  {}",
-                truncate(project, 18),
-                format_duration(*secs)
-            ));
-            let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(line.as_ptr()));
-        }
-        if breakdown.len() > BREAKDOWN_MAX_ROWS {
-            let other: i64 = breakdown[BREAKDOWN_MAX_ROWS..].iter().map(|(_, s)| s).sum();
-            let line = to_wide(&format!("  {:<18}  {}", "Other", format_duration(other)));
-            let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(line.as_ptr()));
-        }
+    for (project, secs) in &breakdown {
+        // Fixed-width feel: "  Coding              1h 20m"
+        let line = to_wide(&format!(
+            "  {:<18}  {}",
+            truncate(project, 18),
+            format_duration(*secs)
+        ));
+        let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(line.as_ptr()));
     }
     if !contexts.is_empty() {
         // Indent sites under projects so the menu reads as one block.
@@ -715,17 +781,7 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
         }
         IDM_SIGN_IN => sign_in(hwnd, worker_url),
         IDM_SETTINGS => crate::settings::open(hwnd.0 as isize, WM_SETTINGS_SAVED, WM_SIGN_IN),
-        IDM_OPEN_TIMESHEET => {
-            // Open the dashboard already signed in: swap the sync token for a
-            // one-time login URL off the UI thread (network), falling back to
-            // the plain dashboard if that's unavailable. open_url just launches
-            // the default browser, which is safe from a background thread.
-            let cfg = (*ptr).core.config.clone();
-            std::thread::spawn(move || {
-                let url = crate::sync::desktop_login_url(&cfg).unwrap_or(worker_url);
-                open_url(&url);
-            });
-        }
+        IDM_OPEN_TIMESHEET => open_timesheet(&(*ptr).core.config),
         IDM_WORK_TEAM => {
             let cfg = (*ptr).core.config.clone();
             std::thread::spawn(move || {
@@ -864,9 +920,50 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_TRAY => {
-            let low = (lparam.0 as u32) & 0xFFFF;
-            if low == WM_RBUTTONUP || low == WM_CONTEXTMENU || low == WM_LBUTTONUP {
-                show_menu(hwnd, ptr);
+            match (lparam.0 as u32) & 0xFFFF {
+                WM_LBUTTONUP => crate::flyout::toggle(
+                    hwnd,
+                    WM_FLYOUT_ACTION,
+                    crate::tray::icon_rect(hwnd),
+                    (*ptr).flyout_snapshot(),
+                ),
+                WM_MBUTTONUP => {
+                    let effects = (*ptr).core.toggle_pause();
+                    apply_effects(ptr, effects);
+                }
+                WM_RBUTTONUP | WM_CONTEXTMENU => {
+                    crate::flyout::hide();
+                    show_menu(hwnd, ptr);
+                }
+                _ => {}
+            }
+            LRESULT(0)
+        }
+        WM_FLYOUT_ACTION => {
+            match FlyoutAction::from_usize(wparam.0) {
+                Some(FlyoutAction::TogglePause) => {
+                    let effects = (*ptr).core.toggle_pause();
+                    apply_effects(ptr, effects);
+                }
+                Some(FlyoutAction::OpenTimesheet) => {
+                    crate::flyout::hide();
+                    open_timesheet(&(*ptr).core.config);
+                }
+                Some(FlyoutAction::SyncNow) => (*ptr).do_sync_manual(),
+                Some(FlyoutAction::OpenSettings) => {
+                    crate::flyout::hide();
+                    crate::settings::open(hwnd.0 as isize, WM_SETTINGS_SAVED, WM_SIGN_IN);
+                }
+                Some(FlyoutAction::SignIn) => {
+                    crate::flyout::hide();
+                    let url = (*ptr).core.config.effective_worker_url().to_string();
+                    sign_in(hwnd, url);
+                }
+                Some(FlyoutAction::OpenMenu) => {
+                    crate::flyout::hide();
+                    show_menu(hwnd, ptr);
+                }
+                None => {}
             }
             LRESULT(0)
         }
@@ -896,6 +993,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             app.clock_out_blocking("quit");
             crate::tray::remove(&app.nid);
             let _ = WTSUnRegisterSessionNotification(hwnd);
+            crate::flyout::destroy();
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -946,11 +1044,13 @@ pub fn run() -> windows::core::Result<()> {
 
         // Build state and attach it to the window. The window is never shown.
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
-        let nid = crate::tray::build(hwnd, WM_TRAY);
+        let icons = TrayIcons::new();
+        let nid = crate::tray::build(hwnd, WM_TRAY, icons.for_state(TrayState::Idle));
         let ptr = Box::into_raw(Box::new(AppState {
             core: crate::desktop::DesktopState::new(),
             hwnd,
             nid,
+            icons,
             taskbar_created,
             syncing: false,
             after_hours_dialog_up: false,
@@ -959,7 +1059,7 @@ pub fn run() -> windows::core::Result<()> {
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
 
-        // Startup sequence.
+        // Apply the initial tracking state before adding the icon to the tray.
         let effects = (*ptr).core.startup(true);
         apply_effects(ptr, effects);
 

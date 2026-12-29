@@ -36,6 +36,8 @@ mod engine;
 
 // Windows UI layer: hidden Win32 window + message loop, tray, native settings.
 #[cfg(windows)]
+mod flyout;
+#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod tray;

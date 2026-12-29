@@ -164,6 +164,28 @@ impl ActivityTracker {
         }
         seg.started = now;
     }
+
+    /// Friendly label for the currently open focus segment, e.g.
+    /// `"VS Code — clocked"` or `"Chrome — github.com"`.
+    #[cfg(any(windows, test))]
+    pub fn current_label(&self) -> Option<String> {
+        let seg = self.open.as_ref()?;
+        let app = crate::rules::pretty_app_name(&seg.app);
+        if app.is_empty() {
+            return None;
+        }
+        let detail = if !seg.context.is_empty() {
+            Some(seg.context.as_str())
+        } else if !seg.project.is_empty() && !seg.project.eq_ignore_ascii_case(&app) {
+            Some(seg.project.as_str())
+        } else {
+            None
+        };
+        Some(match detail {
+            Some(d) => format!("{app} — {d}"),
+            None => app,
+        })
+    }
 }
 
 #[cfg(test)]
