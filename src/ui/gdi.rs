@@ -393,31 +393,6 @@ impl Canvas {
         });
     }
 
-    /// Chevron centred on (cx, cy): pointing down when `open`, else right.
-    pub fn chevron(&mut self, cx: f32, cy: f32, size: f32, line: f32, open: bool, color: u32) {
-        let reach = (size + line).ceil() as i32 + 1;
-        let bounds = inflate(
-            RECT {
-                left: cx as i32,
-                top: cy as i32,
-                right: cx as i32 + 1,
-                bottom: cy as i32 + 1,
-            },
-            reach,
-        );
-        self.fill_shape(bounds, color, |x, y| {
-            let (along, across) = if open {
-                (y - cy, x - cx)
-            } else {
-                (x - cx, y - cy)
-            };
-            // Mirroring leaves one arm, from (-size/2, size) to the tip at (size/2, 0).
-            let (px, py) = (along + size / 2.0, across.abs() - size);
-            let t = ((px - py) / (2.0 * size)).clamp(0.0, 1.0);
-            (px - t * size).hypot(py + t * size) - line / 2.0
-        });
-    }
-
     /// Alpha-blend a square, straight-alpha BGRA image.
     pub fn draw_bgra(&mut self, left: i32, top: i32, size: i32, image: &[u8]) {
         let (width, height) = (self.width, self.height);

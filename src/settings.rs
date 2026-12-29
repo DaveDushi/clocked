@@ -21,10 +21,10 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, ClientToScreen, CreateRectRgn, CreateSolidBrush, DeleteObject, EndPaint,
-    MonitorFromPoint, MonitorFromRect, MonitorFromWindow, RedrawWindow, ScreenToClient, SetBkColor,
-    SetTextColor, SetWindowRgn, UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT,
-    DT_VCENTER, HBRUSH, HDC, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
-    PAINTSTRUCT, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW,
+    MonitorFromPoint, MonitorFromRect, RedrawWindow, ScreenToClient, SetBkColor, SetTextColor,
+    SetWindowRgn, UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_VCENTER, HBRUSH, HDC,
+    HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+    RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_SETMARGINS, EM_SETSEL, WM_MOUSELEAVE};
@@ -80,7 +80,6 @@ const REPEAT_EVERY_MS: u32 = 70;
 /// While scrolling, a schedule field that slides under the pointer must not
 /// take over the wheel and change its value.
 const WHEEL_GUARD: Duration = Duration::from_millis(600);
-const RESIZE_TIME: Duration = Duration::from_millis(160);
 const SWITCH_TIME: Duration = Duration::from_millis(120);
 
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
@@ -89,9 +88,29 @@ const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 // State
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Tab {
+    #[default]
+    General,
+    Hours,
+    Projects,
+    Account,
+}
+
+impl Tab {
+    const ALL: [Self; 4] = [Self::General, Self::Hours, Self::Projects, Self::Account];
+
+    /// The tab before or after this one, going round.
+    fn next(self, backwards: bool) -> Self {
+        let step = if backwards { Self::ALL.len() - 1 } else { 1 };
+        Self::ALL[(self as usize + step) % Self::ALL.len()]
+    }
+}
+
 /// Something that reacts to the mouse or takes keyboard focus.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Hit {
+    Tab(Tab),
     SignIn,
     /// A native child control, by id.
     Child(i32),
@@ -110,7 +129,6 @@ enum Hit {
     RailName(usize),
     /// Index into [`Theme::ALL`].
     Theme(usize),
-    Advanced,
     Cancel,
     Save,
     Scrollbar,
@@ -128,9 +146,9 @@ const MAX_GOAL_HOURS: f64 = 24.0;
 const MINUTES_PER_DAY: i32 = 24 * 60;
 /// What a personal work time starts from when it is turned back on.
 const DEFAULT_TIMES: [u32; 2] = [9 * 60, 17 * 60];
-const TIME_LABELS: [&str; 2] = ["Personal work start", "Personal work end"];
+const TIME_LABELS: [&str; 2] = ["Work start", "Work end"];
 
-/// The values on the Schedule card that have no native control behind them.
+/// The values that have no native control behind them.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Schedule {
     /// Kept in seconds so that a hand-written value survives an unrelated Save.
@@ -304,7 +322,7 @@ impl Account {
         if token.is_empty() {
             return Self {
                 connected: false,
-                status: "Time stays on this computer until you sign in.",
+                status: "",
                 signing_in: false,
                 token_hint: "Paste a clk_… token from the website".to_string(),
             };
@@ -312,21 +330,11 @@ impl Account {
         let prefix: String = token.chars().take(12).collect();
         Self {
             connected: true,
-            status: "This computer is connected to your account.",
+            status: "",
             signing_in: false,
             token_hint: format!("Saved token: {prefix}… · Leave blank to keep"),
         }
     }
-}
-
-/// A window height change in progress, with the scroll offset that goes with it.
-#[derive(Clone, Copy)]
-struct Resize {
-    start: Instant,
-    from: RECT,
-    to: RECT,
-    scroll_from: i32,
-    scroll_to: i32,
 }
 
 /// Per-window state, owned by `GWLP_USERDATA`. Win32 calls re-enter `wndproc`,
@@ -341,7 +349,7 @@ struct Ctx {
     assets: RefCell<Assets>,
     input_brush: RefCell<Brush>,
 
-    advanced: Cell<bool>,
+    tab: Cell<Tab>,
     layout: RefCell<Layout>,
     client_h: Cell<i32>,
     scroll: Cell<i32>,
@@ -364,13 +372,14 @@ struct Ctx {
     focused_child: Cell<Option<i32>>,
     /// Child to refocus when the window is activated again.
     restore_focus: Cell<Option<HWND>>,
-    resize: Cell<Option<Resize>>,
     switch_anim: Cell<Option<(Hit, Instant)>>,
 
     switches: Cell<Switches>,
     /// Whether Projects were on when the window opened. A sync can change that.
     projects_before: Cell<bool>,
     schedule: Cell<Schedule>,
+    /// A team sets the work hours and days, so the personal ones do nothing.
+    team_hours: Cell<bool>,
     account: RefCell<Account>,
     /// Who is signed in, once known.
     account_info: RefCell<Option<AccountInfo>>,
@@ -386,6 +395,14 @@ impl Ctx {
             client_h: self.client_h.get(),
             scroll: self.scroll.get(),
         }
+    }
+
+    /// Who is signed in, unless that is about to change.
+    fn identity(&self) -> Option<AccountInfo> {
+        let account = self.account.borrow();
+        let info = self.account_info.borrow();
+        info.clone()
+            .filter(|_| account.connected && !account.signing_in)
     }
 
     fn hit(&self, pt: POINT) -> Option<Hit> {
@@ -433,7 +450,7 @@ pub fn open(main_hwnd_raw: isize, saved_msg: u32, sign_in_msg: u32) {
         let dpi = monitor_dpi(monitor).unwrap_or(96);
 
         let dark = is_dark_theme();
-        let layout = Layout::compute(false, dpi);
+        let layout = Layout::compute(Tab::default(), dpi);
         let (w, h) = outer_size(layout.width, layout.height(), dpi);
         let rect = fit_window(
             work,
@@ -452,7 +469,7 @@ pub fn open(main_hwnd_raw: isize, saved_msg: u32, sign_in_msg: u32) {
             dark: Cell::new(dark),
             assets: RefCell::new(Assets::new(dpi)),
             input_brush: RefCell::new(Brush::new(Palette::new(dark).input)),
-            advanced: Cell::new(false),
+            tab: Cell::new(Tab::default()),
             layout: RefCell::new(layout),
             client_h: Cell::new(0),
             scroll: Cell::new(0),
@@ -468,11 +485,11 @@ pub fn open(main_hwnd_raw: isize, saved_msg: u32, sign_in_msg: u32) {
             focus_visible: Cell::new(false),
             focused_child: Cell::new(None),
             restore_focus: Cell::new(None),
-            resize: Cell::new(None),
             switch_anim: Cell::new(None),
             switches: Cell::new(Switches::default()),
             projects_before: Cell::new(false),
             schedule: Cell::new(Schedule::default()),
+            team_hours: Cell::new(false),
             account: RefCell::new(Account::default()),
             account_info: RefCell::new(None),
         }));
@@ -790,9 +807,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_SIZE => {
             if wp.0 as u32 != SIZE_MINIMIZED {
                 ctx.client_h.set(point_from(lp).y);
-                if ctx.resize.get().is_none() {
-                    scroll_to(hwnd, ctx, ctx.scroll.get());
-                }
+                scroll_to(hwnd, ctx, ctx.scroll.get());
                 sync_children(hwnd, ctx);
                 invalidate(hwnd);
             }
@@ -808,7 +823,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETDPISCALEDSIZE => {
             // Ask for our own layout's size instead of a linearly scaled one.
             let dpi = wp.0 as i32;
-            let layout = Layout::compute(ctx.advanced.get(), dpi);
+            let layout = Layout::compute(ctx.tab.get(), dpi);
             let (cx, cy) = outer_size(layout.width, layout.height(), dpi);
             *(lp.0 as *mut SIZE) = SIZE { cx, cy };
             LRESULT(1)
@@ -858,13 +873,12 @@ unsafe fn apply_theme(hwnd: HWND, ctx: &Ctx) {
 }
 
 unsafe fn on_dpi_changed(hwnd: HWND, ctx: &Ctx, dpi: i32, suggested: &RECT) {
-    ctx.resize.set(None);
     ctx.dpi.set(dpi);
     let assets = Assets::new(dpi);
     set_child_fonts(hwnd, &assets);
     ctx.assets.replace(assets);
 
-    let layout = Layout::compute(ctx.advanced.get(), dpi);
+    let layout = Layout::compute(ctx.tab.get(), dpi);
     let (w, mut h) = outer_size(layout.width, layout.height(), dpi);
     if let Some(work) = work_area(MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST)) {
         h = h.min(work.bottom - work.top);
@@ -884,71 +898,33 @@ unsafe fn on_dpi_changed(hwnd: HWND, ctx: &Ctx, dpi: i32, suggested: &RECT) {
     let _ = RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
-/// Rebuild the layout after an Advanced toggle and resize to fit.
-unsafe fn apply_view(hwnd: HWND, ctx: &Ctx, scroll_target: i32) {
-    let layout = Layout::compute(ctx.advanced.get(), ctx.dpi.get());
+unsafe fn show_tab(hwnd: HWND, ctx: &Ctx, tab: Tab) {
+    if ctx.tab.replace(tab) == tab {
+        return;
+    }
+    let layout = Layout::compute(tab, ctx.dpi.get());
     let shown = |hit: Hit| layout.items.iter().any(|item| item.hit == hit);
     let blur = ctx
         .focused_child
         .get()
         .is_some_and(|id| !shown(Hit::Child(id)));
-    if ctx.focus.get().is_some_and(|hit| !shown(hit)) {
-        ctx.focus.set(None);
+    match ctx.focus.get() {
+        Some(Hit::Tab(_)) => ctx.focus.set(Some(Hit::Tab(tab))),
+        Some(hit) if !shown(hit) => ctx.focus.set(None),
+        _ => {}
     }
     ctx.hover.set(None);
-
-    let mut from = RECT::default();
-    let _ = GetWindowRect(hwnd, &mut from);
-    let size = outer_size(layout.width, layout.height(), ctx.dpi.get());
-    let frame_h = size.1 - layout.height();
-    let to = match work_area(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) {
-        // Only the height changes, so leave a window parked off the side alone.
-        Some(work) => RECT {
-            left: from.left,
-            right: from.right,
-            ..fit_window(work, (from.left, from.top), size)
-        },
-        None => from,
-    };
-    let max_scroll = layout.max_scroll(to.bottom - to.top - frame_h);
     ctx.layout.replace(layout);
+    ctx.scroll.set(0);
     if blur {
         let _ = SetFocus(Some(hwnd));
     }
-
-    let resize = Resize {
-        start: Instant::now(),
-        from,
-        to,
-        scroll_from: ctx.scroll.get(),
-        scroll_to: scroll_target.clamp(0, max_scroll),
-    };
-    if animations_enabled() && !IsIconic(hwnd).as_bool() {
-        ctx.resize.set(Some(resize));
-        sync_children(hwnd, ctx);
-        invalidate(hwnd);
-        SetTimer(Some(hwnd), TIMER_ANIMATE, 10, None);
-    } else {
-        ctx.resize.set(None);
-        apply_resize(hwnd, ctx, &resize, 1.0);
-    }
-}
-
-fn lerp(from: i32, to: i32, t: f32) -> i32 {
-    from + ((to - from) as f32 * t).round() as i32
+    sync_children(hwnd, ctx);
+    redraw_now(hwnd);
 }
 
 unsafe fn animate(hwnd: HWND, ctx: &Ctx) {
     let mut running = false;
-    if let Some(resize) = ctx.resize.get() {
-        let t = progress(resize.start, RESIZE_TIME);
-        if t < 1.0 {
-            running = true;
-        } else {
-            ctx.resize.set(None);
-        }
-        apply_resize(hwnd, ctx, &resize, t);
-    }
     if let Some((_, start)) = ctx.switch_anim.get() {
         if progress(start, SWITCH_TIME) < 1.0 {
             running = true;
@@ -960,25 +936,6 @@ unsafe fn animate(hwnd: HWND, ctx: &Ctx) {
     if !running {
         let _ = KillTimer(Some(hwnd), TIMER_ANIMATE);
     }
-}
-
-unsafe fn apply_resize(hwnd: HWND, ctx: &Ctx, resize: &Resize, t: f32) {
-    let (from, to) = (resize.from, resize.to);
-    ctx.scroll
-        .set(lerp(resize.scroll_from, resize.scroll_to, t));
-    let top = lerp(from.top, to.top, t);
-    let _ = SetWindowPos(
-        hwnd,
-        None,
-        to.left,
-        top,
-        to.right - to.left,
-        lerp(from.bottom, to.bottom, t) - top,
-        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-    );
-    // No WM_SIZE arrives when only the scroll offset changed.
-    sync_children(hwnd, ctx);
-    redraw_now(hwnd);
 }
 
 /// Repaint the window and its children together so they never look torn apart.
@@ -1173,19 +1130,7 @@ unsafe fn get_text(parent: HWND, id: i32) -> String {
 /// Save destroy the window, which frees `ctx`.
 unsafe fn activate(hwnd: HWND, ctx: &Ctx, hit: Hit) {
     match hit {
-        Hit::Advanced => {
-            let open = !ctx.advanced.get();
-            ctx.advanced.set(open);
-            // Reveal as much of the new card as fits, keeping the toggle in view.
-            let target = if open {
-                let layout = ctx.layout.borrow();
-                let toggle = layout.items.iter().find(|i| i.hit == Hit::Advanced);
-                toggle.map_or(0, |item| item.rect.top)
-            } else {
-                ctx.scroll.get()
-            };
-            apply_view(hwnd, ctx, target);
-        }
+        Hit::Tab(tab) => show_tab(hwnd, ctx, tab),
         Hit::Day(_)
         | Hit::Autostart
         | Hit::KeepRunning
@@ -1292,8 +1237,11 @@ unsafe fn on_key(hwnd: HWND, ctx: &Ctx, key: u16, lp: LPARAM, child: Option<i32>
     let auto_repeat = lp.0 & (1 << 30) != 0;
     let held = |vk: u16| GetKeyState(vk as i32) < 0;
     if key == VK_TAB.0 {
-        if !held(VK_CONTROL.0) {
-            focus_next(hwnd, ctx, held(VK_SHIFT.0));
+        let backwards = held(VK_SHIFT.0);
+        if held(VK_CONTROL.0) {
+            show_tab(hwnd, ctx, ctx.tab.get().next(backwards));
+        } else {
+            focus_next(hwnd, ctx, backwards);
         }
     } else if key == VK_ESCAPE.0 {
         if ctx.pressed.get().is_some() {
@@ -1320,6 +1268,12 @@ unsafe fn on_key(hwnd: HWND, ctx: &Ctx, key: u16, lp: LPARAM, child: Option<i32>
         if let (Some(hit), false) = (ctx.focus.get(), auto_repeat) {
             activate(hwnd, ctx, hit);
         }
+    } else if let (Some(Hit::Tab(tab)), true) = (
+        ctx.focus.get(),
+        child.is_none() && [VK_LEFT.0, VK_RIGHT.0].contains(&key),
+    ) {
+        ctx.focus_visible.set(true);
+        show_tab(hwnd, ctx, tab.next(key == VK_LEFT.0));
     } else if let (Some(hit @ (Hit::Stepper(_) | Hit::Time(_))), None) = (ctx.focus.get(), child) {
         return on_schedule_key(hwnd, ctx, hit, key);
     } else {
@@ -1331,7 +1285,10 @@ unsafe fn on_key(hwnd: HWND, ctx: &Ctx, key: u16, lp: LPARAM, child: Option<i32>
 unsafe fn focus_next(hwnd: HWND, ctx: &Ctx, backwards: bool) {
     let stops: Vec<Hit> = {
         let layout = ctx.layout.borrow();
-        layout.items.iter().map(|item| item.hit).collect()
+        let hits = layout.items.iter().map(|item| item.hit);
+        // The arrow keys go to the other tabs.
+        hits.filter(|hit| !matches!(hit, Hit::Tab(tab) if *tab != ctx.tab.get()))
+            .collect()
     };
     let current = ctx.focused_child.get().map(Hit::Child).or(ctx.focus.get());
     let current = current.and_then(|hit| stops.iter().position(|stop| *stop == hit));
@@ -1435,7 +1392,7 @@ impl Drop for Brush {
 /// Fonts and logo for one DPI.
 struct Assets {
     title: HFONT,
-    /// Card headings and buttons.
+    /// Buttons and the open tab.
     strong: HFONT,
     body: HFONT,
     small: HFONT,
@@ -1475,21 +1432,17 @@ impl Drop for Assets {
 // ---------------------------------------------------------------------------
 
 // Logical (96 DPI) metrics.
-const WIDTH: i32 = 520;
+const WIDTH: i32 = 420;
 const PAD: i32 = 20;
-const CARD_PAD: i32 = 16;
-const CARD_GAP: i32 = 10;
-const HEADER_H: i32 = 58;
+const INNER_W: i32 = WIDTH - 2 * PAD;
+const TITLE_H: i32 = 54;
+const TAB_H: i32 = 34;
+const HEADER_H: i32 = TITLE_H + TAB_H;
+/// The same for every tab, so the window does not change size.
+const CONTENT_H: i32 = 196;
 const FOOTER_H: i32 = 60;
-/// Left edge and width of the controls inside a card.
-const INNER: i32 = PAD + CARD_PAD;
-const INNER_W: i32 = WIDTH - 2 * INNER;
-const COLUMN_GAP: i32 = 16;
-const COLUMN_W: i32 = (INNER_W - COLUMN_GAP) / 2;
-const COLUMN_2: i32 = INNER + COLUMN_W + COLUMN_GAP;
+const ROW_H: i32 = 46;
 const FIELD_H: i32 = 32;
-/// Distance from the top of a label to the top of the field under it.
-const LABEL_H: i32 = 20;
 const STEP_W: i32 = 34;
 
 /// Which band of the window an item belongs to. Header and footer are pinned;
@@ -1506,9 +1459,9 @@ enum Kind {
     Primary,
     Secondary,
     Day,
-    /// A labelled row with a toggle switch and an optional second line.
+    Tab,
+    /// A labelled row with a toggle switch and perhaps its shortcut.
     Switch(&'static str),
-    Disclosure,
     /// A number with − and + buttons at its right end.
     Stepper,
     /// A time that opens the clock-face picker.
@@ -1552,11 +1505,10 @@ fn step_buttons(frame: RECT, dpi: i32) -> [RECT; 2] {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TextStyle {
-    Heading,
     Body,
-    Label,
+    /// Between two fields.
+    Centred,
     Hint,
-    HintRight,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1564,6 +1516,7 @@ enum Caption {
     Fixed(&'static str),
     AccountStatus,
     TokenHint,
+    TeamHours,
 }
 
 /// How far the content is scrolled and how tall the window currently is.
@@ -1583,14 +1536,13 @@ struct Layout {
     footer: i32,
     /// In Tab order.
     items: Vec<Item>,
-    cards: Vec<RECT>,
     dividers: Vec<RECT>,
     texts: Vec<(Caption, TextStyle, RECT)>,
     account_pill: Option<RECT>,
 }
 
 impl Layout {
-    fn compute(advanced: bool, dpi: i32) -> Self {
+    fn compute(tab: Tab, dpi: i32) -> Self {
         let mut l = Self {
             dpi,
             width: scale(WIDTH, dpi),
@@ -1598,7 +1550,24 @@ impl Layout {
             footer: scale(FOOTER_H, dpi),
             ..Default::default()
         };
-        l.content = scale(l.body(advanced), dpi);
+        l.content = scale(CONTENT_H, dpi);
+        let mut left = PAD - 10;
+        for (tab, label, width) in [
+            (Tab::General, "General", 72),
+            (Tab::Hours, "Hours", 64),
+            (Tab::Projects, "Projects", 76),
+            (Tab::Account, "Account", 76),
+        ] {
+            let rect = l.rect(left, TITLE_H, width, TAB_H);
+            l.item(Zone::Header, Hit::Tab(tab), Kind::Tab, label, rect);
+            left += width;
+        }
+        match tab {
+            Tab::General => l.general(),
+            Tab::Hours => l.hours(),
+            Tab::Projects => l.projects(),
+            Tab::Account => l.account(),
+        }
         for (hit, kind, label, left) in [
             (Hit::Cancel, Kind::Secondary, "Cancel", WIDTH - PAD - 200),
             (Hit::Save, Kind::Primary, "Save", WIDTH - PAD - 96),
@@ -1629,230 +1598,119 @@ impl Layout {
         });
     }
 
-    fn card(&mut self, top: i32, bottom: i32) {
-        let rect = self.rect(PAD, top, WIDTH - 2 * PAD, bottom - top);
-        self.cards.push(rect);
-    }
-
     fn text(&mut self, caption: Caption, style: TextStyle, left: i32, top: i32, width: i32) {
         // Taller than the 16 px line so centring never clips descenders.
         let rect = self.rect(left, top - 2, width, 20);
         self.texts.push((caption, style, rect));
     }
 
-    fn heading(&mut self, label: &'static str, top: i32) {
-        self.text(
-            Caption::Fixed(label),
-            TextStyle::Heading,
-            INNER,
-            top,
-            INNER_W,
-        );
+    /// The name of a row, at its left end.
+    fn label(&mut self, label: &'static str, top: i32) {
+        let caption = Caption::Fixed(label);
+        self.text(caption, TextStyle::Body, PAD, top + 15, INNER_W);
     }
 
-    /// A native edit in a painted frame.
-    fn field(&mut self, id: i32, left: i32, top: i32, width: i32) {
-        let rect = self.rect(left, top, width, FIELD_H);
-        self.item(Zone::Content, Hit::Child(id), Kind::Field, "", rect);
+    /// Something to fill in, `right` from the right end of its row.
+    fn field(&mut self, hit: Hit, kind: Kind, right: i32, top: i32, width: i32) {
+        let left = PAD + INNER_W - right - width;
+        let rect = self.rect(left, top + (ROW_H - FIELD_H) / 2, width, FIELD_H);
+        self.item(Zone::Content, hit, kind, "", rect);
     }
 
-    /// A stepper or time field in one of the two columns, under its label.
-    fn schedule_field(&mut self, hit: Hit, kind: Kind, label: &'static str, x: i32, y: i32) {
-        self.text(Caption::Fixed(label), TextStyle::Label, x, y, COLUMN_W);
-        let rect = self.rect(x, y + LABEL_H, COLUMN_W, FIELD_H);
-        self.item(Zone::Content, hit, kind, label, rect);
+    fn switch(&mut self, hit: Hit, label: &'static str, shortcut: &'static str, top: i32) {
+        let rect = self.rect(PAD, top, INNER_W, ROW_H);
+        self.item(Zone::Content, hit, Kind::Switch(shortcut), label, rect);
     }
 
-    fn button(&mut self, hit: Hit, label: &'static str, left: i32, top: i32, width: i32) {
-        let rect = self.rect(left, top, width, FIELD_H);
-        self.item(Zone::Content, hit, Kind::Secondary, label, rect);
-    }
-
-    /// A full-width switch row. Returns the y below it.
-    fn switch(&mut self, hit: Hit, label: &'static str, note: &'static str, top: i32) -> i32 {
-        let height = if note.is_empty() { 38 } else { 48 };
-        let rect = self.rect(INNER, top, INNER_W, height);
-        self.item(Zone::Content, hit, Kind::Switch(note), label, rect);
-        top + height
-    }
-
-    /// A row of choices of which one is on. Returns the y below it.
+    /// Choices of which one is on.
     fn choices(
         &mut self,
         label: &'static str,
         options: [(&'static str, i32); 3],
         hit: fn(usize) -> Hit,
         top: i32,
-    ) -> i32 {
+    ) {
+        self.label(label, top);
         let gap = 6;
         let taken: i32 = options.iter().map(|(_, width)| width + gap).sum();
-        let mut left = INNER + INNER_W - taken + gap;
-        self.text(
-            Caption::Fixed(label),
-            TextStyle::Body,
-            INNER,
-            top + 16,
-            INNER_W - taken,
-        );
+        let mut left = PAD + INNER_W - taken + gap;
         for (i, (option, width)) in options.into_iter().enumerate() {
-            let rect = self.rect(left, top + 9, width, 30);
+            let rect = self.rect(left, top + 8, width, 30);
             self.item(Zone::Content, hit(i), Kind::Day, option, rect);
             left += width + gap;
         }
-        top + 49
     }
 
-    fn divider(&mut self, top: i32) {
-        let line = self.rect(INNER, top, INNER_W, 0);
-        self.dividers.push(RECT {
-            bottom: line.top + scale(1, self.dpi),
-            ..line
-        });
+    /// The tops of `count` rows, with lines between them.
+    fn rows<const N: usize>(&mut self) -> [i32; N] {
+        let tops = std::array::from_fn(|i| 4 + i as i32 * ROW_H);
+        for top in &tops[1..] {
+            let line = self.rect(PAD, *top, INNER_W, 0);
+            self.dividers.push(RECT {
+                bottom: line.top + scale(1, self.dpi),
+                ..line
+            });
+        }
+        tops
     }
 
-    /// Lay out the scrolling content. Returns its logical height.
-    fn body(&mut self, advanced: bool) -> i32 {
-        // Account
-        self.card(0, 66);
-        self.account_pill = Some(self.rect(INNER, 12, INNER_W, 22));
-        self.text(
-            Caption::AccountStatus,
-            TextStyle::Hint,
-            INNER,
-            40,
-            INNER_W - 130,
-        );
-        self.button(Hit::SignIn, "", INNER + INNER_W - 114, 17, 114);
+    fn general(&mut self) {
+        let [login, running, idle, colors] = self.rows();
+        self.switch(Hit::Autostart, "Start at login", "", login);
+        self.switch(Hit::KeepRunning, "Keep running", "", running);
+        self.label("Idle after", idle);
+        let timeout = Hit::Stepper(Amount::IdleTimeout);
+        self.field(timeout, Kind::Stepper, 0, idle, 150);
+        let themes = [("Windows", 82), ("Light", 62), ("Dark", 62)];
+        self.choices("Colors", themes, Hit::Theme, colors);
+    }
 
-        // Schedule
-        let top = 66 + CARD_GAP;
-        self.heading("Schedule", top + 14);
-        let mut y = top + 40;
-        for (amount, label, x) in [
-            (Amount::IdleTimeout, "Idle timeout", INNER),
-            (Amount::DailyGoal, "Daily goal", COLUMN_2),
-        ] {
-            self.schedule_field(Hit::Stepper(amount), Kind::Stepper, label, x, y);
-        }
-        y += LABEL_H + FIELD_H + 12;
-        for (i, x) in [INNER, COLUMN_2].into_iter().enumerate() {
-            self.schedule_field(Hit::Time(i), Kind::Time, TIME_LABELS[i], x, y);
-        }
-        y += LABEL_H + FIELD_H + 14;
-        self.text(
-            Caption::Fixed("Personal days · team hours override after sync"),
-            TextStyle::Label,
-            INNER,
-            y,
-            INNER_W,
-        );
-        y += LABEL_H + 2;
+    fn hours(&mut self) {
+        let [goal, hours, days] = self.rows();
+        self.label("Daily goal", goal);
+        self.field(Hit::Stepper(Amount::DailyGoal), Kind::Stepper, 0, goal, 150);
+        self.label("Work hours", hours);
+        let (width, between) = (116, 26);
+        self.field(Hit::Time(0), Kind::Time, width + between, hours, width);
+        let left = PAD + INNER_W - width - between;
+        let to = Caption::Fixed("to");
+        self.text(to, TextStyle::Centred, left, hours + 15, between);
+        self.field(Hit::Time(1), Kind::Time, 0, hours, width);
+        self.label("Work days", days);
+        let hint = PAD + 90;
+        let width = INNER_W - 90;
+        self.text(Caption::TeamHours, TextStyle::Hint, hint, days + 15, width);
         let gap = 6;
         for (i, day) in DAYS.into_iter().enumerate() {
-            let edge = |i: i32| INNER + i * (INNER_W + gap) / DAYS.len() as i32;
+            let edge = |i: i32| PAD + i * (INNER_W + gap) / DAYS.len() as i32;
             let left = edge(i as i32);
-            let rect = self.rect(left, y, edge(i as i32 + 1) - gap - left, 30);
+            let width = edge(i as i32 + 1) - gap - left;
+            let rect = self.rect(left, days + 42, width, 30);
             self.item(Zone::Content, Hit::Day(i), Kind::Day, day, rect);
         }
-        y += 30 + CARD_PAD;
-        self.card(top, y);
+    }
 
-        // Behavior
-        let top = y + CARD_GAP;
-        self.heading("Behavior", top + 14);
-        y = self.switch(
-            Hit::Autostart,
-            "Start clocked automatically at login",
-            "",
-            top + 34,
-        );
-        self.divider(y);
-        y = self.switch(
-            Hit::KeepRunning,
-            "Keep clocked running",
-            "Relaunch on unlock too",
-            y + 1,
-        );
-        self.divider(y);
-        y = self.choices(
-            "Colors",
-            [("Match Windows", 116), ("Light", 70), ("Dark", 70)],
-            Hit::Theme,
-            y,
-        );
-        self.card(top, y);
+    fn projects(&mut self) {
+        let [projects, rail, ring, name] = self.rows();
+        self.switch(Hit::Projects, "Projects", "", projects);
+        self.switch(Hit::Rail, "Side rail", "Ctrl+Alt+P", rail);
+        self.switch(Hit::RailRing, "Today's time on rail", "", ring);
+        let names = [("Always", 74), ("On switch", 90), ("Never", 66)];
+        self.choices("Project name", names, Hit::RailName, name);
+    }
 
-        // Projects
-        let top = y + CARD_GAP;
-        y = self.switch(
-            Hit::Projects,
-            "Enable projects",
-            "Pick what you are working on at the edge of the screen",
-            top + 6,
-        );
-        self.divider(y);
-        y = self.switch(
-            Hit::Rail,
-            "Show the side rail",
-            "Ctrl+Alt+P opens it even when it is hidden",
-            y + 1,
-        );
-        self.divider(y);
-        y = self.switch(
-            Hit::RailRing,
-            "Show today's time on the rail (hours in a ring of minutes)",
-            "",
-            y + 1,
-        );
-        self.divider(y);
-        y = self.choices(
-            "Show project name",
-            [("Always", 78), ("After switching", 116), ("Never", 70)],
-            Hit::RailName,
-            y,
-        );
-        self.card(top, y);
-
-        // Advanced
-        y += 6;
-        let rect = self.rect(PAD, y, 170, 32);
-        self.item(Zone::Content, Hit::Advanced, Kind::Disclosure, "", rect);
-        y += 32 + 6;
-        if !advanced {
-            return y;
-        }
-        let top = y;
-        y += 14;
-        self.text(
-            Caption::Fixed("Worker URL"),
-            TextStyle::Label,
-            INNER,
-            y,
-            120,
-        );
-        self.text(
-            Caption::Fixed("Defaults to clocked.easytomanage.com"),
-            TextStyle::HintRight,
-            INNER + 120,
-            y,
-            INNER_W - 120,
-        );
-        self.field(ID_WORKER_URL, INNER, y + LABEL_H, INNER_W);
-        y += LABEL_H + FIELD_H + 12;
-        self.text(Caption::Fixed("Sync token"), TextStyle::Label, INNER, y, 90);
-        self.text(
-            Caption::Fixed("Only if you can't sign in"),
-            TextStyle::HintRight,
-            INNER + 90,
-            y,
-            INNER_W - 90,
-        );
-        self.field(ID_TOKEN, INNER, y + LABEL_H, INNER_W);
-        y += LABEL_H + FIELD_H + 6;
-        self.text(Caption::TokenHint, TextStyle::Hint, INNER, y, INNER_W);
-        y += 16 + 14;
-        self.card(top, y);
-        y + 10
+    fn account(&mut self) {
+        let [who, server, token] = self.rows();
+        self.account_pill = Some(self.rect(PAD, who + 3, INNER_W, 22));
+        let status = Caption::AccountStatus;
+        self.text(status, TextStyle::Hint, PAD, who + 27, INNER_W - 126);
+        self.field(Hit::SignIn, Kind::Secondary, 0, who, 114);
+        self.label("Server", server);
+        self.field(Hit::Child(ID_WORKER_URL), Kind::Field, 0, server, 290);
+        self.label("Sync token", token);
+        self.field(Hit::Child(ID_TOKEN), Kind::Field, 0, token, 290);
+        let hint = Caption::TokenHint;
+        self.text(hint, TextStyle::Hint, PAD + 90, token + 46, 290);
     }
 
     /// Client height that shows everything without scrolling.
@@ -1917,7 +1775,7 @@ impl Layout {
         }
         let (top, bottom) = self.content_band(vp);
         let lowest = item.rect.bottom + margin - (bottom - top);
-        let highest = item.rect.top - LABEL_H * self.dpi / 96 - margin;
+        let highest = item.rect.top - margin;
         vp.scroll.max(lowest).min(highest.max(0))
     }
 
@@ -1970,21 +1828,14 @@ fn paint(ctx: &Ctx, canvas: &mut Canvas) {
     let line = ctx.px(1);
 
     canvas.clear(palette.window);
-    for card in &layout.cards {
-        let radius = ctx.px(8) as f32;
-        canvas.framed(
-            offset(*card, dy),
-            radius,
-            line,
-            palette.border,
-            palette.card,
-        );
-    }
     for divider in &layout.dividers {
         canvas.fill_rect(offset(*divider, dy), palette.border);
     }
     if let Some(pill) = layout.account_pill {
-        paint_account_pill(ctx, canvas, &palette, offset(pill, dy));
+        // In the middle of the row when nothing is known to write below it.
+        let alone = ctx.account.borrow().status.is_empty() && ctx.identity().is_none();
+        let down = if alone { ctx.px(9) } else { 0 };
+        paint_account_pill(ctx, canvas, &palette, offset(pill, dy + down));
     }
     for (caption, style, rect) in &layout.texts {
         paint_text(ctx, canvas, &palette, *caption, *style, offset(*rect, dy));
@@ -2005,16 +1856,13 @@ fn paint(ctx: &Ctx, canvas: &mut Canvas) {
     canvas.fill_rect(band(0, top), palette.window);
     canvas.fill_rect(band(bottom, vp.client_h), palette.window);
     canvas.fill_rect(band(bottom, bottom + line), palette.border);
-    if vp.scroll > 0 {
-        canvas.fill_rect(band(top - line, top), palette.border);
-    }
-    paint_header(ctx, canvas, &palette, &layout);
+    canvas.fill_rect(band(top - line, top), palette.border);
+    paint_title(ctx, canvas, &palette, &layout);
     for item in of_zone(Zone::Header).chain(of_zone(Zone::Footer)) {
         paint_item(ctx, canvas, &palette, item, layout.client_rect(item, vp));
     }
 
-    // While the window is still growing the content only overflows briefly.
-    if let (Some(thumb), None) = (layout.scroll_thumb(vp), ctx.resize.get()) {
+    if let Some(thumb) = layout.scroll_thumb(vp) {
         let active = [ctx.hover.get(), ctx.pressed.get()].contains(&Some(Hit::Scrollbar));
         let inset = if active { ctx.px(1) } else { ctx.px(2) };
         let thumb = RECT {
@@ -2028,16 +1876,16 @@ fn paint(ctx: &Ctx, canvas: &mut Canvas) {
     }
 }
 
-fn paint_header(ctx: &Ctx, canvas: &mut Canvas, palette: &Palette, layout: &Layout) {
+fn paint_title(ctx: &Ctx, canvas: &mut Canvas, palette: &Palette, layout: &Layout) {
     let assets = ctx.assets.borrow();
     let logo = ctx.px(LOGO);
     let left = ctx.px(PAD);
-    canvas.draw_bgra(left, (layout.header - logo) / 2, logo, &assets.logo);
+    canvas.draw_bgra(left, (ctx.px(TITLE_H) - logo) / 2, logo, &assets.logo);
     let title = RECT {
         left: left + logo + ctx.px(10),
         top: 0,
         right: layout.width,
-        bottom: layout.header - ctx.px(2),
+        bottom: ctx.px(TITLE_H - 2),
     };
     canvas.text(
         "Settings",
@@ -2087,25 +1935,22 @@ fn paint_text(
     style: TextStyle,
     rect: RECT,
 ) {
-    let account = ctx.account.borrow();
-    if let (Caption::AccountStatus, true, false) = (caption, account.connected, account.signing_in)
-    {
-        if let Some(info) = &*ctx.account_info.borrow() {
-            return paint_identity(ctx, canvas, palette, info, rect);
-        }
+    if let (Caption::AccountStatus, Some(info)) = (caption, ctx.identity()) {
+        return paint_identity(ctx, canvas, palette, &info, rect);
     }
+    let account = ctx.account.borrow();
     let text = match caption {
         Caption::Fixed(text) => text,
         Caption::AccountStatus => account.status,
         Caption::TokenHint => &account.token_hint,
+        Caption::TeamHours if ctx.team_hours.get() => "Your team sets hours and days",
+        Caption::TeamHours => "",
     };
     let assets = ctx.assets.borrow();
     let (font, color, align) = match style {
-        TextStyle::Heading => (assets.strong, palette.text, DT_LEFT),
         TextStyle::Body => (assets.body, palette.text, DT_LEFT),
-        TextStyle::Label => (assets.small, palette.text, DT_LEFT),
+        TextStyle::Centred => (assets.body, palette.text, DT_CENTER),
         TextStyle::Hint => (assets.small, palette.text_dim, DT_LEFT),
-        TextStyle::HintRight => (assets.small, palette.text_dim, DT_RIGHT),
     };
     canvas.text(
         text,
@@ -2327,60 +2172,40 @@ fn paint_item(ctx: &Ctx, canvas: &mut Canvas, palette: &Palette, item: &Item, re
             };
             canvas.text(item.label, centred, assets.pill, text, centre);
         }
-        Kind::Switch(note) => {
+        Kind::Switch(shortcut) => {
             let switch = switch_rect(ctx, rect);
             let text_rect = RECT {
                 right: switch.left - ctx.px(12),
                 ..centred
             };
             let left = DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
-            if note.is_empty() {
-                canvas.text(item.label, text_rect, assets.body, palette.text, left);
-            } else {
-                let split = rect.top + ctx.px(25);
-                let label = RECT {
-                    top: rect.top + ctx.px(5),
-                    bottom: split + ctx.px(2),
-                    ..text_rect
-                };
-                let below = RECT {
-                    top: split - ctx.px(2),
-                    bottom: split + ctx.px(18),
-                    ..text_rect
-                };
-                canvas.text(item.label, label, assets.body, palette.text, left);
-                canvas.text(note, below, assets.small, palette.text_dim, left);
-            }
+            canvas.text(item.label, text_rect, assets.body, palette.text, left);
+            let name = text_width(canvas.dc, assets.body, item.label);
+            let shortcut_rect = RECT {
+                left: text_rect.left + name + ctx.px(10),
+                ..text_rect
+            };
+            let dim = palette.text_dim;
+            canvas.text(shortcut, shortcut_rect, assets.small, dim, left);
             paint_switch(ctx, canvas, palette, item.hit, switch, on, lit);
         }
-        Kind::Disclosure => {
-            let open = ctx.advanced.get();
-            let color = if lit { palette.text } else { palette.text_dim };
-            let unit = ctx.dpi.get() as f32 / 96.0;
-            canvas.chevron(
-                rect.left as f32 + 11.0 * unit,
-                (rect.top + rect.bottom) as f32 / 2.0,
-                3.5 * unit,
-                1.5 * unit,
-                open,
-                color,
-            );
-            let label = if open {
-                "Hide advanced"
-            } else {
-                "Advanced settings"
+        Kind::Tab => {
+            let open = item.hit == Hit::Tab(ctx.tab.get());
+            let (font, color) = match (open, lit) {
+                (true, _) => (assets.strong, palette.text),
+                (false, true) => (assets.body, palette.text),
+                (false, false) => (assets.body, palette.text_dim),
             };
-            let label_rect = RECT {
-                left: rect.left + ctx.px(24),
-                ..centred
-            };
-            canvas.text(
-                label,
-                label_rect,
-                assets.strong,
-                color,
-                DT_LEFT | DT_VCENTER,
-            );
+            canvas.text(item.label, centred, font, color, centre);
+            if open {
+                let underline = RECT {
+                    left: rect.left + ctx.px(8),
+                    top: rect.bottom - ctx.px(2),
+                    right: rect.right - ctx.px(8),
+                    bottom: rect.bottom,
+                };
+                canvas.fill_rect(underline, AMBER);
+            }
         }
         Kind::Stepper | Kind::Time => {
             return paint_schedule_field(ctx, canvas, palette, item, rect);
@@ -2521,6 +2346,8 @@ unsafe fn populate(hwnd: HWND, ctx: &Ctx) {
     // The token box stays empty so the saved token is never shown and Save keeps it.
     show_account(hwnd, ctx, &c);
     ctx.schedule.set(Schedule::from_config(&c));
+    let team = crate::db::open().map(|conn| crate::working_hours::cached(&conn, &c));
+    ctx.team_hours.set(matches!(team, Ok(Some(_))));
     let projects = projects_enabled();
     ctx.projects_before.set(projects);
     let rail = rail_prefs();
@@ -2636,9 +2463,6 @@ unsafe fn save_and_close(hwnd: HWND, ctx: &Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Advanced settings closed and open.
-    const VIEWS: [bool; 2] = [false, true];
 
     fn unscrolled(layout: &Layout) -> Viewport {
         Viewport {
@@ -2795,9 +2619,12 @@ mod tests {
     #[test]
     fn stepper_buttons_are_hit_inside_the_field() {
         for dpi in [96, 120, 144, 192] {
-            let layout = Layout::compute(false, dpi);
-            let vp = unscrolled(&layout);
-            for amount in [Amount::IdleTimeout, Amount::DailyGoal] {
+            for (tab, amount) in [
+                (Tab::General, Amount::IdleTimeout),
+                (Tab::Hours, Amount::DailyGoal),
+            ] {
+                let layout = Layout::compute(tab, dpi);
+                let vp = unscrolled(&layout);
                 let item = find(&layout, Hit::Stepper(amount)).unwrap();
                 let frame = layout.client_rect(item, vp);
                 let [minus, plus] = step_buttons(frame, dpi);
@@ -2813,49 +2640,33 @@ mod tests {
     }
 
     #[test]
-    fn heights_follow_the_view() {
-        let height = |advanced| Layout::compute(advanced, 96).height();
-        assert!(height(false) + 100 < height(true));
-        // A 1080p screen at 100% shows everything without scrolling.
-        assert!(height(true) <= 1050, "{}", height(true));
-    }
-
-    #[test]
     fn heights_scale_with_dpi() {
-        for advanced in VIEWS {
-            let base = Layout::compute(advanced, 96).height();
+        for tab in Tab::ALL {
+            let base = Layout::compute(tab, 96).height();
             for dpi in [120, 144, 192] {
-                let scaled = Layout::compute(advanced, dpi).height();
-                assert!(
-                    (scaled - base * dpi / 96).abs() <= 2,
-                    "advanced {advanced} at {dpi}"
-                );
+                let scaled = Layout::compute(tab, dpi).height();
+                assert!((scaled - base * dpi / 96).abs() <= 2, "{tab:?} at {dpi}");
             }
         }
     }
 
     #[test]
-    fn content_ends_just_below_its_last_card() {
-        for advanced in VIEWS {
-            let layout = Layout::compute(advanced, 96);
-            let last_card = layout.cards.iter().map(|r| r.bottom).max().unwrap();
-            let last_item = layout
-                .items
-                .iter()
-                .filter(|item| item.zone == Zone::Content)
-                .map(|item| item.rect.bottom)
-                .max()
-                .unwrap();
-            let gap = layout.content - last_card.max(last_item);
-            assert!((0..=16).contains(&gap), "advanced {advanced}: {gap}");
+    fn every_tab_fits_the_content() {
+        for tab in Tab::ALL {
+            let layout = Layout::compute(tab, 96);
+            let items = layout.items.iter().filter(|i| i.zone == Zone::Content);
+            let texts = layout.texts.iter().map(|(_, _, rect)| rect.bottom);
+            let last = items.map(|i| i.rect.bottom).chain(texts).max().unwrap();
+            let gap = layout.content - last;
+            assert!((4..=36).contains(&gap), "{tab:?}: {gap}");
         }
     }
 
     #[test]
     fn items_stay_in_the_window_and_never_overlap() {
-        for advanced in VIEWS {
+        for tab in Tab::ALL {
             for dpi in [96, 120, 144, 192] {
-                let layout = Layout::compute(advanced, dpi);
+                let layout = Layout::compute(tab, dpi);
                 let vp = unscrolled(&layout);
                 let rects: Vec<RECT> = layout
                     .items
@@ -2867,7 +2678,7 @@ mod tests {
                     assert!(a.top >= 0 && a.bottom <= layout.height());
                     for (j, b) in rects.iter().enumerate().skip(i + 1) {
                         let pair = (layout.items[i].hit, layout.items[j].hit);
-                        assert!(!overlaps(*a, *b), "advanced {advanced} at {dpi}: {pair:?}");
+                        assert!(!overlaps(*a, *b), "{tab:?} at {dpi}: {pair:?}");
                     }
                 }
             }
@@ -2876,8 +2687,8 @@ mod tests {
 
     #[test]
     fn every_item_is_hit_at_its_centre() {
-        for advanced in VIEWS {
-            let layout = Layout::compute(advanced, 144);
+        for tab in Tab::ALL {
+            let layout = Layout::compute(tab, 144);
             let vp = unscrolled(&layout);
             for item in &layout.items {
                 let pt = centre(layout.client_rect(item, vp));
@@ -2888,24 +2699,32 @@ mod tests {
     }
 
     #[test]
-    fn advanced_controls_only_show_when_open() {
-        let closed = Layout::compute(false, 96);
-        for hit in [IDLE, GOAL, Hit::Time(0), Hit::Time(1)] {
-            assert!(find(&closed, hit).is_some());
-        }
-        for id in [ID_WORKER_URL, ID_TOKEN] {
-            assert!(find(&closed, Hit::Child(id)).is_none());
-        }
-        let open = Layout::compute(true, 96);
-        for id in CHILDREN {
-            assert!(find(&open, Hit::Child(*id)).is_some());
+    fn every_setting_is_on_exactly_one_tab() {
+        let tabs = Tab::ALL.map(|tab| Layout::compute(tab, 96));
+        let mut hits = vec![IDLE, GOAL, Hit::Time(0), Hit::Time(1), Hit::SignIn];
+        hits.extend([Hit::Autostart, Hit::KeepRunning, Hit::Projects]);
+        hits.extend([Hit::Rail, Hit::RailRing]);
+        hits.extend(CHILDREN.iter().map(|id| Hit::Child(*id)));
+        hits.extend((0..DAYS.len()).map(Hit::Day));
+        hits.extend((0..ShowName::ALL.len()).map(Hit::RailName));
+        hits.extend((0..Theme::ALL.len()).map(Hit::Theme));
+        for hit in hits {
+            let on = tabs.iter().filter(|tab| find(tab, hit).is_some());
+            assert_eq!(on.count(), 1, "{hit:?}");
         }
     }
 
     #[test]
+    fn tabs_go_round_both_ways() {
+        assert_eq!(Tab::General.next(false), Tab::Hours);
+        assert_eq!(Tab::General.next(true), Tab::Account);
+        assert_eq!(Tab::Account.next(false), Tab::General);
+    }
+
+    #[test]
     fn a_short_window_scrolls_under_pinned_header_and_footer() {
-        let layout = Layout::compute(true, 96);
-        let client_h = 500;
+        let layout = Layout::compute(Tab::Account, 96);
+        let client_h = 260;
         let max = layout.max_scroll(client_h);
         assert_eq!(max, layout.height() - client_h);
         let at = |scroll| Viewport { client_h, scroll };
@@ -2913,7 +2732,7 @@ mod tests {
         // The token field starts out of reach, and scrolling to the end shows it.
         let token = find(&layout, Hit::Child(ID_TOKEN)).unwrap();
         let (_, bottom) = layout.content_band(at(0));
-        assert!(layout.client_rect(token, at(0)).top > bottom);
+        assert!(layout.client_rect(token, at(0)).bottom > bottom);
         let pt = centre(layout.client_rect(token, at(max)));
         assert_eq!(layout.hit(pt, at(max)), Some(Hit::Child(ID_TOKEN)));
 
@@ -2936,10 +2755,10 @@ mod tests {
 
     #[test]
     fn scroll_thumb_spans_the_track() {
-        let layout = Layout::compute(true, 96);
+        let layout = Layout::compute(Tab::Account, 96);
         assert!(layout.scroll_thumb(unscrolled(&layout)).is_none());
 
-        let client_h = 500;
+        let client_h = 260;
         let max = layout.max_scroll(client_h);
         let at = |scroll| Viewport { client_h, scroll };
         let (top, bottom) = layout.content_band(at(0));
@@ -3007,8 +2826,8 @@ mod tests {
 
     #[test]
     fn every_painted_switch_is_backed_by_state() {
-        for advanced in VIEWS {
-            for item in Layout::compute(advanced, 96).items {
+        for tab in Tab::ALL {
+            for item in Layout::compute(tab, 96).items {
                 let is_switch = matches!(item.kind, Kind::Switch(_) | Kind::Day);
                 let state = Switches::default().get(item.hit);
                 assert_eq!(state.is_some(), is_switch, "{:?}", item.hit);
