@@ -25,6 +25,10 @@ enum SyncTests {
         try await refreshesOverlap()
         try await actionOvertakesRefresh()
         try await hintsRefresh()
+        try await startWithoutProjects()
+        try await repeatedPick()
+        try await secondPushWins()
+        try await switchAccounts()
         try await revokedTokenSignsOut()
         print("Sync tests passed")
     }
@@ -166,6 +170,53 @@ enum SyncTests {
         precondition(sockets.last.isClosed && sockets.count == 1)
     }
 
+    private static func startWithoutProjects() async throws {
+        let (service, server, screen, _) = try await setUp(server: "research", running: false)
+        await server.edit { $0.failReads = true }
+        try await service.runIntent { try await $0.start() }
+        let state = await screen.state
+        precondition(state.current != nil && state.projectName == nil && state.alternateProjectId == nil)
+    }
+
+    private static func repeatedPick() async throws {
+        let (service, server, _, _) = try await setUp(server: "design")
+        let before = Int64(Date().timeIntervalSince1970 * 1000)
+        for _ in 0..<2 { try await service.switchProject(id: "design", scope: scope) }
+        let picks = await server.picks
+        precondition(picks.count == 2 && picks[0].0 != picks[1].0 && picks.allSatisfy { $0.1 >= before })
+    }
+
+    private static func secondPushWins() async throws {
+        let (service, server, screen, _) = try await setUp(server: "design")
+        await server.edit { $0.delay = .milliseconds(120) }
+        let refresh = Task { try await service.refresh() }
+        for (index, name) in ["research", "writing"].enumerated() {
+            try await until { await server.log.count >= (index + 1) * 2 }
+            await server.edit { $0.projects = snapshot(name) }
+            await screen.update("activity", to: .running(session(), scope: snapshot(name).current), staleDate: .now)
+        }
+        _ = try await refresh.value
+        let state = await screen.state
+        precondition(state.projectName == "Writing")
+    }
+
+    private static func switchAccounts() async throws {
+        let (service, server, _, sockets) = try await setUp(server: "design", running: false)
+        let listening = Task { await service.listen() }
+        defer { listening.cancel() }
+        try await until { sockets.count == 1 }
+        let original = sockets.last
+        try await service.start()
+        await server.edit { $0.sessions = [] }
+        try await service.exchange(code: "new", verifier: "test")
+        try await Task.sleep(for: .milliseconds(300))
+        let uploads = await server.uploads
+        precondition(uploads.isEmpty && original.isClosed && sockets.count == 2)
+        let replacement = sockets.last
+        try await service.disconnect()
+        try await until { replacement.isClosed }
+    }
+
     private static func revokedTokenSignsOut() async throws {
         let (service, server, screen, _) = try await setUp(server: "research")
         await server.edit { $0.revoked = true }
@@ -183,6 +234,7 @@ enum SyncTests {
 private actor FakeServer {
     var sessions: [PhoneSession]
     var projects: ProjectSnapshot
+    var picks: [(String, Int64)] = []
     var failReads = false
     var revoked = false
     var delay: Duration = .zero
@@ -205,6 +257,8 @@ private actor FakeServer {
         func answer(_ data: Data, _ status: Int = 200) -> (Data, URLResponse) {
             (data, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
         }
+        if path == "/mobile/exchange" { return answer(Data(#"{"token":"new","email":"test@example.invalid"}"#.utf8)) }
+        if path == "/mobile/disconnect" { return answer(Data(), 204) }
         if revoked { return answer(Data(), 401) }
         if method == "GET" {
             if failReads { throw URLError(.timedOut) }
@@ -222,6 +276,7 @@ private actor FakeServer {
         case "/mobile/projects/switch":
             let id = body["projectId"] as! String
             let scope = body["scope"] as! String
+            picks.append((body["id"] as! String, body["atMs"] as? Int64 ?? 0))
             switches.append(scope + "/" + id)
             projects.apply(scope: scope, project: nil, activeId: id)
             let data = try JSONSerialization.data(withJSONObject: ["ok": true, "activeProjectId": id])
@@ -289,7 +344,7 @@ private actor FakeLockScreen: LockScreen {
         for activity in activities where watching.insert(activity.id).inserted {
             Task {
                 await tokens.began(activity.id, shift: activity.sessionID)
-                try await Task.sleep(for: .milliseconds(150))
+                try? await Task.sleep(for: .milliseconds(150))
                 await tokens.received("c0ffee", for: activity.id)
             }
         }

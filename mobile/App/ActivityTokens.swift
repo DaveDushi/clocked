@@ -73,11 +73,16 @@ actor ActivityTokens {
 
     func uploaded(_ shift: String, within limit: Duration) async -> Bool {
         let deadline = ContinuousClock.now + limit
-        while confirmed[shift] == nil {
+        while !isUploaded(shift) {
             guard ContinuousClock.now < deadline, !Task.isCancelled else { return false }
             try? await Task.sleep(for: .milliseconds(50))
         }
         return true
+    }
+
+    private func isUploaded(_ shift: String) -> Bool {
+        guard let token = entries.last(where: { $0.shift == shift })?.token else { return false }
+        return confirmed[shift] == token
     }
 
     private func next(skipping failed: [Upload]) -> Upload? {

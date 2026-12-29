@@ -316,9 +316,10 @@ private struct ClockScreen: View {
     }
 
     private func selectProject(_ id: String?, scope: String) {
+        let atMs = Int64(Date().timeIntervalSince1970 * 1000)
         let start = active == nil && id != nil
         perform {
-            try await ClockService.shared.switchProject(id: id, scope: scope)
+            try await ClockService.shared.switchProject(id: id, scope: scope, atMs: atMs)
             showingProjects = false
             if start { try await ClockService.shared.start() }
         }

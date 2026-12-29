@@ -123,6 +123,7 @@ actor LiveConnection {
     private var backoff = LiveBackoff()
     private var pending: LiveHint = []
     private var pongs = 0
+    private var approvalWait: Task<Void, Error>?
     private var lastPoll = ContinuousClock.now
 
     /// `changed` returns whether the refresh it made reached the server.
@@ -131,6 +132,12 @@ actor LiveConnection {
         self.timing = timing
         self.dial = dial
         self.changed = changed
+    }
+
+    /// A manual refresh or action can confirm approval before the next poll.
+    func refreshed() {
+        backoff.reset()
+        approvalWait?.cancel()
     }
 
     func run() async {
@@ -218,9 +225,18 @@ actor LiveConnection {
         }
         while !Task.isCancelled {
             let poll = lastPoll + .seconds(timing.poll)
-            try? await Task.sleep(until: min(deadline ?? poll, poll), clock: .continuous)
+            let wake = min(deadline ?? poll, poll)
+            if retry == .hourlyOrRefresh {
+                let timer = Task { try await Task.sleep(until: wake, clock: .continuous) }
+                approvalWait = timer
+                await withTaskCancellationHandler { _ = await timer.result } onCancel: { timer.cancel() }
+                approvalWait = nil
+                if timer.isCancelled { return }
+            } else {
+                try? await Task.sleep(until: wake, clock: .continuous)
+            }
             guard !Task.isCancelled else { return }
-            if let deadline, ContinuousClock.now >= deadline { return }
+            if let deadline, deadline < poll, ContinuousClock.now >= deadline { return }
             guard ContinuousClock.now >= poll else { continue }
             let refreshed = await changed(.all)
             lastPoll = .now

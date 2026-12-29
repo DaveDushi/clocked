@@ -49,7 +49,10 @@ actor ClockService {
     private let screen: any LockScreen
     private let send: Send
     private let openSocket: @Sendable (URLRequest) -> any LiveSocket
-    private let tokens: ActivityTokens
+    private var tokens: ActivityTokens?
+    private var listener: Task<Void, Never>?
+    private var listeningID: UUID?
+    private var connection: LiveConnection?
     private let refreshes = RefreshQueue()
 
     // Held by an action from its request until the redraw, and by a refresh only while it publishes.
@@ -66,7 +69,6 @@ actor ClockService {
         self.screen = screen
         self.send = send
         self.openSocket = openSocket
-        tokens = ActivityTokens { upload in try await ClockService.register(upload, send: send) }
     }
 
     private func enter() async {
@@ -133,7 +135,15 @@ actor ClockService {
         let latest = await fetchLatest(token: token, timeout: 10)
         let list: SessionList
         do { list = try latest.sessions.get() } catch { throw error as? ClockError ?? .unavailable }
+        let replacing = SessionStore.isConnected
         try DeviceToken.save(token)
+        if replacing {
+            listener?.cancel()
+            unregistered = nil
+            await tokens?.reset()
+            tokens = nil
+            for activity in await screen.shown() { await end(activity, in: nil) }
+        }
         try SessionStore.saveProjects(nil)
         SessionStore.accountEmail = email
         try await publish(list, try? latest.projects.get())
@@ -155,14 +165,28 @@ actor ClockService {
 
     /// Follows changes made on other devices until the calling task is cancelled.
     func listen() async {
-        let live = LiveConnection(dial: { [openSocket] in
-            var request = URLRequest(url: ClockService.liveURL, timeoutInterval: WebSocket.timeout)
-            request.setValue("Bearer " + (try DeviceToken.read()), forHTTPHeaderField: "Authorization")
-            return openSocket(request)
-        }, changed: { hint in
-            await self.apply(hint)
-        })
-        await live.run()
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        listeningID = id
+        listener?.cancel()
+        while listeningID == id, SessionStore.isConnected, !Task.isCancelled {
+            let live = LiveConnection(dial: { [openSocket] in
+                var request = URLRequest(url: ClockService.liveURL, timeoutInterval: WebSocket.timeout)
+                request.setValue("Bearer " + (try DeviceToken.read()), forHTTPHeaderField: "Authorization")
+                return openSocket(request)
+            }, changed: { hint in
+                await self.apply(hint)
+            })
+            connection = live
+            let task = Task { await live.run() }
+            listener = task
+            await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+            // A replacement sign-in cancels the old socket while the scene remains active.
+        }
+        if listeningID == id {
+            listener = nil
+            connection = nil
+        }
     }
 
     private static var liveURL: URL {
@@ -183,15 +207,27 @@ actor ClockService {
     /// it started needs its push token on the server first.
     func runIntent(_ action: @Sendable (ClockService) async throws -> Void) async throws {
         try await action(self)
-        guard let shift = unregistered else { return }
+        guard let shift = unregistered, let tokens else { return }
         unregistered = nil
         _ = await tokens.uploaded(shift, within: .seconds(3))
     }
 
     /// iOS wakes the app in the background when an activity gets a new push token.
     func watchActivities() async {
+        await enter()
+        defer { leave() }
         guard SessionStore.isConnected else { return }
-        await screen.watch(tokens)
+        await observeTokens()
+    }
+
+    private func observeTokens() async {
+        // Bind callbacks to the account that owns the activity, even across a Keychain change.
+        if tokens == nil, let credential = try? DeviceToken.read() {
+            tokens = ActivityTokens { [send] upload in
+                try await ClockService.register(upload, credential: credential, send: send)
+            }
+        }
+        if let tokens { await screen.watch(tokens) }
     }
 
     private static var pushEnvironment: String {
@@ -199,11 +235,11 @@ actor ClockService {
             ? "production" : "sandbox"
     }
 
-    private static func register(_ upload: ActivityTokens.Upload, send: Send) async throws {
+    private static func register(_ upload: ActivityTokens.Upload, credential: String, send: Send) async throws {
         var request = URLRequest(url: serverURL.appending(path: "mobile/activity"), timeoutInterval: 10)
         request.httpMethod = upload.token == nil ? "DELETE" : "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.setValue("Bearer " + (try DeviceToken.read()), forHTTPHeaderField: "Authorization")
+        request.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization")
         var body = ["shiftId": upload.shiftId]
         if let token = upload.token {
             body["token"] = token
@@ -228,8 +264,8 @@ actor ClockService {
 
     /// Requests in flight when iOS suspends the app would only delay the refresh made on return.
     func cancelRefresh() async {
-        await refreshes.cancel()
         fetching?.cancel()
+        await refreshes.cancel()
     }
 
     private func performRefresh() async throws -> Bool {
@@ -239,7 +275,7 @@ actor ClockService {
             let connected = SessionStore.isConnected
             let token = Result { try DeviceToken.read() }
             leave()
-            guard connected else { return false }
+            guard connected, !Task.isCancelled else { return false }
 
             let fetch = Task { () -> Latest in
                 switch token {
@@ -255,11 +291,13 @@ actor ClockService {
             guard !Task.isCancelled else { return false }
             // An action began meanwhile. These replies may be older than what it published.
             guard version == revision else { continue }
+            guard !latest.superseded else { return false }
             let list = try? latest.sessions.get()
             let projects = try? latest.projects.get()
             try await publish(list, projects)
             if case .failure(let error) = latest.sessions { throw try await record(error) }
-            Task { await tokens.retry() }
+            Task { [tokens] in await tokens?.retry() }
+            if projects != nil { await connection?.refreshed() }
             return projects != nil
         }
         return false
@@ -268,6 +306,7 @@ actor ClockService {
     private struct Latest: Sendable {
         let sessions: Result<SessionList, Error>
         let projects: Result<ProjectSnapshot, Error>
+        var superseded = false
     }
 
     private func fetchLatest(token: String, timeout: TimeInterval) async -> Latest {
@@ -276,7 +315,13 @@ actor ClockService {
         let after = await screen.shown()
         guard before != after, !Task.isCancelled else { return latest }
         // The server redrew the activity meanwhile, so these replies may be older than what it shows.
-        return await fetchBoth(token: token, timeout: timeout)
+        let retry = await fetchBoth(token: token, timeout: timeout)
+        guard await screen.shown() == after else {
+            // A second push won the race. Keep its state and let the next refresh retry.
+            return Latest(sessions: .failure(ClockError.unavailable), projects: .failure(ClockError.unavailable),
+                          superseded: true)
+        }
+        return retry
     }
 
     private func fetchBoth(token: String, timeout: TimeInterval) async -> Latest {
@@ -317,7 +362,7 @@ actor ClockService {
     }
 
     func switchProject(id: String?, scope: String? = nil, atMs: Int64? = nil) async throws {
-        let change = ProjectSwitch(projectId: id, scope: scope, atMs: atMs)
+        let change = ProjectSwitch(projectId: id, scope: scope, atMs: atMs ?? Int64(Date().timeIntervalSince1970 * 1000))
         try await act(.project(path: "/switch", method: "POST", body: JSONEncoder().encode(change), scope: scope))
     }
 
@@ -346,7 +391,7 @@ actor ClockService {
             return hours
         case 401:
             // A session refresh signs this phone out when its token was revoked.
-            try? await refresh()
+            _ = try? await refresh()
             throw ClockError.unauthorized
         case 403: throw ClockError.pending
         case 429: throw ClockError.rateLimited
@@ -390,7 +435,7 @@ actor ClockService {
         switch (response as? HTTPURLResponse)?.statusCode {
         case 200 where reply?.ok == true: return
         case 401:
-            try? await refresh()
+            _ = try? await refresh()
             throw ClockError.unauthorized
         case 400, 403:
             guard let error = reply?.error else { throw ClockError.unavailable }
@@ -469,10 +514,12 @@ actor ClockService {
             reply = try JSONDecoder().decode(ProjectReply.self, from: data)
             workspace = scope
         }
+        await connection?.refreshed()
         let latest = await fetchLatest(token: try token.get(), timeout: 5)
+        guard !latest.superseded else { return }
         try await publish((try? latest.sessions.get()) ?? list, try? latest.projects.get(),
                           confirmed: reply, in: workspace)
-        Task { await tokens.retry() }
+        Task { [tokens] in await tokens?.retry() }
     }
 
     /// Resuming gives the session a new id, so a button drawn before that still names the old one.
@@ -498,7 +545,12 @@ actor ClockService {
 
     private func signedOut() async throws {
         unregistered = nil
-        await tokens.reset()
+        listeningID = nil
+        listener?.cancel()
+        connection = nil
+        listener = nil
+        await tokens?.reset()
+        tokens = nil
         try SessionStore.save(nil)
         await screen.reloadWidgets()
         for activity in await screen.shown() { await end(activity, in: nil) }
@@ -566,7 +618,7 @@ actor ClockService {
             let shift = active.shiftId ?? active.id
             let attributes = ClockAttributes(sessionID: shift, start: active.shiftStart, deadline: active.deadline)
             do {
-                if try await screen.start(attributes, state: .running(active, scope: cached?.current)) {
+                if try await screen.start(attributes, state: .running(active, scope: projects?.current)) {
                     unregistered = shift
                 }
             } catch {
@@ -574,7 +626,7 @@ actor ClockService {
                 await screen.reloadWidgets()
             }
         }
-        await screen.watch(tokens)
+        await observeTokens()
     }
 
     private func end(_ activity: ShownActivity, in list: SessionList?) async {

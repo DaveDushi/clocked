@@ -5,6 +5,7 @@ enum LiveTests {
         try payloads()
         rules()
         try await queue()
+        try await foregroundAfterCancellation()
         try await uploads()
         try await connection()
         print("Live sync tests passed")
@@ -101,6 +102,31 @@ enum LiveTests {
         if case .success = failure { fatalError("Expected the first run to fail") }
     }
 
+    private static func foregroundAfterCancellation() async throws {
+        let queue = RefreshQueue()
+        let (gate, release) = AsyncStream.makeStream(of: Void.self)
+        let runs = Counter()
+        let first = Task {
+            try await queue.run {
+                await runs.add()
+                let blocker = Task { for await _ in gate {} }
+                await blocker.value
+                return false
+            }
+        }
+        try await until { await runs.count == 1 }
+        let trailing = Task { try await queue.run { false } }
+        try await Task.sleep(for: .milliseconds(50))
+        await queue.cancel()
+        let resume = Task { try await queue.run { true } }
+        try await Task.sleep(for: .milliseconds(50))
+        release.finish()
+        _ = await first.result
+        _ = await trailing.result
+        let refreshed = try await resume.value
+        precondition(refreshed)
+    }
+
     private static func uploads() async throws {
         let sent = Sent()
         let tokens = ActivityTokens { try await sent.take($0) }
@@ -122,6 +148,8 @@ enum LiveTests {
         await tokens.received("t2", for: "one")
         // The replacement begins before the dismissed activity is reported ended.
         await tokens.began("two", shift: "b")
+        let replacementReady = await tokens.uploaded("b", within: .zero)
+        precondition(!replacementReady)
         await tokens.ended("one")
         await tokens.received("t3", for: "two")
         await tokens.ended("two")
@@ -138,6 +166,18 @@ enum LiveTests {
     }
 
     private static func connection() async throws {
+        let refused = Sockets(answering: false)
+        let waiting = LiveConnection(timing: .init(ping: 1, reply: 0.05), dial: {
+            refused.open(status: 403)
+        }, changed: { _ in false })
+        let listen = Task { await waiting.run() }
+        try await until { refused.count == 1 && refused.last.isClosed }
+        try await Task.sleep(for: .milliseconds(50))
+        await waiting.refreshed()
+        try await until { refused.count == 2 }
+        listen.cancel()
+        await listen.value
+
         let timing = LiveConnection.Timing(ping: 0.2, reply: 0.1, burst: 0.05, poll: 0.2, retry: 0.05, hour: 60)
         let hints = Hints()
         let sockets = Sockets()
@@ -221,8 +261,8 @@ final class Sockets: @unchecked Sendable {
     var count: Int { lock.withLock { all.count } }
     var last: FakeSocket { lock.withLock { all.last! } }
 
-    func open() -> any LiveSocket {
-        let socket = FakeSocket(answering: answering)
+    func open(status: Int? = nil) -> any LiveSocket {
+        let socket = FakeSocket(answering: answering, status: status)
         lock.withLock { all.append(socket) }
         return socket
     }
@@ -235,12 +275,13 @@ final class FakeSocket: LiveSocket, @unchecked Sendable {
     private let incoming: AsyncStream<String>.Continuation
     private var closed = false
 
-    init(answering: Bool) {
+    init(answering: Bool, status: Int?) {
+        self.status = status
         self.answering = answering
         (messages, incoming) = AsyncStream.makeStream(of: String.self)
     }
 
-    var status: Int? { nil }
+    let status: Int?
     var isClosed: Bool { lock.withLock { closed } }
     func say(_ text: String) { incoming.yield(text) }
     func ping() { if answering { say("pong") } }
