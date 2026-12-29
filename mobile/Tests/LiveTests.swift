@@ -8,6 +8,7 @@ enum LiveTests {
         try await foregroundAfterCancellation()
         try await uploads()
         try await connection()
+        try await repeatedDrops()
         print("Live sync tests passed")
     }
 
@@ -163,6 +164,25 @@ enum LiveTests {
         await tokens.ended("three")
         let count = await sent.log.count
         precondition(count == 4)
+    }
+
+    /// Each socket answers its first ping and refreshes successfully, then drops before the next ping.
+    private static func repeatedDrops() async throws {
+        let sockets = Sockets()
+        let hints = Hints()
+        let live = LiveConnection(timing: .init(burst: 0.01, firstRetry: { 0.1 }),
+                                  dial: { sockets.open() }, changed: { await hints.take($0) })
+        let running = Task { await live.run() }
+        defer { running.cancel() }
+        for (index, delay) in [100, 200, 400].enumerated() {
+            try await until { await hints.log.count == index + 1 }
+            // ClockService also reports the successful refresh directly to the connection.
+            await live.refreshed()
+            let dropped = ContinuousClock.now
+            sockets.last.close()
+            try await until { sockets.count == index + 2 }
+            precondition(dropped.duration(to: .now) >= .milliseconds(delay), "Retry delay reset after first pong")
+        }
     }
 
     private static func connection() async throws {

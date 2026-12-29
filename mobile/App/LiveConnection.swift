@@ -115,6 +115,7 @@ actor LiveConnection {
         var poll = 60.0
         var retry = 10.0
         var hour = 3600.0
+        var firstRetry: @Sendable () -> Double = { .random(in: 1...10) }
     }
 
     private let timing: Timing
@@ -219,7 +220,7 @@ actor LiveConnection {
     private func wait(_ retry: LiveRetry) async {
         let deadline: ContinuousClock.Instant?
         switch retry {
-        case .backoff: deadline = ContinuousClock.now + .seconds(backoff.next())
+        case .backoff: deadline = ContinuousClock.now + .seconds(backoff.next(first: timing.firstRetry()))
         case .hourly, .hourlyOrRefresh: deadline = ContinuousClock.now + .seconds(timing.hour)
         case .never:
             deadline = nil

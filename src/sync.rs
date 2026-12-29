@@ -366,7 +366,6 @@ fn run(
     } else {
         (Ok(0), Ok(0))
     };
-    crate::server_time::offset(&conn, cfg);
     let mut total = 0usize;
     total += sessions?;
     total += policy?;

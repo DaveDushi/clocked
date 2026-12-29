@@ -536,7 +536,7 @@ mod imp {
         let mtm = controller.mtm();
         let menu = NSMenu::new(mtm);
         let add = |label, sel| add_item(&menu, mtm, controller, label, sel);
-        let signed_in = app.core.config.is_configured();
+        let signed_in = crate::live::signed_in(&app.core.config);
         if !signed_in {
             add("Sign in…", sel!(menuSignIn:));
         }

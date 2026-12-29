@@ -40,7 +40,7 @@ enum Event {
 
 #[derive(Default)]
 struct State {
-    socket: Mutex<Option<TcpStream>>,
+    socket: Mutex<Option<Arc<TcpStream>>>,
     stopped: AtomicBool,
     connected: AtomicBool,
     unauthorized: AtomicBool,
@@ -137,6 +137,22 @@ pub fn resume() {
     }
 }
 
+/// False once the server refused this sign-in. Offline accounts stay signed in.
+#[cfg(target_os = "macos")]
+pub fn signed_in(cfg: &Config) -> bool {
+    let desktop = DESKTOP.lock().unwrap();
+    account_status(cfg, desktop.as_ref().map(|(_, listener)| listener))
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn account_status(cfg: &Config, listener: Option<&Listener>) -> bool {
+    cfg.is_configured()
+        && !listener.is_some_and(|l| {
+            l.state.unauthorized.load(Ordering::Acquire)
+                && l.key == crate::working_hours::account_key(cfg)
+        })
+}
+
 pub fn connected() -> bool {
     DESKTOP
         .lock()
@@ -162,7 +178,6 @@ pub fn send(cfg: &Config, request: RequestBuilder) -> Result<Response, Box<dyn s
     };
     let was_down = !connected();
     let response = request.bearer_auth(&cfg.bearer_token).send()?;
-    crate::server_time::observe(cfg, crate::server_time::measure(response.headers()));
     if let Some((_, listener)) = DESKTOP.lock().unwrap().as_ref() {
         if listener.key == key {
             listener.http_result(response.status(), was_down, FROM_OPEN.get());
@@ -235,6 +250,12 @@ fn run(cfg: &Config, state: &State, rx: mpsc::Receiver<Event>, timing: Timing, n
         state.socket.lock().unwrap().take();
         if status == Some(401) {
             state.unauthorized.store(true, Ordering::Release);
+            // Requests that succeeded before this refusal say nothing about it.
+            while let Ok(event) = rx.try_recv() {
+                if matches!(event, Event::Stop) {
+                    return;
+                }
+            }
         }
         if opened.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(60)) {
             backoff = None;
@@ -350,14 +371,16 @@ fn connect(
         .ok_or("server unreachable")?;
     tcp.set_write_timeout(Some(timing.io))?;
     tcp.set_read_timeout(Some(timing.io))?;
-    *state.socket.lock().unwrap() = Some(tcp.try_clone()?);
+    // Not `try_clone`: on Windows a clone can report that it is not connected, and
+    // then neither sign-out nor waking could close the socket.
+    let tcp = Arc::new(tcp);
+    *state.socket.lock().unwrap() = Some(tcp.clone());
     if state.stopped.load(Ordering::Acquire) {
         return Ok(None);
     }
     let config = tungstenite::protocol::WebSocketConfig::default()
         .max_message_size(Some(65536))
         .max_frame_size(Some(65536));
-    // On Windows a cloned handle does not share changes to the read timeout.
     let deadline = Instant::now() + Duration::from_secs(15);
     let stream = Upgrade {
         tcp: &tcp,
@@ -365,7 +388,7 @@ fn connect(
         state,
     };
     let mut handshake = tungstenite::client_tls_with_config(request, stream, Some(config), None);
-    let (mut socket, response) = loop {
+    let (mut socket, _) = loop {
         match handshake {
             Ok(pair) => break pair,
             Err(HandshakeError::Interrupted(mid))
@@ -379,7 +402,6 @@ fn connect(
             Err(_) => return Ok(None),
         }
     };
-    crate::server_time::observe(cfg, crate::server_time::measure(response.headers()));
     *opened = Some(Instant::now());
     state.connected.store(true, Ordering::Release);
     let mut pending = Hint::ALL;
@@ -531,7 +553,10 @@ mod tests {
         }
 
         fn refuse_with(&self, status: u16, token: &str) {
-            let mut stream = self.accept(WAIT).unwrap();
+            Self::deny(self.accept(WAIT).unwrap(), status, token);
+        }
+
+        fn deny(mut stream: TcpStream, status: u16, token: &str) {
             let header = BufReader::new(&stream)
                 .lines()
                 .map(Result::unwrap)
@@ -650,6 +675,43 @@ mod tests {
         assert_eq!(peer.read().unwrap(), Message::text("ping"));
         let _new = server.open();
         assert!(peer.read().is_err());
+    }
+
+    #[test]
+    fn account_status_distinguishes_revocation_from_offline_or_new_credentials() {
+        let server = Server::new(FAST);
+        let mut cfg = Config {
+            worker_url: format!("http://{}/", server.port.local_addr().unwrap()),
+            bearer_token: "clk_live_test".into(),
+            ..Config::default()
+        };
+        let listener = Some(&server.listener);
+        assert!(account_status(&cfg, listener));
+        server.refuse(401);
+        assert!(server.accept(FAST.burst * 3).is_none());
+        assert!(!account_status(&cfg, listener));
+        server.listener.signal(Event::Success);
+        let _peer = server.open();
+        assert!(account_status(&cfg, listener));
+        server
+            .listener
+            .http_result(reqwest::StatusCode::UNAUTHORIZED, false, false);
+        assert!(!account_status(&cfg, listener));
+        cfg.bearer_token = "replacement".into();
+        assert!(account_status(&cfg, listener));
+        assert!(!account_status(&Config::default(), listener));
+    }
+
+    #[test]
+    fn requests_that_succeeded_before_a_401_do_not_retry_the_socket() {
+        let server = Server::new(FAST);
+        let stream = server.accept(WAIT).unwrap();
+        server.listener.signal(Event::Success);
+        server.listener.signal(Event::Success);
+        Server::deny(stream, 401, "clk_live_test");
+        assert!(server.accept(FAST.burst * 3).is_none());
+        server.listener.signal(Event::Success);
+        let _peer = server.open();
     }
 
     #[test]
