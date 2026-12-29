@@ -336,6 +336,9 @@ impl Tucked {
     }
 }
 
+/// A press whose release never arrived ends after this long.
+const LOST_RELEASE: Duration = Duration::from_millis(200);
+
 struct Motion {
     from: NSRect,
     started: Instant,
@@ -364,6 +367,8 @@ pub struct Edge {
     keyboard: Option<Instant>,
     editing: Option<bool>,
     had_key: bool,
+    /// When the mouse button was first seen up during a press.
+    lifted: Option<Instant>,
     query: String,
 }
 
@@ -425,6 +430,7 @@ impl Edge {
             keyboard: None,
             editing: None,
             had_key: false,
+            lifted: None,
             query: String::new(),
         }
     }
@@ -922,9 +928,16 @@ impl Edge {
         for event in EVENTS.take() {
             self.event(app, event, now);
         }
-        if (self.press.is_some() || self.drag.is_some() || self.repeat.is_some())
-            && (NSEvent::pressedMouseButtons() & 1 == 0 || self.card != cards(&app.board).0)
-        {
+        let holding = self.press.is_some() || self.drag.is_some() || self.repeat.is_some();
+        if !holding || NSEvent::pressedMouseButtons() & 1 != 0 {
+            self.lifted = None;
+        }
+        // The button is up before its event arrives, which a quick tap would lose.
+        let lost = holding
+            && NSEvent::pressedMouseButtons() & 1 == 0
+            && now.duration_since(*self.lifted.get_or_insert(now)) >= LOST_RELEASE;
+        if holding && (lost || self.card != cards(&app.board).0) {
+            self.lifted = None;
             self.release(app, None);
         }
         if self.editing.is_some() && app.board.rail.typing {
