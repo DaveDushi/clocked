@@ -53,11 +53,38 @@ mod macos;
 mod linux;
 
 fn main() {
+    #[cfg(windows)]
+    if let Some(code) = handle_cli_flags() {
+        std::process::exit(code);
+    }
+
     logln!("clocked starting");
     if let Err(e) = run() {
         logln!("fatal: {e}");
     }
     logln!("clocked stopped");
+}
+
+// Installer operations must also work while the tray app owns the mutex.
+#[cfg(windows)]
+fn handle_cli_flags() -> Option<i32> {
+    let mut handled = false;
+    let mut code = 0;
+    for flag in std::env::args().skip(1) {
+        let result = match flag.as_str() {
+            "--enable-autostart" => crate::autostart::enable(),
+            "--disable-autostart" => crate::autostart::disable(),
+            "--enable-keepalive" => crate::keepalive::enable(),
+            "--disable-keepalive" => crate::keepalive::disable(),
+            _ => continue,
+        };
+        handled = true;
+        if let Err(e) = result {
+            logln!("{flag} failed: {e}");
+            code = 1;
+        }
+    }
+    handled.then_some(code)
 }
 
 #[cfg(windows)]

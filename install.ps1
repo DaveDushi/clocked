@@ -1,6 +1,11 @@
 # Installs clocked as a per-user Windows app so it shows up in Start-menu search.
 # No admin required: the exe goes under %LOCALAPPDATA%\Programs and the Start-menu
 # shortcut goes under the current user's Start Menu.
+# Pass -NoAutostart or -NoKeepalive to opt out of either startup option.
+param(
+    [switch]$NoAutostart,
+    [switch]$NoKeepalive
+)
 
 $ErrorActionPreference = 'Stop'
 
@@ -33,6 +38,16 @@ if (-not (Test-Path $exeSrc)) { throw "Built exe not found at $exeSrc" }
 Write-Host "Installing to $installDir ..." -ForegroundColor Cyan
 New-Item -ItemType Directory -Force -Path $installDir | Out-Null
 Copy-Item -Path $exeSrc -Destination $exeDst -Force
+
+$autostart = if ($NoAutostart) { '--disable-autostart' } else { '--enable-autostart' }
+$keepalive = if ($NoKeepalive) { '--disable-keepalive' } else { '--enable-keepalive' }
+# Piping to Out-Null makes PowerShell wait for the GUI executable to exit.
+& $exeDst $autostart $keepalive | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "Startup configuration failed (exit $LASTEXITCODE). See $env:APPDATA\clocked\clocked.log"
+}
+Write-Host "Start at login enabled: $(-not $NoAutostart)"
+Write-Host "Keep running (relaunch at login and unlock) enabled: $(-not $NoKeepalive)"
 
 Write-Host 'Creating Start-menu shortcut...' -ForegroundColor Cyan
 $shell = New-Object -ComObject WScript.Shell

@@ -1,9 +1,10 @@
-# Removes the clocked per-user install: Start-menu shortcut, installed exe, and
-# the autostart Run key. Leaves user data in %APPDATA%\clocked untouched.
+# Removes the per-user install, shortcut, autostart value and keepalive task.
+# Leaves user data in %APPDATA%\clocked untouched.
 
 $ErrorActionPreference = 'Stop'
 
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\Clocked'
+$exeDst     = Join-Path $installDir 'clocked.exe'
 $startMenu  = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
 $shortcut   = Join-Path $startMenu 'Clocked.lnk'
 $runKey     = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -13,6 +14,18 @@ if (Test-Path $shortcut) {
     Write-Host "Removed shortcut: $shortcut" -ForegroundColor Green
 } else {
     Write-Host "Shortcut not found: $shortcut"
+}
+
+$hasExe = Test-Path -LiteralPath $exeDst -PathType Leaf
+if ($hasExe) {
+    & $exeDst --disable-keepalive | Out-Null
+}
+if (-not $hasExe -or $LASTEXITCODE -ne 0) {
+    # Windows PowerShell treats a missing task on stderr as a terminating error.
+    & {
+        $ErrorActionPreference = 'SilentlyContinue'
+        schtasks.exe /delete /tn clocked-keepalive /f 2>$null | Out-Null
+    }
 }
 
 if (Test-Path $installDir) {

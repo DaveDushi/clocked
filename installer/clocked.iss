@@ -39,15 +39,17 @@ ArchitecturesInstallIn64BitMode=x64compatible
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
+Name: "autostart"; Description: "Start Clocked automatically at login"; GroupDescription: "Startup options:"
+Name: "keepalive"; Description: "Keep Clocked running (relaunch on unlock too)"; GroupDescription: "Startup options:"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
 Source: "..\target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 
 [Registry]
-; Default on: start Clocked automatically at Windows sign-in. The Settings
-; checkbox reflects this HKCU Run value and can disable it later.
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "clocked"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue
+; Settings can enable autostart later, so always clean up the value on uninstall.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "clocked"; ValueData: """{app}\{#MyAppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "clocked"; Flags: deletevalue uninsdeletevalue; Tasks: not autostart
 
 [Icons]
 ; Start-menu shortcut - this is what Windows search indexes.
@@ -55,7 +57,12 @@ Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--enable-keepalive"; Tasks: keepalive; Flags: runhidden waituntilterminated
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--disable-keepalive"; Tasks: not keepalive; Flags: runhidden waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent
+
+[UninstallRun]
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--disable-keepalive"; RunOnceId: "RemoveClockedKeepalive"; Flags: runhidden waituntilterminated
 
 ; Note: user data in %APPDATA%\clocked (db, config, log) is intentionally left
 ; in place on uninstall so a reinstall keeps history.
