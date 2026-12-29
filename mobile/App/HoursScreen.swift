@@ -15,6 +15,13 @@ struct HoursScreen: View {
         let active: Bool
     }
 
+    /// An open form keeps its team even if the hours behind it refresh.
+    private struct Editing: Identifiable {
+        let draft: EntryDraft
+        let work: String
+        var id: UUID { draft.id }
+    }
+
     @Environment(\.scenePhase) private var phase
     @State private var query = Query()
     @State private var loaded: Query?
@@ -23,7 +30,7 @@ struct HoursScreen: View {
     @State private var current: String?
     @State private var message: String?
     @State private var path: [String] = []
-    @State private var draft: EntryDraft?
+    @State private var editing: Editing?
     @State private var notice: String?
     /// A change was saved, but these hours were loaded before it.
     @State private var outdated = false
@@ -71,9 +78,9 @@ struct HoursScreen: View {
                 }
             }
         }
-        .sheet(item: $draft) { draft in
-            if let hours, let work = hours.editWork {
-                EntryEditor(draft: draft, hours: hours, work: work, onSaved: saved,
+        .sheet(item: $editing) { editing in
+            if let hours {
+                EntryEditor(draft: editing.draft, hours: hours, work: editing.work, onSaved: saved,
                             onUncertain: { Task { await load() } })
             }
         }
@@ -135,8 +142,9 @@ struct HoursScreen: View {
     }
 
     private func open(_ entry: EntryDraft) {
+        guard let work = hours?.editWork else { return }
         notice = nil
-        draft = entry
+        editing = Editing(draft: entry, work: work)
     }
 
     private func saved(month: String, text: String) {
