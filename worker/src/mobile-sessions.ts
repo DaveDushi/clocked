@@ -1,3 +1,4 @@
+import { silent, type Announce } from "./live.js";
 import { isManagerRole } from "./memberships.js";
 import { isValidTimeZone } from "./schedule.js";
 import { changesFor, scopedRows, workScope } from "./team-scope.js";
@@ -87,6 +88,13 @@ function findSession(env: Env, userId: string, id: string): Promise<MobileRow | 
   return env.DB.prepare(`${MOBILE_ROWS} AND m.id = ?`).bind(userId, id).first<MobileRow>();
 }
 
+/** The part of a shift that is still open, or its last one. A resumed shift spans several rows. */
+export async function findShift(env: Env, userId: string, shiftId: string): Promise<MobileSession | null> {
+  const row = await env.DB.prepare(`${MOBILE_ROWS} AND COALESCE(m.shift_id, m.id) = ? COLLATE NOCASE
+    ORDER BY m.end_ms IS NULL DESC, m.start_ms DESC LIMIT 1`).bind(userId, shiftId).first<MobileRow>();
+  return row && toSession(row);
+}
+
 /** Every team that owns part of the interval must let this account edit its times. */
 async function canEditInterval(env: Env, userId: string, start: string, end: string): Promise<boolean> {
   const changes = await changesFor(env, userId);
@@ -100,38 +108,41 @@ async function canEditInterval(env: Env, userId: string, start: string, end: str
   return true;
 }
 
-async function start(env: Env, userId: string, id: string, now: number, timezone: unknown): Promise<Response | null> {
-  if (await findSession(env, userId, id)) return null;
+// Each change returns whether it wrote anything, or the error to send back.
+
+async function start(env: Env, userId: string, id: string, now: number, timezone: unknown): Promise<Response | boolean> {
+  if (await findSession(env, userId, id)) return false;
   if (!(await getTracking(env, userId)).enabled) {
     return fail("Tracking is turned off. Resume tracking in the dashboard to start.", 409);
   }
   // The unique active index makes a second start a no-op, including a concurrent one.
-  await env.DB.prepare(`INSERT OR IGNORE INTO mobile_session (id, user_id, start_ms, timezone)
+  const added = await env.DB.prepare(`INSERT OR IGNORE INTO mobile_session (id, user_id, start_ms, timezone)
     SELECT ?1, ?2, ?3, ?4 WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE id = ?1)
       AND NOT EXISTS (SELECT 1 FROM session_deletions WHERE id = ?1)`)
     .bind(id, userId, now, isValidTimeZone(timezone) ? timezone : null).run();
   const running = await env.DB.prepare("SELECT 1 FROM mobile_session WHERE user_id = ? AND (id = ? OR end_ms IS NULL)")
     .bind(userId, id).first();
-  return running ? null : fail("Session id is already in use.", 409);
+  return running ? added.meta.changes > 0 : fail("Session id is already in use.", 409);
 }
 
-async function stop(env: Env, userId: string, id: string, now: number): Promise<void> {
-  await env.DB.batch([
+async function stop(env: Env, userId: string, id: string, now: number): Promise<boolean> {
+  const results = await env.DB.batch([
     // Remember a stop that overtook its start, so the late start cannot begin recording.
     env.DB.prepare("INSERT OR IGNORE INTO mobile_session (id, user_id, start_ms, end_ms) VALUES (?, ?, ?, ?)")
       .bind(id, userId, now, now),
     env.DB.prepare("UPDATE mobile_session SET end_ms = COALESCE(paused_ms, max(start_ms, ?)) WHERE id = ? AND user_id = ? AND end_ms IS NULL")
       .bind(now, id, userId),
   ]);
+  return results.some((result) => result.meta.changes > 0);
 }
 
-async function edit(env: Env, userId: string, id: string, endMs: unknown, now: number): Promise<Response | null> {
+async function edit(env: Env, userId: string, id: string, endMs: unknown, now: number): Promise<Response | boolean> {
   if (typeof endMs !== "number" || !Number.isSafeInteger(endMs)) return fail("endMs must be a whole number of milliseconds.", 400);
   const row = await findSession(env, userId, id);
   if (row && row.end_ms === null) return fail("Stop the session before editing it.", 409);
   if (!row?.report_id || !row.start_utc || !row.end_utc) return fail("Session not found.", 404);
   const current = toSession(row);
-  if (!current.needsReview && current.endMs === endMs) return null;
+  if (!current.needsReview && current.endMs === endMs) return false;
   if (endMs <= current.startMs || endMs > now || endMs > (current.shiftStartMs ?? current.startMs) + MOBILE_SESSION_CAP_MS) {
     return fail("End time must be after the start, within 8 hours, and not in the future.", 400);
   }
@@ -150,11 +161,13 @@ async function edit(env: Env, userId: string, id: string, endMs: unknown, now: n
     env.DB.prepare("INSERT OR IGNORE INTO session_deletions (id, user_id, deleted_at) VALUES (?, ?, ?)")
       .bind(row.report_id, userId, new Date(now).toISOString()),
   ]);
-  return null;
+  return true;
 }
 
 /** GET and POST /mobile/sessions for an authenticated, approved account. */
-export async function handleMobileSessions(req: Request, env: Env, userId: string, now = Date.now()): Promise<Response> {
+export async function handleMobileSessions(
+  req: Request, env: Env, userId: string, now = Date.now(), announce: Announce = silent,
+): Promise<Response> {
   if (req.method !== "GET" && req.method !== "POST") {
     return Response.json({ error: "method not allowed" }, { status: 405, headers: { Allow: "GET, POST" } });
   }
@@ -163,21 +176,22 @@ export async function handleMobileSessions(req: Request, env: Env, userId: strin
     const body = await req.json<Record<string, unknown> | null>().catch(() => null);
     const id = body?.id;
     if (typeof id !== "string" || !UUID.test(id)) return fail("id must be a UUID.", 400);
-    let error: Response | null = null;
-    if (body?.action === "start") error = await start(env, userId, id, now, body.timezone);
-    else if (body?.action === "stop") await stop(env, userId, id, now);
+    let result: Response | boolean;
+    if (body?.action === "start") result = await start(env, userId, id, now, body.timezone);
+    else if (body?.action === "stop") result = await stop(env, userId, id, now);
     else if (body?.action === "pause") {
-      await env.DB.prepare(`UPDATE mobile_session SET paused_ms = max(start_ms, ?)
+      result = (await env.DB.prepare(`UPDATE mobile_session SET paused_ms = max(start_ms, ?)
         WHERE id = ? AND user_id = ? AND end_ms IS NULL AND paused_ms IS NULL`)
-        .bind(now, id, userId).run();
+        .bind(now, id, userId).run()).meta.changes > 0;
     } else if (body?.action === "resume") {
       if (!(await getTracking(env, userId)).enabled) return fail("Tracking is turned off.", 409);
-      await env.DB.prepare(`UPDATE mobile_session SET end_ms = paused_ms, resume_ms = max(paused_ms, ?), resumed_id = ?
+      result = (await env.DB.prepare(`UPDATE mobile_session SET end_ms = paused_ms, resume_ms = max(paused_ms, ?), resumed_id = ?
         WHERE id = ? AND user_id = ? AND end_ms IS NULL AND paused_ms IS NOT NULL`)
-        .bind(now, crypto.randomUUID(), id, userId).run();
-    } else if (body?.action === "edit") error = await edit(env, userId, id, body.endMs, now);
+        .bind(now, crypto.randomUUID(), id, userId).run()).meta.changes > 0;
+    } else if (body?.action === "edit") result = await edit(env, userId, id, body.endMs, now);
     else return fail("action must be start, pause, resume, stop, or edit.", 400);
-    if (error) return error;
+    if (result instanceof Response) return result;
+    if (result) announce([userId], ["sessions"], { urgent: true });
   }
   return respond(env, userId, now);
 }

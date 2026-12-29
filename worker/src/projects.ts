@@ -1,4 +1,5 @@
 import type { Env } from "./types";
+import { silent, type Announce } from "./live.js";
 import { isManagerRole } from "./memberships.js";
 import { workState } from "./work-teams.js";
 
@@ -13,7 +14,26 @@ export async function includeTeamProjects(env: Env, org: string) {
     .bind(org).first<{enabled:number}>())?.enabled;
 }
 
-export async function handleProjects(req: Request, env: Env, userId: string) {
+async function listProjects(env: Env, userId: string, scope: string) {
+  return (await env.DB.prepare(
+    "SELECT id,name,color,archived_at AS archivedAt FROM projects WHERE owner_user_id IS ? AND organization_id IS ? ORDER BY name COLLATE NOCASE"
+  ).bind(scope ? null : userId,scope || null).all<Project>()).results;
+}
+
+async function currentProject(env: Env, userId: string, scope: string, now: number) {
+  return (await env.DB.prepare(
+    "SELECT p.id FROM project_change c LEFT JOIN projects p ON p.id=c.project_id AND p.archived_at IS NULL WHERE c.user_id=? AND c.organization_id IS ? AND c.at_ms<=? ORDER BY c.at_ms DESC,c.created_at DESC,c.id DESC LIMIT 1"
+  ).bind(userId,scope || null,now).first<{id:string|null}>())?.id ?? null;
+}
+
+/** The active workspace's projects, as GET /mobile/projects would list them. */
+export async function activeProjects(env: Env, userId: string) {
+  const { teams, active: scope } = await workState(env, userId);
+  if (scope && !teams.some(t => t.id === scope)) return { projects: [], activeProjectId: null };
+  return { scope, projects: await listProjects(env,userId,scope), activeProjectId: await currentProject(env,userId,scope,Date.now()) };
+}
+
+export async function handleProjects(req: Request, env: Env, userId: string, announce: Announce = silent) {
   const url = new URL(req.url);
   const [, client, , action, ...extra] = url.pathname.split("/");
   if (extra.length) return error("Unknown endpoint",404);
@@ -28,12 +48,9 @@ export async function handleProjects(req: Request, env: Env, userId: string) {
       .bind(scope).first<{createAllowed:number; reports:number}>() : null;
     return { membersCanCreateProjects: row?.createAllowed !== 0, includeProjectsInReports: !!row?.reports };
   };
-  const current = async (scope: string) => (await db.prepare(
-    "SELECT p.id FROM project_change c LEFT JOIN projects p ON p.id=c.project_id AND p.archived_at IS NULL WHERE c.user_id=? AND c.organization_id IS ? AND c.at_ms<=? ORDER BY c.at_ms DESC,c.created_at DESC,c.id DESC LIMIT 1"
-  ).bind(userId,scope || null,now).first<{id:string|null}>())?.id ?? null;
-  const list = async (scope: string) => (await db.prepare(
-    "SELECT id,name,color,archived_at AS archivedAt FROM projects WHERE owner_user_id IS ? AND organization_id IS ? ORDER BY name COLLATE NOCASE"
-  ).bind(scope ? null : userId,scope || null).all<Project>()).results;
+  const current = (scope: string) => currentProject(env,userId,scope,now);
+  const list = (scope: string) => listProjects(env,userId,scope);
+  const affected = (scope: string) => scope ? { team:scope } : [userId];
   const toggle = (enabled: boolean) => db.prepare("INSERT INTO user_settings(userId,projects_enabled) VALUES(?,?) ON CONFLICT(userId) DO UPDATE SET projects_enabled=excluded.projects_enabled")
     .bind(userId,Number(enabled));
   const change = (id: string, scope: string, project: string|null, at: number) =>
@@ -59,6 +76,7 @@ export async function handleProjects(req: Request, env: Env, userId: string) {
   if (req.method === "POST" && action === "enabled" && client !== "mobile") {
     if (typeof b.enabled !== "boolean") return error("Expected enabled");
     await toggle(b.enabled).run();
+    announce([userId],["projects"]);
     return Response.json({ ok:true, enabled:b.enabled });
   }
   if (teamSettings && req.method === "POST") {
@@ -70,6 +88,7 @@ export async function handleProjects(req: Request, env: Env, userId: string) {
       VALUES(?,coalesce(?,1),coalesce(?,0)) ON CONFLICT(organizationId) DO UPDATE SET
       members_can_create_projects=coalesce(?,members_can_create_projects),include_projects_in_reports=coalesce(?,include_projects_in_reports)`)
       .bind(org,...[create,reports,create,reports].map(v => v === undefined ? null : Number(v))).run();
+    announce({team:org},["projects"]);
     return Response.json(await settings(org));
   }
   const validProject = async (scope: string, id: unknown) => id === null || (validId(id) &&
@@ -106,7 +125,10 @@ export async function handleProjects(req: Request, env: Env, userId: string) {
       accepted.push(id);
       last = scope;
     }
-    if (writes.length) await db.batch(writes);
+    if (writes.length) {
+      await db.batch(writes);
+      announce([userId],["projects"],{urgent:true});
+    }
     return Response.json({ ok:true, accepted, activeProjectId:await current(last) });
   }
   if (teamSettings) return error("Method not allowed",405);
@@ -126,6 +148,7 @@ export async function handleProjects(req: Request, env: Env, userId: string) {
     const id = crypto.randomUUID();
     await db.prepare("INSERT INTO project_override(id,user_id,organization_id,start_ms,end_ms,project_id,created_by,created_at) VALUES(?,?,?,?,?,?,?,?)")
       .bind(id,targetUserId,scope || null,startMs,endMs,projectId,userId,now).run();
+    announce([targetUserId],["sessions"],{push:false});
     return Response.json({ok:true,id});
   }
   const patch = req.method === "PATCH" && !!action;
@@ -150,5 +173,6 @@ export async function handleProjects(req: Request, env: Env, userId: string) {
   if (!patch && activate) writes.push(change(changeId,scope,id,atMs));
   if (patch && archived && await current(scope) === id) writes.push(change(crypto.randomUUID(),scope,null,now));
   await db.batch(writes);
+  announce(affected(scope),["projects"],{urgent:patch ? archived !== undefined : activate});
   return Response.json({ project, reopened:!patch && !!match, activeProjectId:await current(scope) });
 }

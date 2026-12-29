@@ -1,9 +1,18 @@
 // D1Database and the Workers runtime types are ambient globals
 // provided by @cloudflare/workers-types (see tsconfig "types").
 import type { EmailEnvironment } from "./email-provider";
+import type { LiveAccount } from "./live-account";
 
 export interface Env extends EmailEnvironment {
   DB: D1Database;
+  /** Live connections, one object per account. Without it live sync is off. */
+  LIVE?: DurableObjectNamespace<LiveAccount>;
+  /** APNs signing key (.p8 contents) and its ids. Lock Screen updates are off unless all three are set. */
+  APNS_KEY?: string;
+  APNS_KEY_ID?: string;
+  APNS_TEAM_ID?: string;
+  /** Replaces Apple's hosts. Tests only. */
+  APNS_HOST?: string;
   /**
    * Legacy global Bearer for unattributed ingest (wrangler secret).
    * Only honored when ALLOW_LEGACY_BEARER_TOKEN is "true"/"1". Prefer per-account clk_ tokens.

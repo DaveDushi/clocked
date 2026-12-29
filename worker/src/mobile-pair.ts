@@ -1,4 +1,5 @@
 import { isApproved } from "./approval.js";
+import { closeLive, type Background } from "./live.js";
 import { clientIp, rateLimitAllowDurable } from "./rate-limit.js";
 import { timingSafeEqual } from "./security.js";
 import { generateToken, hashToken, MAX_DEVICE_TOKENS, normalizeDeviceName, tokenPrefix } from "./tokens.js";
@@ -106,14 +107,19 @@ async function exchange(client: Client, req: Request, env: Env, now = Date.now()
 }
 
 /** POST /mobile/disconnect. Repeating it succeeds, so the app can retry safely. */
-export async function handleMobileDisconnect(req: Request, env: Env): Promise<Response> {
+export async function handleMobileDisconnect(req: Request, env: Env, ctx?: Background): Promise<Response> {
   if (!(await rateLimitAllowDurable(env.DB, `mobile-disconnect:${clientIp(req)}`, 30, 60_000))) {
     return reply({ error: "too many requests" }, 429);
   }
   const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "")?.[1];
   if (!token) return reply({ error: "unauthorized" }, 401);
   // Rows without a hash are legacy tokens still stored as plaintext.
-  await env.DB.prepare("DELETE FROM api_token WHERE token_hash = ? OR (token_hash IS NULL AND token = ?)")
-    .bind(await hashToken(token), token).run();
+  const revoked = await env.DB.prepare(
+    "DELETE FROM api_token WHERE token_hash = ? OR (token_hash IS NULL AND token = ?) RETURNING id, userId",
+  ).bind(await hashToken(token), token).first<{ id: string; userId: string }>();
+  if (revoked) {
+    closeLive(env, ctx, revoked.userId, revoked.id);
+    await env.DB.prepare("DELETE FROM live_activity WHERE device_id = ?").bind(revoked.id).run();
+  }
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 }

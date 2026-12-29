@@ -11,11 +11,13 @@ const state = mkdtempSync(join(tmpdir(), "clocked-simulator-"));
 // Isolate the simulator from the production route, credentials and email bindings.
 const config = join(state, "wrangler.json");
 writeFileSync(config, JSON.stringify({
-  name: "clocked-simulator", main: join(worker, "src/index.ts"),
+  name: "clocked-simulator", main: join(worker, "src/entry.ts"),
   compatibility_date: "2026-07-01", compatibility_flags: ["nodejs_compat"],
   assets: { directory: join(worker, "public") },
   d1_databases: [{ binding: "DB", database_name: "clocked", database_id: "local-simulator",
     migrations_dir: join(worker, "migrations") }],
+  durable_objects: { bindings: [{ name: "LIVE", class_name: "LiveAccount" }] },
+  migrations: [{ tag: "v1", new_sqlite_classes: ["LiveAccount"] }],
   vars: { BETTER_AUTH_URL: "http://127.0.0.1:8788", BETTER_AUTH_SECRET: randomBytes(32).toString("hex"),
     REPORT_TZ: "UTC" }
 }));

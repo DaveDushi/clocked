@@ -1,4 +1,5 @@
 import type { Env } from "./types";
+import { silent, type Announce } from "./live.js";
 import { orgPlan } from "./plans.js";
 import { orgIdForUser } from "./settings.js";
 import { PRIMARY_MEMBERSHIP_ORDER_SQL } from "./memberships.js";
@@ -197,7 +198,7 @@ function settingsFields({ recipients, schedule }: Delivery) {
 }
 
 /** Callers authenticate the account and authorize access to the selected team. */
-export async function handleDeliverySettings(req: Request, env: Env, target: DeliveryTarget): Promise<Response> {
+export async function handleDeliverySettings(req: Request, env: Env, target: DeliveryTarget, announce: Announce = silent): Promise<Response> {
   if (req.method === "GET") {
     if (target.kind === "team") {
       const delivery = await getTeamDelivery(env, target.organizationId);
@@ -234,6 +235,11 @@ export async function handleDeliverySettings(req: Request, env: Env, target: Del
     writes.push(env.DB.prepare("UPDATE org_settings SET report_format = ? WHERE organizationId = ?")
       .bind(reportFormat, target.organizationId));
   }
+  const previous = target.kind === "team" ? await getTeamDelivery(env, target.organizationId) : await getEffectiveDelivery(env, target);
   await env.DB.batch(writes);
+  // The timezone decides which day a session belongs to. Nothing else here shows on a timesheet.
+  if (previous.schedule.timezone !== schedule.timezone) {
+    announce(target.kind === "team" ? { team: target.organizationId } : [target.userId], ["sessions"], { push: false });
+  }
   return Response.json({ ok: true, ...settingsFields(delivery) });
 }

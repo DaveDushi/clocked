@@ -33,7 +33,10 @@ import {
 } from "./marketing-agent";
 import { buildAndSendReport, buildTeamReport, sendScheduledReports } from "./email";
 import { handleActivityIngest } from "./activity";
+import { handleMobileActivity } from "./activity-push";
 import { handleIngest } from "./ingest";
+import { announcer, closeLive, pushActivities, type Background } from "./live";
+import { handleLive } from "./live-connect";
 import { buildTimesheet } from "./report";
 import { handleHours, handleMobileHours, handleOwnManualSession, ownReport, resolvePeriod } from "./hours";
 import { handleManagerTimePolicy } from "./time-policy.js";
@@ -54,6 +57,7 @@ import {
   normalizeDeviceName,
   revokeToken,
   rotateToken,
+  tokenOwner,
   userIdForToken,
 } from "./tokens";
 import { orgPlan, planCap, planLabel } from "./plans";
@@ -74,9 +78,9 @@ import { effectiveWorkingHours, handleManagerWorkingHours } from "./working-hour
 import { getPrimaryMembership, isManagerOf, isManagerRole, normalizeMembershipDate, selectPrimaryMembership } from "./memberships";
 
 export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx?: ExecutionContext): Promise<Response> {
     try {
-      return withSecurityHeaders(await handleFetch(req, env), req);
+      return withSecurityHeaders(await handleFetch(req, env, ctx), req);
     } catch (e) {
       console.error("unhandled fetch error:", String((e as Error)?.message ?? e));
       return withSecurityHeaders(json({ error: "internal error" }, 500), req);
@@ -103,8 +107,9 @@ export default {
   },
 } satisfies ExportedHandler<Env>;
 
-async function handleFetch(req: Request, env: Env): Promise<Response> {
+async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Response> {
   const url = new URL(req.url);
+  const announce = announcer(env, ctx);
   const ip = clientIp(req);
 
   // CSRF: cookie-authenticated mutating /api/* must be same-origin.
@@ -206,7 +211,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
 
   // better-auth handles all its own endpoints (sign-up, sign-in, session, ...).
   if (url.pathname.startsWith("/api/auth/")) {
-    return makeAuth(env).handler(req);
+    return makeAuth(env, ctx).handler(req);
   }
 
   // ---- Browser (session-cookie) API: everything below is per logged-in user.
@@ -224,7 +229,9 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     if (!(await rateLimitAllowDurable(env.DB, `token-regen:${user.id}`, 5, 60 * 60_000))) {
       return json({ error: "too many requests" }, 429);
     }
-    return json(await rotateToken(env, user.id));
+    const token = await rotateToken(env, user.id);
+    closeLive(env, ctx, user.id, null);
+    return json(token);
   }
   if (url.pathname === "/api/tokens" && req.method === "GET") {
     const user = await requireActiveUser(req, env);
@@ -250,6 +257,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
     const revoked = await revokeToken(env, user.id, tokenIdMatch[1]);
+    if (revoked) closeLive(env, ctx, user.id, tokenIdMatch[1]);
     return revoked ? json({ ok: true }) : json({ error: "device token not found" }, 404);
   }
 
@@ -263,19 +271,19 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
     if (!(await rateLimitAllowDurable(env.DB, "work:" + user.id, 60, 60000))) return json({error:"Too many requests"},429);
-    return handleWork(req,env,user.id);
+    return handleWork(req,env,user.id,false,announce);
   }
 
   if (/^\/api\/(projects(?:\/|$)|team\/projects-settings$)/.test(url.pathname)) {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
-    return handleProjects(req, env, user.id);
+    return handleProjects(req, env, user.id, announce);
   }
   if (/^\/(desktop|mobile)\/projects(?:\/|$)/.test(url.pathname)) {
     const token = /^Bearer\s+(.+)$/i.exec(req.headers.get("authorization") ?? "")?.[1];
-    const id = token && await userIdForToken(env, token);
-    if (!id || !await isApproved(env, id)) return json({ error: "unauthorized" }, 401);
-    return handleProjects(req, env, id);
+    const owner = token ? await tokenOwner(env, token) : null;
+    if (!owner || !await isApproved(env, owner.userId)) return json({ error: "unauthorized" }, 401);
+    return handleProjects(req, env, owner.userId, announcer(env, ctx, owner.deviceId));
   }
 
   if (url.pathname === "/api/hours" && req.method === "GET") {
@@ -295,7 +303,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
   if (url.pathname === "/api/tracking") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
-    return handleTracking(req, env, user.id);
+    return handleTracking(req, env, user.id, announce);
   }
   // ---- Team (manager) API.
   if (url.pathname === "/api/me" && req.method === "GET") {
@@ -433,23 +441,23 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
   if (url.pathname === "/api/team/worker-permissions") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
-    return handleWorkerPermissions(req, env, user.id);
+    return handleWorkerPermissions(req, env, user.id, announce);
   }
 
   if (url.pathname === "/api/team/time-policy") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
-    return handleManagerTimePolicy(req, env, user.id);
+    return handleManagerTimePolicy(req, env, user.id, announce);
   }
   if (url.pathname === "/api/team/inactivity") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
-    return handleManagerInactivity(req, env, user.id);
+    return handleManagerInactivity(req, env, user.id, announce);
   }
   if (url.pathname === "/api/team/working-hours") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
-    return handleManagerWorkingHours(req, env, user.id);
+    return handleManagerWorkingHours(req, env, user.id, announce);
   }
   if (url.pathname === "/api/working-hours" && req.method === "GET") {
     const user = await requireActiveUser(req, env);
@@ -463,7 +471,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     const orgId = url.searchParams.get("organizationId") ?? "";
     if (!(await isManagerOf(env, user.id, orgId))) return json({ error: "forbidden" }, 403);
     if (req.method === "GET" || req.method === "POST") {
-      return handleDeliverySettings(req, env, { kind: "team", organizationId: orgId });
+      return handleDeliverySettings(req, env, { kind: "team", organizationId: orgId }, announce);
     }
   }
 
@@ -483,7 +491,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     }
     const scope = await getTeamSessionScope(env, targetId, orgId);
     if (!scope) return json({ error: "user is not in your organization" }, 403);
-    return handleManualSession(req, url, env, targetId, user.id, schedule.timezone, scope);
+    return handleManualSession(req, url, env, targetId, user.id, schedule.timezone, scope, announce);
   }
 
   // Create (or reuse) a team the caller manages. Teams are free.
@@ -502,7 +510,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     const body = (await req.json().catch(() => ({}))) as { name?: unknown };
     const name = typeof body.name === "string" ? body.name.trim().slice(0, 80) : "";
     try {
-      const organizationId = await ensureTeamOrg(env, req, user, name || undefined);
+      const organizationId = await ensureTeamOrg(env, req, user, name || undefined, ctx);
       return json({ ok: true, organizationId });
     } catch (e) {
       console.error("team create error:", String((e as Error)?.message ?? e));
@@ -516,14 +524,14 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     if (req.method !== "GET" && !(await rateLimitAllowDurable(env.DB, "tzav8:" + user.id, 60, 3600000))) {
       return json({ error: "Too many requests" }, 429);
     }
-    if (url.pathname === "/api/tzav8/document") return handleDocument(req, env, user.id);
-    return handleDuty(req, env, user.id);
+    if (url.pathname === "/api/tzav8/document") return handleDocument(req, env, user.id, announce);
+    return handleDuty(req, env, user.id, announce);
   }
 
   if (url.pathname === "/api/manual-session") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
-    return handleOwnManualSession(req, url, env, user);
+    return handleOwnManualSession(req, url, env, user, announce);
   }
 
   // Privacy: export this account's cloud data (sessions + activity aggregates).
@@ -550,6 +558,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
       return json({ error: 'send { "confirm": "DELETE" } to proceed' }, 400);
     }
     await deleteUserClockedData(env, user.id);
+    closeLive(env, ctx, user.id, null);
     return json({ ok: true });
   }
 
@@ -557,7 +566,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
     if (req.method === "GET" || req.method === "POST") {
-      return handleDeliverySettings(req, env, { kind: "personal", userId: user.id, email: user.email });
+      return handleDeliverySettings(req, env, { kind: "personal", userId: user.id, email: user.email }, announce);
     }
   }
 
@@ -599,10 +608,11 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
 
   if (url.pathname === "/desktop/work") {
     const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i,"");
-    const userId = await userIdForToken(env,token);
-    if (!userId || !await isApproved(env,userId)) return json({error:"unauthorized"},401);
-    return handleWork(req,env,userId,true);
+    const owner = await tokenOwner(env,token);
+    if (!owner || !await isApproved(env,owner.userId)) return json({error:"unauthorized"},401);
+    return handleWork(req,env,owner.userId,true,announcer(env,ctx,owner.deviceId));
   }
+  if (req.method === "GET" && (url.pathname === "/desktop/live" || url.pathname === "/mobile/live")) return handleLive(req, env);
   // ---- Desktop-app (Bearer-token) API.
   if (req.method === "GET" && url.pathname === "/desktop/me") {
     const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "")?.[1];
@@ -628,24 +638,30 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
   }
   if (req.method === "POST" && url.pathname === "/desktop/exchange") return handleDesktopExchange(req, env);
   if (req.method === "POST" && url.pathname === "/mobile/exchange") return handleMobileExchange(req, env);
-  if (req.method === "POST" && url.pathname === "/mobile/disconnect") return handleMobileDisconnect(req, env);
-  if (url.pathname === "/mobile/sessions" || url.pathname === "/mobile/manual-session" || (url.pathname === "/mobile/hours" && req.method === "GET")) {
+  if (req.method === "POST" && url.pathname === "/mobile/disconnect") return handleMobileDisconnect(req, env, ctx);
+  if (url.pathname === "/mobile/sessions" || url.pathname === "/mobile/activity" || url.pathname === "/mobile/manual-session" || (url.pathname === "/mobile/hours" && req.method === "GET")) {
     if (!(await rateLimitAllowDurable(env.DB, `mobile:${ip}`, 120, 60_000))) {
       return json({ error: "too many requests" }, 429);
     }
     const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
-    const userId = await userIdForToken(env, bearer);
-    if (!userId) return json({ error: "unauthorized" }, 401);
+    const owner = await tokenOwner(env, bearer);
+    if (!owner) return json({ error: "unauthorized" }, 401);
+    const { userId, deviceId } = owner;
     if (!(await rateLimitAllowDurable(env.DB, `mobile:user:${userId}`, 120, 60_000))) {
       return json({ error: "too many requests" }, 429);
     }
     if (!(await isApproved(env, userId))) return json({ error: "account pending approval" }, 403);
+    const announce = announcer(env, ctx, deviceId);
+    if (url.pathname === "/mobile/activity") {
+      // The state may have changed before the server could reach this activity.
+      return handleMobileActivity(req, env, owner, () => pushActivities(env, ctx, userId));
+    }
     if (url.pathname === "/mobile/manual-session") {
       const row = await env.DB.prepare("SELECT email FROM user WHERE id = ?").bind(userId).first<{ email: string }>();
       if (!row) return json({ error: "unauthorized" }, 401);
-      return handleOwnManualSession(req, url, env, { id: userId, email: row.email });
+      return handleOwnManualSession(req, url, env, { id: userId, email: row.email }, announce);
     }
-    return url.pathname === "/mobile/hours" ? handleMobileHours(url, env, userId) : handleMobileSessions(req, env, userId);
+    return url.pathname === "/mobile/hours" ? handleMobileHours(url, env, userId) : handleMobileSessions(req, env, userId, undefined, announce);
   }
   if (req.method === "POST" && url.pathname === "/sessions") {
     if (!(await rateLimitAllowDurable(env.DB, `sessions:${ip}`, 60, 60_000))) {
@@ -820,6 +836,7 @@ async function deleteUserClockedData(env: Env, userId: string): Promise<void> {
     env.DB.prepare(`DELETE FROM mobile_session WHERE user_id = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM api_token WHERE userId = ?`).bind(userId),
+    env.DB.prepare(`DELETE FROM live_activity WHERE user_id = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM user_settings WHERE userId = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM settings WHERE instr(key, ?) = 1`).bind(`user:${userId}:sent:`),
     env.DB.prepare(`DELETE FROM session_deletions WHERE user_id = ?`).bind(userId),

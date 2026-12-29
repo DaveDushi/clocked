@@ -1,4 +1,5 @@
 import type { Env } from "./types";
+import { silent, type Announce } from "./live.js";
 import { isManagerOf } from "./memberships.js";
 
 export interface TimePolicy {
@@ -52,7 +53,7 @@ export async function getTimePolicy(env: Env, organizationId: string): Promise<T
   } : DEFAULT_TIME_POLICY;
 }
 
-export async function handleManagerTimePolicy(req: Request, env: Env, actorId: string): Promise<Response> {
+export async function handleManagerTimePolicy(req: Request, env: Env, actorId: string, announce: Announce = silent): Promise<Response> {
   const orgId = new URL(req.url).searchParams.get("organizationId") ?? "";
   if (!(await isManagerOf(env, actorId, orgId))) {
     return Response.json({ error: "forbidden" }, { status: 403 });
@@ -70,6 +71,7 @@ export async function handleManagerTimePolicy(req: Request, env: Env, actorId: s
       long_break_minutes = excluded.long_break_minutes, overtime_mode = excluded.overtime_mode, overtime_threshold_minutes = excluded.overtime_threshold_minutes`)
       .bind(orgId, policy.paidLunchMinutes, policy.lunchMinMinutes, policy.lunchMaxMinutes, policy.longBreakMinutes,
         policy.overtime.mode, policy.overtime.mode === "disabled" ? 480 : policy.overtime.thresholdMinutes).run();
+    announce({ team: orgId }, ["policy"]);
   }
   return Response.json({ policy: await getTimePolicy(env, orgId) });
 }

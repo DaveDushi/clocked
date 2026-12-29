@@ -150,6 +150,7 @@ export async function mintToken(env: Env, userId: string, name: string): Promise
 
 /** Revoke one device token owned by this user. */
 export async function revokeToken(env: Env, userId: string, id: string): Promise<boolean> {
+  await env.DB.prepare("DELETE FROM live_activity WHERE user_id = ? AND device_id = ?").bind(userId, id).run();
   const result = await env.DB.prepare("DELETE FROM api_token WHERE userId = ? AND id = ?")
     .bind(userId, id)
     .run();
@@ -158,29 +159,48 @@ export async function revokeToken(env: Env, userId: string, id: string): Promise
 
 /** Revoke existing token(s) and issue a new one (full secret returned once). */
 export async function rotateToken(env: Env, userId: string): Promise<TokenView> {
-  await env.DB.prepare("DELETE FROM api_token WHERE userId = ?").bind(userId).run();
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM api_token WHERE userId = ?").bind(userId),
+    env.DB.prepare("DELETE FROM live_activity WHERE user_id = ?").bind(userId),
+  ]);
   const token = generateToken();
   const summary = await insertHashed(env, userId, token, "Regenerated device");
   return { token, ...summary, exists: true, created: true };
 }
 
+export interface TokenOwner { userId: string; deviceId: string }
+
+const SEEN_INTERVAL_MS = 10 * 60_000;
+
+/** Record that a device used its token, at most every ten minutes. */
+async function markSeen(env: Env, deviceId: string, seen: string | null): Promise<void> {
+  // Older servers stored "1", which is not a date and counts as due.
+  if (seen && Date.now() - Date.parse(seen) < SEEN_INTERVAL_MS) return;
+  await setSetting(env, `device:${deviceId}:connected`, new Date().toISOString());
+}
+
+export async function userIdForToken(env: Env, token: string): Promise<string | null> {
+  return (await tokenOwner(env, token))?.userId ?? null;
+}
+
 /**
- * Resolve a raw Bearer token value to its owning userId, or null.
+ * Resolve a raw Bearer token value to its owning account and device, or null.
  * Supports hashed rows and legacy plaintext; upgrades legacy on hit.
  */
-export async function userIdForToken(env: Env, token: string): Promise<string | null> {
+export async function tokenOwner(env: Env, token: string): Promise<TokenOwner | null> {
   if (!token || token.length < 8) return null;
 
   const tokenHash = await hashToken(token);
 
   const byHash = await env.DB.prepare(
-    `SELECT userId, id FROM api_token WHERE token_hash = ? LIMIT 1`,
+    `SELECT userId, id, (SELECT value FROM settings WHERE key = 'device:' || api_token.id || ':connected') AS seen
+       FROM api_token WHERE token_hash = ? LIMIT 1`,
   )
     .bind(tokenHash)
-    .first<{ userId: string; id: string }>();
+    .first<{ userId: string; id: string; seen: string | null }>();
   if (byHash?.userId) {
-    await setSetting(env, `device:${byHash.id}:connected`, new Date().toISOString());
-    return byHash.userId;
+    await markSeen(env, byHash.id, byHash.seen);
+    return { userId: byHash.userId, deviceId: byHash.id };
   }
 
   // Legacy plaintext PK lookup.
@@ -204,6 +224,6 @@ export async function userIdForToken(env: Env, token: string): Promise<string | 
   } catch {
     /* concurrent upgrade — auth still succeeded */
   }
-  await setSetting(env, `device:${byPlain.id}:connected`, new Date().toISOString());
-  return byPlain.userId;
+  await markSeen(env, byPlain.id, null);
+  return { userId: byPlain.userId, deviceId: byPlain.id };
 }

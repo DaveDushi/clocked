@@ -1,4 +1,5 @@
 import type { Env } from "./types";
+import { silent, type Announce } from "./live.js";
 import { getPrimaryMembership, isManagerOf, isManagerRole } from "./memberships.js";
 import { getSetting, setSetting } from "./settings.js";
 
@@ -33,7 +34,7 @@ export async function dutyEnabled(env: Env, userId: string, organizationId?: str
   return !primary || (primary.plan === "single" && isManagerRole(primary.role)) || teamDutyEnabled(env, primary.organizationId);
 }
 
-export async function handleWorkerPermissions(req: Request, env: Env, actorId: string): Promise<Response> {
+export async function handleWorkerPermissions(req: Request, env: Env, actorId: string, announce: Announce = silent): Promise<Response> {
   const organizationId = new URL(req.url).searchParams.get("organizationId") ?? "";
   if (!(await isManagerOf(env, actorId, organizationId))) return Response.json({ error: "forbidden" }, { status: 403 });
   if (req.method !== "GET" && req.method !== "POST") {
@@ -49,6 +50,8 @@ export async function handleWorkerPermissions(req: Request, env: Env, actorId: s
       await setSetting(env, "org:" + organizationId + ":tzav8", body.tzav8Enabled ? "1" : "0");
     }
     await setSetting(env, `org:${organizationId}:worker_edit_permission`, body.permission);
+    // Reserve duty appears in timesheets, so turning it on or off changes them too.
+    announce({ team: organizationId }, "tzav8Enabled" in body ? ["policy", "sessions"] : ["policy"], { push: false });
   }
   return Response.json({ permission: await getWorkerEditPermission(env, organizationId), ...(await teamDutyEnabled(env, organizationId) ? { tzav8Enabled: true } : {}) });
 }

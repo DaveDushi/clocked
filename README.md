@@ -373,6 +373,33 @@ provisioning, and an existing individual account joining a team against an
 isolated local Worker and D1 database. Add `-- --serve` to inspect the fixture.
 It has no email credentials and does not send external email.
 
+### Live sync
+
+Changes made on one device or in the dashboard reach the account's other
+connected devices in about a second. Each app keeps one WebSocket open to the
+Worker, which holds an account's connections in a `LiveAccount` Durable Object.
+The Worker only says what changed. Devices then fetch it from the usual
+endpoints, so older app versions keep working and nothing depends on the
+connection.
+
+To roll it out, apply `0034_live_activity.sql` and deploy the Worker. That deploy
+creates the Durable Object class, so `wrangler rollback` cannot go back past it.
+
+iPhone Lock Screen updates also need an APNs key from the Apple Developer
+account. Create a key with **Apple Push Notifications service** enabled for both
+sandbox and production, then set:
+
+```sh
+npx wrangler secret put APNS_KEY       # the contents of the .p8 file
+npx wrangler secret put APNS_KEY_ID    # the key's 10-character ID
+npx wrangler secret put APNS_TEAM_ID   # the 10-character team ID
+```
+
+Until all three are set, Lock Screen updates are skipped and everything else works.
+
+Run `npm run verify:live` in `worker` to test live sync with real WebSocket
+clients against a temporary local Worker and database. It does not contact Apple.
+
 ### Manager-assigned working hours
 
 In the dashboard, open **Team > Working hours**. Choose **Team default**, set
@@ -428,6 +455,8 @@ against the `clocked` D1 database can run them.
 | GET    | `/api/hours?period=YYYY-MM` | Cookie  | this account's per-day hours (dashboard)         |
 | POST   | `/sessions`                 | Bearer  | ingest synced sessions for the token's account (upsert by id) |
 | POST   | `/activity`                 | Bearer  | app totals from older desktop versions |
+| GET    | `/desktop/live`, `/mobile/live` | Bearer | WebSocket that reports changes (see Live sync) |
+| POST, DELETE | `/mobile/activity`    | Bearer  | register or remove a Lock Screen activity's push token |
 | GET    | `/preview?period=YYYY-MM`   | Cookie  | this account's report body (no email)            |
 | POST   | `/send-test?period=YYYY-MM` | Cookie  | build **and email** this account's report now (bypasses gate) |
 

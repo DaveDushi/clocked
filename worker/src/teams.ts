@@ -1,4 +1,5 @@
 import { makeAuth } from "./auth-server";
+import { announce, type Background } from "./live";
 import { orgPlan } from "./plans";
 import type { Env } from "./types";
 
@@ -39,7 +40,9 @@ export async function ensureTeamOrg(
   req: Request,
   user: { id: string; email: string },
   name?: string,
+  ctx?: Background,
 ): Promise<string> {
+  const changed = (team: string) => announce(env, ctx, { team }, ["projects", "policy"], { urgent: true });
   const owned = await env.DB.prepare(
     `SELECT o.id AS id, o.metadata AS metadata
        FROM member m JOIN organization o ON o.id = m.organizationId
@@ -58,6 +61,7 @@ export async function ensureTeamOrg(
   const personal = orgs[0];
   if (personal) {
     await setOrgPlan(env, personal.id, "team", label);
+    changed(personal.id);
     return personal.id;
   }
 
@@ -68,12 +72,13 @@ export async function ensureTeamOrg(
       .replace(/^-+|-+$/g, "")
       .slice(0, 36) || "team";
   const slug = base + "-" + Math.random().toString(36).slice(2, 6);
-  const created = await makeAuth(env).api.createOrganization({
+  const created = await makeAuth(env, ctx).api.createOrganization({
     body: { name: label, slug },
     headers: req.headers,
   });
   const orgId = (created as { id?: string } | null)?.id;
   if (!orgId) throw new Error("could not create team organization");
   await setOrgPlan(env, orgId, "team");
+  changed(orgId);
   return orgId;
 }

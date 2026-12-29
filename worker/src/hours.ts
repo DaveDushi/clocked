@@ -1,5 +1,6 @@
 import { breakStats } from "./break-stats.js";
 import { getEffectiveDelivery, getTeamDelivery } from "./delivery.js";
+import { silent, type Announce } from "./live.js";
 import { handleManualSession } from "./manual-session.js";
 import { getPrimaryMembership, isManagerRole } from "./memberships.js";
 import { rateLimitAllowDurable } from "./rate-limit.js";
@@ -77,7 +78,7 @@ async function editTarget(env: Env, work: Awaited<ReturnType<typeof workState>>,
 }
 
 /** The dashboard and paired devices share the same scope, authorization and write budget. */
-export async function handleOwnManualSession(req: Request, url: URL, env: Env, user: Account) {
+export async function handleOwnManualSession(req: Request, url: URL, env: Env, user: Account, announce: Announce = silent) {
   const work = await workState(env, user.id);
   const target = await editTarget(env, work, url);
   if (!target) return json({ error: "Select a current team." }, 403);
@@ -91,7 +92,7 @@ export async function handleOwnManualSession(req: Request, url: URL, env: Env, u
   }
   const { schedule } = target.selected ? await getTeamDelivery(env, target.selected)
     : await getEffectiveDelivery(env, { userId: user.id, email: user.email });
-  return handleManualSession(req, url, env, user.id, user.id, schedule.timezone, workScope(work.changes, target.selected || null));
+  return handleManualSession(req, url, env, user.id, user.id, schedule.timezone, workScope(work.changes, target.selected || null), announce);
 }
 
 /**
