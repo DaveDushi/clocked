@@ -12,7 +12,7 @@ An account's recorded work for a selected calendar month or seven-day period. Ea
 Elapsed time covered by at least one session. Overlapping sessions from multiple computers count once.
 
 **Project totals**:
-Time attributed to projects through optional activity tracking. These totals are separate from worked time based on presence.
+Worked time divided among projects. Each minute of worked time belongs to one project or is unassigned, so project totals plus unassigned time always equal worked time. They never come from which apps, windows or sites were used.
 
 **Timesheet delivery**:
 The recipients and weekly, every-two-weeks, twice-monthly, or monthly schedule used to send an account's timesheet. A team controls delivery for its members; a solo account controls its own delivery.

@@ -45,39 +45,28 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
          CREATE INDEX IF NOT EXISTS idx_sessions_synced ON sessions(synced);
-         CREATE TABLE IF NOT EXISTS activity (
-            id       INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts_utc   TEXT NOT NULL,
-            app      TEXT NOT NULL,
-            title    TEXT NOT NULL,
-            project  TEXT NOT NULL,
-            secs     INTEGER NOT NULL,
-            context  TEXT NOT NULL DEFAULT ''
+         -- Project switches, sent and unsent. See projects.rs.
+         CREATE TABLE IF NOT EXISTS project_changes (
+            id         TEXT PRIMARY KEY,
+            scope      TEXT NOT NULL,
+            project_id TEXT,
+            at_ms      INTEGER NOT NULL,
+            synced     INTEGER NOT NULL DEFAULT 0
          );
-         CREATE INDEX IF NOT EXISTS idx_activity_ts ON activity(ts_utc);
-         -- Daily app/project aggregates ready to sync (no titles ever leave the machine).
-         CREATE TABLE IF NOT EXISTS activity_day (
-            day      TEXT NOT NULL,
-            app      TEXT NOT NULL,
-            project  TEXT NOT NULL,
-            secs     INTEGER NOT NULL,
-            synced   INTEGER NOT NULL DEFAULT 0,
-            PRIMARY KEY (day, app, project)
+         CREATE INDEX IF NOT EXISTS idx_project_changes_time ON project_changes(scope, at_ms);
+         -- Projects made, finished or reopened here and not sent yet.
+         CREATE TABLE IF NOT EXISTS project_edits (
+            seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind       TEXT NOT NULL,
+            scope      TEXT NOT NULL,
+            project_id TEXT NOT NULL,
+            name       TEXT NOT NULL,
+            color      TEXT NOT NULL
          );
-         CREATE INDEX IF NOT EXISTS idx_activity_day_synced ON activity_day(synced);",
+         -- Ids given out here, and the account's id for the same project.
+         CREATE TABLE IF NOT EXISTS project_alias (local_id TEXT PRIMARY KEY, id TEXT NOT NULL);
+         CREATE TABLE IF NOT EXISTS project_hidden (project_id TEXT PRIMARY KEY);",
     )?;
-    // Older installs created `activity` without `context` — add it if missing.
-    let has_context: bool = conn
-        .prepare("PRAGMA table_info(activity)")?
-        .query_map([], |r| r.get::<_, String>(1))?
-        .filter_map(|c| c.ok())
-        .any(|name| name == "context");
-    if !has_context {
-        let _ = conn.execute(
-            "ALTER TABLE activity ADD COLUMN context TEXT NOT NULL DEFAULT ''",
-            [],
-        );
-    }
     // Older installs created `sessions` before historical timezone capture.
     let has_timezone: bool = conn
         .prepare("PRAGMA table_info(sessions)")?
@@ -87,19 +76,48 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
     if !has_timezone {
         let _ = conn.execute("ALTER TABLE sessions ADD COLUMN timezone TEXT", []);
     }
-    // One-time scrub: blank historical titles so older installs don't keep a
-    // sensitive title corpus after upgrading to privacy defaults.
-    let scrubbed = meta_get(conn, "titles_scrubbed_v1")?.as_deref() == Some("1");
-    if !scrubbed {
-        let _ = conn.execute("UPDATE activity SET title = ''", []);
-        meta_set(conn, "titles_scrubbed_v1", "1")?;
+    if let Err(e) = drop_legacy_activity(conn) {
+        crate::logln!("could not remove old app activity yet: {e}");
+    }
+    Ok(())
+}
+
+/// Older versions recorded which apps, window titles and sites were used. Drop
+/// those tables, then rewrite the file once so nothing is left in its free pages.
+fn drop_legacy_activity(conn: &Connection) -> rusqlite::Result<()> {
+    const DONE: &str = "activity_dropped_v1";
+    let had_tables: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master
+                         WHERE type = 'table' AND name IN ('activity', 'activity_day'))",
+        [],
+        |r| r.get(0),
+    )?;
+    if had_tables {
+        // An older version ran again after the cleanup: the flag no longer holds.
+        conn.execute_batch(
+            "BEGIN;
+             DROP TABLE IF EXISTS activity;
+             DROP TABLE IF EXISTS activity_day;
+             DELETE FROM meta WHERE key IN
+                 ('activity_dropped_v1', 'titles_scrubbed_v1', 'synced_track_projects');
+             COMMIT;",
+        )?;
+    }
+    if meta_get(conn, DONE)?.is_some() {
+        return Ok(());
+    }
+    conn.execute_batch("VACUUM")?;
+    // The write-ahead log can still hold the old pages.
+    let busy: i64 = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+    if busy == 0 {
+        meta_set(conn, DONE, "1")?;
     }
     Ok(())
 }
 
 /// UTC instant of local midnight for the calendar day containing `now`. Used to
 /// bound "today" queries to the user's wall-clock day.
-fn local_day_start(now: DateTime<Utc>) -> DateTime<Utc> {
+pub fn local_day_start(now: DateTime<Utc>) -> DateTime<Utc> {
     let local_now = now.with_timezone(&Local);
     let day_start_local = Local
         .with_ymd_and_hms(
@@ -157,6 +175,27 @@ fn clock_in_with_timezone(
         "INSERT INTO sessions (id, start_utc, start_reason, timezone, synced)
          VALUES (?1, ?2, ?3, ?4, 0)",
         params![id, fmt(now), reason, timezone],
+    )?;
+    Ok(true)
+}
+
+/// Record a finished span next to whatever session is open, e.g. away time the
+/// user says was worked. No-op (returns `false`) when the span is empty.
+pub fn insert_closed(
+    conn: &Connection,
+    reason: &str,
+    start: DateTime<Utc>,
+    end: DateTime<Utc>,
+) -> rusqlite::Result<bool> {
+    if end <= start {
+        return Ok(false);
+    }
+    let id = uuid::Uuid::new_v4().to_string();
+    let timezone = iana_time_zone::get_timezone().ok();
+    conn.execute(
+        "INSERT INTO sessions (id, start_utc, end_utc, start_reason, end_reason, timezone, synced)
+         VALUES (?1, ?2, ?3, ?4, ?4, ?5, 0)",
+        params![id, fmt(start), fmt(end), reason, timezone],
     )?;
     Ok(true)
 }
@@ -237,11 +276,13 @@ pub fn recover_crashed(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Resul
     Ok(true)
 }
 
-/// Total seconds present so far during the local calendar day containing `now`
-/// (open session counted up to `now`). Used for the Windows tray tooltip; the
-/// macOS menu doesn't surface it yet.
+/// The parts of sessions that fall in the local calendar day containing `now`
+/// (open session counted up to `now`).
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn today_total_secs(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Result<i64> {
+pub fn today_spans(
+    conn: &Connection,
+    now: DateTime<Utc>,
+) -> rusqlite::Result<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
     let day_start = local_day_start(now);
 
     let mut stmt = conn.prepare(
@@ -251,7 +292,7 @@ pub fn today_total_secs(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Resu
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
     })?;
 
-    let mut total = 0i64;
+    let mut spans = Vec::new();
     for row in rows {
         let (s, e) = row?;
         let start = parse(&s);
@@ -259,236 +300,18 @@ pub fn today_total_secs(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Resu
         let seg_start = start.max(day_start);
         let seg_end = end.min(now);
         if seg_end > seg_start {
-            total += (seg_end - seg_start).num_seconds();
+            spans.push((seg_start, seg_end));
         }
     }
-    Ok(total)
+    Ok(spans)
 }
 
-/// Record a foreground activity segment: `secs` credited to `project`, tagged
-/// with the app, optional full title (opt-in), and privacy-safe context (domain
-/// / document). Raw rows stay local; daily aggregates sync without titles/context.
-#[cfg(test)]
-pub fn record_activity(
-    conn: &Connection,
-    now: DateTime<Utc>,
-    app: &str,
-    title: &str,
-    project: &str,
-    secs: i64,
-) -> rusqlite::Result<()> {
-    record_activity_full(conn, now, app, title, "", project, secs)
-}
-
-/// Like [`record_activity`] with an explicit context label.
+/// Total seconds present so far today. Used for the Windows tray tooltip; the
+/// macOS menu doesn't surface it yet.
 #[cfg_attr(not(windows), allow(dead_code))]
-pub fn record_activity_full(
-    conn: &Connection,
-    now: DateTime<Utc>,
-    app: &str,
-    title: &str,
-    context: &str,
-    project: &str,
-    secs: i64,
-) -> rusqlite::Result<()> {
-    if secs < 1 {
-        return Ok(());
-    }
-    conn.execute(
-        "INSERT INTO activity (ts_utc, app, title, project, secs, context)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![fmt(now), app, title, project, secs, context],
-    )?;
-    // Roll into the local calendar day aggregate for sync (no title/context).
-    let day = now.with_timezone(&Local).format("%Y-%m-%d").to_string();
-    conn.execute(
-        "INSERT INTO activity_day (day, app, project, secs, synced)
-         VALUES (?1, ?2, ?3, ?4, 0)
-         ON CONFLICT(day, app, project) DO UPDATE SET
-           secs = activity_day.secs + excluded.secs,
-           synced = 0",
-        params![day, app, project, secs],
-    )?;
-    Ok(())
-}
-
-/// Delete activity samples older than `retention_days`. Returns rows removed.
-pub fn prune_activity(
-    conn: &Connection,
-    now: DateTime<Utc>,
-    retention_days: i64,
-) -> rusqlite::Result<usize> {
-    let days = retention_days.max(7); // never prune more aggressively than a week
-    let cutoff = now - chrono::Duration::days(days);
-    let n = conn.execute(
-        "DELETE FROM activity WHERE ts_utc < ?1",
-        params![fmt(cutoff)],
-    )?;
-    // Drop day aggregates older than retention (keep a little longer for reports).
-    let day_cutoff = (now - chrono::Duration::days(days))
-        .with_timezone(&Local)
-        .format("%Y-%m-%d")
-        .to_string();
-    let _ = conn.execute(
-        "DELETE FROM activity_day WHERE day < ?1",
-        params![day_cutoff],
-    )?;
-    Ok(n)
-}
-
-/// A daily app/project total ready to sync (no window titles).
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct ActivityDayRow {
-    pub day: String,
-    pub app: String,
-    pub project: String,
-    pub secs: i64,
-}
-
-/// Unsynced daily activity aggregates (titles never included).
-pub fn unsynced_activity(conn: &Connection) -> rusqlite::Result<Vec<ActivityDayRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT day, app, project, secs FROM activity_day
-          WHERE synced = 0 AND secs > 0
-          ORDER BY day, project, app
-          LIMIT 2000",
-    )?;
-    let rows = stmt.query_map([], |r| {
-        Ok(ActivityDayRow {
-            day: r.get(0)?,
-            app: r.get(1)?,
-            project: r.get(2)?,
-            secs: r.get(3)?,
-        })
-    })?;
-    rows.collect()
-}
-
-/// Mark day aggregates as synced after the Worker accepts them.
-pub fn mark_activity_synced(
-    conn: &Connection,
-    rows: &[(String, String, String)],
-) -> rusqlite::Result<()> {
-    let tx = conn.unchecked_transaction()?;
-    for (day, app, project) in rows {
-        tx.execute(
-            "UPDATE activity_day SET synced = 1
-              WHERE day = ?1 AND app = ?2 AND project = ?3",
-            params![day, app, project],
-        )?;
-    }
-    tx.commit()
-}
-
-/// Re-queue all day aggregates (endpoint change).
-pub fn reset_activity_synced(conn: &Connection) -> rusqlite::Result<usize> {
-    conn.execute("UPDATE activity_day SET synced = 0 WHERE synced = 1", [])
-}
-
-/// Seconds per app today, busiest first (local day).
-#[allow(dead_code)] // Available for tray/settings drill-down; tray uses by_project today.
-pub fn today_by_app(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Result<Vec<(String, i64)>> {
-    let day_start = local_day_start(now);
-    let mut stmt = conn.prepare(
-        "SELECT app, SUM(secs) AS total
-           FROM activity
-          WHERE ts_utc >= ?1 AND app <> ''
-          GROUP BY app
-          ORDER BY total DESC",
-    )?;
-    let rows = stmt.query_map(params![fmt(day_start)], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })?;
-    rows.collect()
-}
-
-/// Top privacy-safe contexts today (domains / document names), busiest first.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn today_by_context(
-    conn: &Connection,
-    now: DateTime<Utc>,
-) -> rusqlite::Result<Vec<(String, i64)>> {
-    let day_start = local_day_start(now);
-    let mut stmt = conn.prepare(
-        "SELECT context, SUM(secs) AS total
-           FROM activity
-          WHERE ts_utc >= ?1 AND context <> ''
-          GROUP BY context
-          ORDER BY total DESC",
-    )?;
-    let rows = stmt.query_map(params![fmt(day_start)], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })?;
-    rows.collect()
-}
-
-/// Unassigned apps with enough time to be worth a Settings nudge
-/// (≥ 30 minutes all-time). Excludes already-assigned and ignored apps.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn suggest_assignments(
-    conn: &Connection,
-    rules: &crate::rules::Rules,
-    limit: usize,
-) -> rusqlite::Result<Vec<(String, i64)>> {
-    let mut stmt = conn.prepare(
-        "SELECT app, SUM(secs) AS total
-           FROM activity
-          WHERE app <> ''
-          GROUP BY app
-          HAVING total >= 1800
-          ORDER BY total DESC
-          LIMIT 40",
-    )?;
-    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
-    let mut out = Vec::new();
-    for row in rows {
-        let (app, secs) = row?;
-        if rules.assigned(&app).is_some() || rules.is_ignored(&app) {
-            continue;
-        }
-        out.push((app, secs));
-        if out.len() >= limit {
-            break;
-        }
-    }
-    Ok(out)
-}
-
-/// Seconds attributed to each project during the local calendar day containing
-/// `now`, busiest first. Powers the tray's "Today by project" breakdown.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn today_by_project(
-    conn: &Connection,
-    now: DateTime<Utc>,
-) -> rusqlite::Result<Vec<(String, i64)>> {
-    let day_start = local_day_start(now);
-    let mut stmt = conn.prepare(
-        "SELECT project, SUM(secs) AS total
-           FROM activity
-          WHERE ts_utc >= ?1
-          GROUP BY project
-          ORDER BY total DESC",
-    )?;
-    let rows = stmt.query_map(params![fmt(day_start)], |r| {
-        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-    })?;
-    rows.collect()
-}
-
-/// Distinct apps ever seen, busiest first, capped at `limit`. Powers the
-/// Settings → Projects list so the user assigns real apps, not typed guesses.
-#[cfg_attr(not(windows), allow(dead_code))]
-pub fn apps_seen(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<String>> {
-    let mut stmt = conn.prepare(
-        "SELECT app, SUM(secs) AS total
-           FROM activity
-          WHERE app <> ''
-          GROUP BY app
-          ORDER BY total DESC
-          LIMIT ?1",
-    )?;
-    let rows = stmt.query_map(params![limit as i64], |r| r.get::<_, String>(0))?;
-    rows.collect()
+pub fn today_total_secs(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Result<i64> {
+    let spans = today_spans(conn, now)?;
+    Ok(spans.iter().map(|(s, e)| (*e - *s).num_seconds()).sum())
 }
 
 /// Closed sessions and a snapshot of live presence through the last heartbeat.
@@ -742,109 +565,66 @@ mod tests {
     }
 
     #[test]
-    fn today_by_project_sums_and_orders_todays_activity() {
+    fn insert_closed_leaves_the_open_session_running() {
         let c = mem();
-        let now = Utc::now();
-        // Two Coding samples and one Email sample, all "today".
-        record_activity(&c, now, "code.exe", "main.rs", "Coding", 60).unwrap();
-        record_activity(&c, now, "code.exe", "db.rs", "Coding", 60).unwrap();
-        record_activity(&c, now, "outlook.exe", "Inbox", "Email", 60).unwrap();
-        // A sample from two days ago must be excluded from "today".
-        record_activity(
-            &c,
-            now - chrono::Duration::days(2),
-            "code.exe",
-            "old",
-            "Coding",
-            3600,
-        )
-        .unwrap();
+        clock_in(&c, "active", t("2026-06-29T10:30:00Z")).unwrap();
+        let (start, end) = (t("2026-06-29T10:00:00Z"), t("2026-06-29T10:30:00Z"));
+        assert!(insert_closed(&c, "reclaimed", start, end).unwrap());
+        assert!(!insert_closed(&c, "reclaimed", end, end).unwrap());
+        assert_eq!(open_session_start(&c).unwrap(), Some(end));
 
-        let breakdown = today_by_project(&c, now).unwrap();
-        assert_eq!(
-            breakdown,
-            vec![("Coding".to_string(), 120), ("Email".to_string(), 60)]
-        );
-    }
-
-    #[test]
-    fn apps_seen_lists_distinct_apps_busiest_first() {
-        let c = mem();
-        let now = Utc::now();
-        record_activity(&c, now, "code.exe", "a", "Coding", 60).unwrap();
-        record_activity(&c, now, "code.exe", "b", "Coding", 60).unwrap();
-        record_activity(&c, now, "chrome.exe", "c", "Browsing", 60).unwrap();
-        record_activity(&c, now, "", "no-app", "X", 999).unwrap(); // blank app excluded
-
-        assert_eq!(
-            apps_seen(&c, 10).unwrap(),
-            vec!["code.exe".to_string(), "chrome.exe".to_string()]
-        );
-        // Limit is honored (busiest kept).
-        assert_eq!(apps_seen(&c, 1).unwrap(), vec!["code.exe".to_string()]);
-    }
-
-    #[test]
-    fn prune_activity_drops_old_rows() {
-        let c = mem();
-        let now = Utc::now();
-        record_activity(&c, now, "code.exe", "", "Coding", 60).unwrap();
-        record_activity(
-            &c,
-            now - chrono::Duration::days(120),
-            "old.exe",
-            "",
-            "Old",
-            60,
-        )
-        .unwrap();
-        let n = prune_activity(&c, now, 90).unwrap();
-        assert!(n >= 1);
-        assert_eq!(
-            today_by_project(&c, now).unwrap(),
-            vec![("Coding".into(), 60)]
-        );
-    }
-
-    #[test]
-    fn activity_day_aggregates_and_unsynced() {
-        let c = mem();
-        let now = Utc::now();
-        record_activity(&c, now, "code.exe", "secret", "Coding", 60).unwrap();
-        record_activity(&c, now, "code.exe", "other", "Coding", 30).unwrap();
-        let pending = unsynced_activity(&c).unwrap();
+        let pending = unsynced(&c).unwrap();
         assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].app, "code.exe");
-        assert_eq!(pending[0].project, "Coding");
-        assert_eq!(pending[0].secs, 90);
-        // Titles never appear in the sync payload.
-        let keys = vec![(
-            pending[0].day.clone(),
-            pending[0].app.clone(),
-            pending[0].project.clone(),
-        )];
-        mark_activity_synced(&c, &keys).unwrap();
-        assert!(unsynced_activity(&c).unwrap().is_empty());
+        assert_eq!(parse(&pending[0].start_utc), start);
+        assert_eq!(parse(&pending[0].end_utc), end);
     }
 
     #[test]
-    fn today_by_context_groups_domains() {
-        let c = mem();
-        let now = Utc::now();
-        record_activity_full(&c, now, "chrome.exe", "", "github.com", "Coding", 120).unwrap();
-        record_activity_full(&c, now, "chrome.exe", "", "github.com", "Coding", 60).unwrap();
-        record_activity_full(
-            &c,
-            now,
-            "chrome.exe",
-            "",
-            "news.ycombinator.com",
-            "Browsing",
-            30,
-        )
-        .unwrap();
-        let ctx = today_by_context(&c, now).unwrap();
-        assert_eq!(ctx[0], ("github.com".into(), 180));
-        assert_eq!(ctx[1], ("news.ycombinator.com".into(), 30));
+    fn legacy_app_activity_is_erased_from_the_file() {
+        const SECRET: &str = "Quarterly-Merger-Secret-Title";
+        let dir = std::env::temp_dir().join(format!("clocked-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("clocked.db");
+        let holds_secret = || {
+            std::fs::read_dir(&dir).unwrap().any(|entry| {
+                let bytes = std::fs::read(entry.unwrap().path()).unwrap();
+                bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes())
+            })
+        };
+        let add_legacy_tables = |c: &Connection| {
+            c.execute_batch(
+                "CREATE TABLE activity (id INTEGER PRIMARY KEY, title TEXT NOT NULL);
+                 CREATE TABLE activity_day (day TEXT PRIMARY KEY, app TEXT NOT NULL);",
+            )
+            .unwrap();
+            for _ in 0..200 {
+                c.execute("INSERT INTO activity (title) VALUES (?1)", [SECRET])
+                    .unwrap();
+            }
+        };
+        let tables = |c: &Connection| -> i64 {
+            c.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE name LIKE 'activity%'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        {
+            let c = Connection::open(&path).unwrap();
+            init_schema(&c).unwrap();
+            clock_in(&c, "resume", t("2026-06-29T10:00:00Z")).unwrap();
+            // An older version writes its tables, before or after the cleanup ran.
+            add_legacy_tables(&c);
+            assert!(holds_secret());
+            init_schema(&c).unwrap();
+            assert_eq!(tables(&c), 0);
+            assert!(!holds_secret());
+            assert!(meta_get(&c, "activity_dropped_v1").unwrap().is_some());
+            assert!(open_session_start(&c).unwrap().is_some());
+            init_schema(&c).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -34,13 +34,11 @@ January; `/year?year=2025` opens any earlier year. Managers cannot see anyone el
 
 Most trackers make you babysit a timer. clocked uses what the operating system knows
 (unlock, lock, idle, sleep) so freelancers and small teams get honest hours
-without screenshots or keylogging. By default it only tracks **presence**
-(when you were working) — no app or project breakdown. Optional **project
-tracking** (`track_projects = true` in `config.toml`, or Settings → Advanced)
-attributes time to the focused app and infers a privacy-safe context when it
-can (browser hostname, document name from the title bar — never full URLs or
-keystrokes). Full window titles stay off by default. Totals stay local first,
-with optional project rollups in the cloud when that feature is on.
+without screenshots or keylogging. It only tracks **presence** (when you were
+working). It doesn't record which apps, window titles or websites you use. It
+does check whether a microphone or camera is on, so a call doesn't count as idle.
+Updating from a version that could record apps and titles erases them from the
+local database.
 
 ## Clock rules
 
@@ -48,20 +46,30 @@ with optional project rollups in the cloud when that feature is on.
 - **Clock out:** system suspend, session lock, shutdown, quit, idle timeout.
 - **Idle:** after 15 min with no keyboard/mouse input the clock stops
   (`end_reason = idle`), backdated to the last input so the idle stretch isn't
-  counted; the next input resumes it (`start_reason = active`). A balloon warns
-  ~2 min before. Tune with `idle_timeout_secs` in `config.toml` (seconds; `0`
-  disables).
+  counted; the next input resumes it (`start_reason = active`). A countdown warns
+  you 2 min before. When you come back, clocked asks whether to count the time
+  you were away. Tracking is already running again, and ignoring the question
+  leaves that time out. Tune with `idle_timeout_secs` in `config.toml` (seconds;
+  `0` disables).
 - **Manual pause:** the tray **Pause tracking** / **Resume tracking** toggle
   stops the clock (`reason = manual`). The pause holds while you keep working,
   but the next time you open the machine (wake / unlock / app start) it clears
   automatically and tracking resumes — so you never have to remember to unpause
   after closing the laptop. Toggle **Resume tracking** to resume immediately.
 - **After-hours prompt:** if you wake/unlock/launch the computer outside your
-  configured working hours, a Yes/No popup asks whether you're working. **No**
-  keeps you clocked out (nothing tracks until you say otherwise); the answer is
-  remembered for that evening and reset the next time you're active during work
-  hours. Set `work_start` / `work_end` / `work_days` in `config.toml` (blank
-  times disable it; overnight windows like `22:00`–`06:00` are supported).
+  configured working hours, clocked asks whether you're working. Nothing is
+  tracked until you answer. **Yes** counts from when it asked, **From now** starts
+  at your answer, and **Not working** keeps you clocked out for that evening. The
+  question goes away when you lock the computer, leave it idle, resume tracking
+  yourself or reach your work hours. Set `work_start` / `work_end` / `work_days`
+  in `config.toml` (blank times disable it; overnight windows like
+  `22:00`–`06:00` are supported).
+- On Windows, questions and warnings slide in at the right edge of the screen
+  without taking keyboard focus. They don't appear in screen shares and wait while
+  an app is full screen. To put a question off, click the dash in its corner, or
+  press Esc with the pointer on it; a small **?** tab brings it back. With a screen
+  reader running, clocked uses standard Windows dialogs instead. macOS and Linux
+  use their own dialogs and notifications.
 - At most one open session at a time.
 - If the app dies with a session open (crash / hard power-off), the next launch
   closes it at the last heartbeat (`end_reason = crash`).
@@ -135,8 +143,7 @@ Run `clocked.exe`. It creates `%APPDATA%\clocked\data\` containing:
 - `config.toml` — sync settings (written as a blank template on first run)
 - `clocked.log` — diagnostics
 
-Right-click the tray icon for a short status (tracking / today; with project
-tracking on, also top projects and sites), **Pause**, **Open timesheet**,
+Right-click the tray icon for a short status (tracking / today), **Pause**, **Open timesheet**,
 **Settings**, **Sign in** until the computer is connected, optional **Sync now**, **Check for updates**, and **Quit**. When a
 newer release exists the update line becomes a download link; otherwise it
 re-checks GitHub. The **Settings** window edits `config.toml` (sync, idle, goal,
@@ -148,15 +155,6 @@ working hours) plus:
 - **Keep clocked running** — a per-user Scheduled Task (`clocked-keepalive`) that
   relaunches clocked at **logon and on workstation unlock**. Combined with the
   single-instance guard, unlocking after a quit brings it back.
-
-### Browser extension (optional)
-
-For accurate browser sites (not just window-title guesses), download the
-extension zip from [clocked.easytomanage.com/download/extension](https://clocked.easytomanage.com/download/extension)
-(or use `extension/chrome` from the repo). Unzip, load unpacked in Chrome/Edge
-Developer mode, and paste that computer's **same** `clk_…` device token in Options. The tray app
-listens on `http://127.0.0.1:19532` and only accepts that token; only hostnames
-are sent, never full URLs.
 
 Local-only mode works with no config — it just won't sync or email.
 
@@ -171,8 +169,7 @@ other devices.
 To connect by hand instead, add a named device on that page and copy the **sync
 token** it shows you (starts with `clk_`). On Windows and Linux, paste it into
 **Settings → Advanced settings → Sync token** and click **Save**. On macOS choose
-**Use a sync token instead…** from the menu. Use this route if you want the
-Chrome extension, because the extension needs a copy of the same token.
+**Use a sync token instead…** from the menu.
 
 The app defaults to `https://clocked.easytomanage.com`. For self-hosted installs,
 change the Worker URL under **Advanced settings** first. These settings are saved
@@ -417,7 +414,7 @@ against the `clocked` D1 database can run them.
 | POST   | `/api/token/regenerate`     | Cookie  | legacy revoke-all + reissue endpoint               |
 | GET    | `/api/hours?period=YYYY-MM` | Cookie  | this account's per-day hours (dashboard)         |
 | POST   | `/sessions`                 | Bearer  | ingest synced sessions for the token's account (upsert by id) |
-| POST   | `/activity`                 | Bearer  | daily app/project aggregates (no titles) |
+| POST   | `/activity`                 | Bearer  | app totals from older desktop versions |
 | GET    | `/preview?period=YYYY-MM`   | Cookie  | this account's report body (no email)            |
 | POST   | `/send-test?period=YYYY-MM` | Cookie  | build **and email** this account's report now (bypasses gate) |
 

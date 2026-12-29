@@ -3,6 +3,7 @@
 //! The machine already provides these stable C libraries. Binding only the
 //! handful of functions clocked needs keeps compile time and binary size small.
 
+use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
 use std::process::{Command, Stdio};
 use std::ptr;
@@ -10,14 +11,15 @@ use std::sync::OnceLock;
 
 pub type Widget = *mut c_void;
 pub type Callback = unsafe extern "C" fn(Widget, *mut c_void);
+/// Frees a callback's data once its widget is gone.
+pub type DestroyData = unsafe extern "C" fn(*mut c_void, *mut c_void);
 pub type TimerCallback = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 const GTK_ORIENTATION_HORIZONTAL: c_int = 0;
 const GTK_ORIENTATION_VERTICAL: c_int = 1;
 pub const RESPONSE_CANCEL: c_int = -6;
 pub const RESPONSE_ACCEPT: c_int = -3;
-const GTK_RESPONSE_YES: c_int = -8;
-const GTK_RESPONSE_NO: c_int = -9;
+const GTK_RESPONSE_NONE: c_int = -1;
 const GDK_WINDOW_TYPE_HINT_DIALOG: c_int = 1;
 const PROMPT_WIDTH: c_int = 380;
 const PROMPT_HEIGHT: c_int = 150;
@@ -37,6 +39,8 @@ unsafe extern "C" {
     fn gtk_menu_shell_append(menu: Widget, child: Widget);
     fn gtk_widget_show_all(widget: Widget);
     fn gtk_widget_set_sensitive(widget: Widget, sensitive: c_int);
+    fn gtk_widget_set_visible(widget: Widget, visible: c_int);
+    fn gtk_menu_item_set_submenu(item: Widget, submenu: Widget);
     fn gtk_menu_item_set_label(item: Widget, label: *const c_char);
 
     fn gtk_dialog_new() -> Widget;
@@ -51,6 +55,7 @@ unsafe extern "C" {
     fn gtk_dialog_add_button(dialog: Widget, text: *const c_char, response: c_int) -> Widget;
     fn gtk_dialog_set_default_response(dialog: Widget, response: c_int);
     fn gtk_dialog_run(dialog: Widget) -> c_int;
+    fn gtk_dialog_response(dialog: Widget, response: c_int);
     fn gtk_widget_destroy(widget: Widget);
     fn gtk_container_set_border_width(container: Widget, width: c_uint);
     fn gtk_box_new(orientation: c_int, spacing: c_int) -> Widget;
@@ -184,18 +189,30 @@ pub fn menu_item(
     callback: Option<Callback>,
     data: *mut c_void,
 ) -> Widget {
+    menu_item_owning(menu, label, callback, data, None)
+}
+
+/// [`menu_item`] whose `data` belongs to it and is freed with `destroy`.
+pub fn menu_item_owning(
+    menu: Widget,
+    label: &str,
+    callback: Option<Callback>,
+    data: *mut c_void,
+    destroy: Option<DestroyData>,
+) -> Widget {
     let label = c(label);
     let item = unsafe { gtk_menu_item_new_with_label(label.as_ptr()) };
     unsafe { gtk_menu_shell_append(menu, item) };
     if let Some(callback) = callback {
         let signal = c("activate");
+        let destroy = destroy.map_or(ptr::null(), |f| f as *const () as *const c_void);
         unsafe {
             g_signal_connect_data(
                 item,
                 signal.as_ptr(),
                 callback as *const () as *const c_void,
                 data,
-                ptr::null(),
+                destroy,
                 0,
             );
         }
@@ -216,6 +233,18 @@ pub fn show_all(widget: Widget) {
 
 pub fn set_sensitive(widget: Widget, sensitive: bool) {
     unsafe { gtk_widget_set_sensitive(widget, sensitive as c_int) }
+}
+
+/// Give `item` a submenu, replacing (and destroying) the one it had.
+pub fn set_submenu(item: Widget, submenu: Widget) {
+    unsafe {
+        gtk_widget_show_all(submenu);
+        gtk_menu_item_set_submenu(item, submenu);
+    }
+}
+
+pub fn set_visible(widget: Widget, visible: bool) {
+    unsafe { gtk_widget_set_visible(widget, visible as c_int) }
 }
 
 pub fn set_label(widget: Widget, label: &str) {
@@ -545,6 +574,19 @@ fn prepare_prompt(dialog: Widget) {
     }
 }
 
+thread_local! {
+    /// The dialog `choose` is waiting for, or null.
+    static CHOICE: Cell<Widget> = const { Cell::new(ptr::null_mut()) };
+}
+
+/// Make a running `choose` return `None`.
+pub fn close_choice() {
+    let dialog = CHOICE.get();
+    if !dialog.is_null() {
+        unsafe { gtk_dialog_response(dialog, GTK_RESPONSE_NONE) }
+    }
+}
+
 /// Modal with one button per choice; returns the clicked index, or `None` if closed.
 pub fn choose(title: &str, body: &str, choices: &[&str], default: usize) -> Option<usize> {
     unsafe {
@@ -565,35 +607,12 @@ pub fn choose(title: &str, body: &str, choices: &[&str], default: usize) -> Opti
         }
         gtk_dialog_set_default_response(dialog, default as c_int);
         gtk_widget_show_all(dialog);
+        CHOICE.set(dialog);
         let response = gtk_dialog_run(dialog);
+        CHOICE.set(ptr::null_mut());
         gtk_widget_destroy(dialog);
         usize::try_from(response)
             .ok()
             .filter(|i| *i < choices.len())
-    }
-}
-
-pub fn ask(title: &str, body: &str, yes: &str, no: &str) -> bool {
-    unsafe {
-        let dialog = gtk_dialog_new();
-        let title = c(title);
-        gtk_window_set_title(dialog, title.as_ptr());
-        prepare_prompt(dialog);
-        let area = gtk_dialog_get_content_area(dialog);
-        gtk_container_set_border_width(area, 18);
-        let body = c(body);
-        let label = gtk_label_new(body.as_ptr());
-        gtk_label_set_line_wrap(label, 1);
-        gtk_label_set_max_width_chars(label, 42);
-        gtk_box_pack_start(area, label, 1, 1, 8);
-        let no = c(no);
-        let yes = c(yes);
-        gtk_dialog_add_button(dialog, no.as_ptr(), GTK_RESPONSE_NO);
-        gtk_dialog_add_button(dialog, yes.as_ptr(), GTK_RESPONSE_YES);
-        gtk_dialog_set_default_response(dialog, GTK_RESPONSE_YES);
-        gtk_widget_show_all(dialog);
-        let response = gtk_dialog_run(dialog);
-        gtk_widget_destroy(dialog);
-        response == GTK_RESPONSE_YES
     }
 }

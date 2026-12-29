@@ -1,4 +1,4 @@
-//! Push unsynced sessions and daily activity aggregates to the Cloudflare Worker.
+//! Push unsynced sessions to the Cloudflare Worker.
 //!
 //! Runs on a dedicated OS thread with its own SQLite connection so the Win32
 //! message loop never blocks on the network. When done it posts `done_msg`
@@ -136,7 +136,7 @@ pub fn spawn(hwnd_raw: isize, done_msg: u32, config: Config, manual: bool) {
 }
 
 /// Sync on the calling thread, blocking until it finishes or `timeout` elapses.
-/// Returns the number of items pushed (sessions + activity day rows + pref updates).
+/// Returns the number of items pushed (sessions + policy updates).
 pub fn run_blocking(
     cfg: &Config,
     timeout: Duration,
@@ -236,14 +236,9 @@ fn run(
     let endpoint = cfg.effective_worker_url().trim_end_matches('/');
     if crate::db::meta_get(&conn, "synced_endpoint")?.as_deref() != Some(endpoint) {
         let n = crate::db::reset_synced(&conn)?;
-        let a = crate::db::reset_activity_synced(&conn)?;
-        // Re-push track_projects to the new Worker (cloud has no prior pref).
-        let _ = crate::db::meta_set(&conn, "synced_track_projects", "");
         crate::db::meta_set(&conn, "synced_endpoint", endpoint)?;
-        if n + a > 0 {
-            crate::logln!(
-                "sync endpoint changed -> re-queued {n} session(s) + {a} activity day(s) for {endpoint}"
-            );
+        if n > 0 {
+            crate::logln!("sync endpoint changed -> re-queued {n} session(s) for {endpoint}");
         }
     }
 
@@ -256,10 +251,12 @@ fn run(
     // Refresh settings independently of the frequent time uploads, including when uploads fail.
     let account = crate::working_hours::account_key(cfg);
     let refresh_at = std::time::Instant::now();
-    let (policy, inactivity) = if force_policy || state.policy_due(&account, refresh_at) {
+    let refresh = force_policy || state.policy_due(&account, refresh_at);
+    let projects = crate::projects::sync(&client, &conn, cfg, refresh);
+    let (policy, inactivity) = if refresh {
         let policy = crate::working_hours::pull(&client, &conn, cfg);
         let inactivity = crate::inactivity::pull(&client, &conn, cfg);
-        if policy.is_ok() && inactivity.is_ok() {
+        if policy.is_ok() && inactivity.is_ok() && projects.is_ok() {
             state.policy_refresh = Some((account, refresh_at));
         }
         (policy, inactivity)
@@ -268,11 +265,9 @@ fn run(
     };
     let mut total = 0usize;
     total += sessions?;
-    // Always consider track_projects so the Worker can hide dashboard/CSV project
-    // rollups when the feature is off (even with no pending activity rows).
-    total += push_activity(&client, &conn, cfg, endpoint)?;
     total += policy?;
     total += inactivity?;
+    total += projects?;
     Ok(total)
 }
 
@@ -321,94 +316,6 @@ fn push_sessions(
     }
     crate::db::mark_uploaded(conn, &pending, &ids)?;
     Ok(ids.len())
-}
-
-/// Push the track_projects preference (when it changed) and, when the feature
-/// is on, daily app/project aggregates (never window titles). Soft-fails if the
-/// Worker is older and doesn't know `/activity` yet.
-fn push_activity(
-    client: &reqwest::blocking::Client,
-    conn: &rusqlite::Connection,
-    cfg: &Config,
-    endpoint: &str,
-) -> Result<usize, Box<dyn std::error::Error>> {
-    // Only send day rows when the feature is on.
-    let pending = if cfg.track_projects {
-        crate::db::unsynced_activity(conn)?
-    } else {
-        Vec::new()
-    };
-
-    // Also POST when the local flag differs from what we last told the Worker,
-    // so turning the feature off hides dashboard/CSV projects without waiting
-    // for new activity rows.
-    let flag_s = if cfg.track_projects { "1" } else { "0" };
-    let flag_dirty = crate::db::meta_get(conn, "synced_track_projects")?.as_deref() != Some(flag_s);
-
-    if pending.is_empty() && !flag_dirty {
-        return Ok(0);
-    }
-
-    let url = format!("{endpoint}/activity");
-    let resp = client
-        .post(url)
-        .bearer_auth(&cfg.bearer_token)
-        .json(&serde_json::json!({
-            "days": pending,
-            "track_projects": cfg.track_projects,
-        }))
-        .send()?;
-
-    // Older Workers return 404 — leave rows unsynced; next release will catch up.
-    if resp.status().as_u16() == 404 {
-        crate::logln!("activity sync skipped (Worker has no /activity yet)");
-        return Ok(0);
-    }
-    // Older Workers that require non-empty days return 400 for pref-only pushes.
-    // Leave the flag dirty so a future Worker upgrade (or pending rows) retries.
-    if !resp.status().is_success() {
-        if pending.is_empty() {
-            crate::logln!(
-                "activity pref sync skipped (Worker HTTP {}); project flag may be stale on cloud",
-                resp.status()
-            );
-            return Ok(0);
-        }
-        return Err(format!("worker returned HTTP {} on /activity", resp.status()).into());
-    }
-
-    let mut count = 0usize;
-    if flag_dirty {
-        let _ = crate::db::meta_set(conn, "synced_track_projects", flag_s);
-        // Count a successful preference push so manual Sync now isn't a no-op
-        // after toggling track_projects with no pending day rows.
-        count += 1;
-    }
-
-    if pending.is_empty() {
-        return Ok(count);
-    }
-
-    #[derive(serde::Deserialize)]
-    struct ActResp {
-        accepted: Option<usize>,
-        upserted: Option<usize>,
-    }
-    let body: ActResp = resp.json().unwrap_or(ActResp {
-        accepted: None,
-        upserted: None,
-    });
-    let n = body.accepted.or(body.upserted).unwrap_or(pending.len());
-    if n == 0 {
-        return Ok(count);
-    }
-    // Mark everything we sent; the Worker replaces aggregates by primary key.
-    let keys: Vec<(String, String, String)> = pending
-        .iter()
-        .map(|r| (r.day.clone(), r.app.clone(), r.project.clone()))
-        .collect();
-    crate::db::mark_activity_synced(conn, &keys)?;
-    Ok(count + keys.len())
 }
 
 #[cfg(test)]

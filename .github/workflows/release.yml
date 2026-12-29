@@ -132,13 +132,6 @@ jobs:
     needs: [linux, macos, windows]
     runs-on: ubuntu-latest
     steps:
-      - name: Keep the current browser extension available
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          gh release download --pattern clocked-chrome.zip --dir extension-asset
-          gh release upload "$GITHUB_REF_NAME" extension-asset/clocked-chrome.zip --clobber
       - name: Publish completed release
         env:
           GH_TOKEN: ${{ github.token }}

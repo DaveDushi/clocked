@@ -8,41 +8,34 @@
 //! per-monitor awareness first (`DpiScope`), and all coordinates here are
 //! physical pixels, which is also what `Shell_NotifyIconGetRect` returns.
 
-use core::ffi::c_void;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
-};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+    DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontIndirectW, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, GdiFlush, GetMonitorInfoW, GetTextExtentPoint32W,
-    GetTextMetricsW, InvalidateRect, MonitorFromPoint, MonitorFromRect, ScreenToClient,
-    SelectObject, SetBkMode, SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    CLEARTYPE_QUALITY, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_TOP, DT_VCENTER, HBITMAP, HDC, HFONT, HGDIOBJ,
-    LOGFONTW, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
-    SRCCOPY, TEXTMETRICW, TRANSPARENT,
+    BeginPaint, EndPaint, InvalidateRect, MonitorFromPoint, MonitorFromRect, UpdateWindow,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_TOP, DT_VCENTER, HFONT, MONITOR_DEFAULTTONEAREST,
+    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::{
-    GetDpiForMonitor, GetDpiForWindow, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
-};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_ESCAPE,
-    VK_RETURN, VK_SPACE,
+    ReleaseCapture, SetCapture, SetFocus, VK_ESCAPE, VK_RETURN, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::tray::TrayState;
+use crate::ui::gdi::{
+    contains, create_font, delete_fonts, font_ascent, scale, text_width, Canvas, MemoryDc,
+};
+use crate::ui::pointer::{client_cursor_pos, point_from, track_leave, Pointer};
+use crate::ui::theme::{blend, colorref, is_dark_theme, AMBER, GREEN, INK};
+use crate::ui::window::{invalidate, monitor_dpi, set_dwm_attribute, work_area, DpiScope};
 
 const CLASS: PCWSTR = w!("ClockedFlyoutWindow");
 const TIMER_TICK: usize = 1;
@@ -50,8 +43,6 @@ const TIMER_TICK: usize = 1;
 /// Clicking the tray icon while the flyout is open deactivates it before the
 /// click reaches `toggle`, so a toggle this soon after hiding means "close".
 const REOPEN_GUARD: Duration = Duration::from_millis(250);
-
-const MAX_ROWS: usize = 4;
 
 // Logical (96 DPI) metrics.
 const WIDTH: i32 = 304;
@@ -96,10 +87,11 @@ pub struct FlyoutSnapshot {
     pub today_secs: i64,
     pub target_hours: f64,
     pub subtitle: String,
-    pub breakdown: Vec<(String, i64)>,
     pub configured: bool,
     pub has_timesheet_url: bool,
     pub syncing: bool,
+    /// Name and colour of the active project.
+    pub project: Option<(String, u32)>,
 }
 
 /// Format a running counter, e.g. `3h 42m 18s`, `42m 18s`, `18s`.
@@ -142,9 +134,7 @@ struct Flyout {
     fonts: Fonts,
     layout: Layout,
     visible: bool,
-    hover: Option<FlyoutAction>,
-    pressed: Option<FlyoutAction>,
-    tracking_mouse: bool,
+    pointer: Pointer<FlyoutAction>,
 }
 
 thread_local! {
@@ -203,9 +193,7 @@ pub fn toggle(
         fonts,
         layout,
         visible: true,
-        hover: None,
-        pressed: None,
-        tracking_mouse: false,
+        pointer: Pointer::default(),
     };
     let (x, y) = flyout.origin();
     let (cx, cy) = (flyout.layout.width, flyout.layout.height);
@@ -240,9 +228,8 @@ pub fn update_if_visible(snapshot: FlyoutSnapshot) {
         f.snapshot = snapshot;
         f.snapshot_at = Instant::now();
         f.layout = Layout::compute(&f.snapshot, &f.fonts, f.dpi);
-        let enabled = |a: &FlyoutAction| f.layout.targets().any(|(action, _)| action == *a);
-        f.hover = f.hover.filter(enabled);
-        f.pressed = f.pressed.filter(enabled);
+        f.pointer
+            .retain(|a| f.layout.targets().any(|(action, _)| action == *a));
         let size = (f.layout.width, f.layout.height);
         Some((f.hwnd, (size != old_size).then(|| (f.origin(), size))))
     })
@@ -270,9 +257,7 @@ pub fn update_if_visible(snapshot: FlyoutSnapshot) {
 
 pub fn hide() {
     let hwnd = with_flyout(|f| {
-        f.hover = None;
-        f.pressed = None;
-        f.tracking_mouse = false;
+        f.pointer = Pointer::default();
         std::mem::take(&mut f.visible).then_some(f.hwnd)
     })
     .flatten();
@@ -297,26 +282,6 @@ pub fn destroy() {
 // ---------------------------------------------------------------------------
 // Window plumbing
 // ---------------------------------------------------------------------------
-
-/// Makes the current thread per-monitor DPI aware until dropped.
-struct DpiScope(DPI_AWARENESS_CONTEXT);
-
-impl DpiScope {
-    fn enter() -> Self {
-        Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
-    }
-}
-
-impl Drop for DpiScope {
-    fn drop(&mut self) {
-        // Null means the switch failed, so there is nothing to restore.
-        if !self.0 .0.is_null() {
-            unsafe {
-                SetThreadDpiAwarenessContext(self.0);
-            }
-        }
-    }
-}
 
 fn existing_or_new_window() -> Option<HWND> {
     if let Some(hwnd) = with_flyout(|f| f.hwnd) {
@@ -365,20 +330,13 @@ fn target_monitor(anchor: Option<RECT>, hwnd: HWND) -> Option<(RECT, i32)> {
             Some(rect) => MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST),
             None => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
         };
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(monitor, &mut info).as_bool() {
-            return None;
-        }
         // The hidden window may still sit on another monitor, so ask the target
         // monitor first and the window only as a fallback.
-        let (mut dpi, mut dpi_y) = (0u32, 0u32);
-        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() || dpi == 0 {
-            dpi = GetDpiForWindow(hwnd);
-        }
-        Some((info.rcWork, if dpi == 0 { 96 } else { dpi as i32 }))
+        let dpi = monitor_dpi(monitor).unwrap_or_else(|| match GetDpiForWindow(hwnd) {
+            0 => 96,
+            dpi => dpi as i32,
+        });
+        Some((work_area(monitor)?, dpi))
     }
 }
 
@@ -411,37 +369,11 @@ fn compute_flyout_origin(
     )
 }
 
-fn is_dark_theme() -> bool {
-    let light = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER)
-        .open_subkey("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
-        .and_then(|key| {
-            key.get_value::<u32, _>("SystemUsesLightTheme")
-                .or_else(|_| key.get_value::<u32, _>("AppsUseLightTheme"))
-        })
-        .unwrap_or(1);
-    light == 0
-}
-
 /// Apply Windows 11 corners and border. Returns whether DWM draws the border.
 fn apply_chrome(hwnd: HWND, dark: bool) -> bool {
-    fn set<T>(
-        hwnd: HWND,
-        attr: windows::Win32::Graphics::Dwm::DWMWINDOWATTRIBUTE,
-        value: T,
-    ) -> bool {
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                attr,
-                &value as *const T as *const c_void,
-                std::mem::size_of::<T>() as u32,
-            )
-            .is_ok()
-        }
-    }
-    set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
-    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as i32);
-    set(
+    set_dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+    set_dwm_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as i32);
+    set_dwm_attribute(
         hwnd,
         DWMWA_BORDER_COLOR,
         colorref(Palette::new(dark).border),
@@ -454,19 +386,6 @@ fn arm_timer(hwnd: HWND) {
     let into_second = with_flyout(|f| f.snapshot_at.elapsed().subsec_millis()).unwrap_or(0);
     unsafe {
         SetTimer(Some(hwnd), TIMER_TICK, 1005 - into_second, None);
-    }
-}
-
-fn invalidate(hwnd: HWND) {
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
-}
-
-fn point_from(lp: LPARAM) -> POINT {
-    POINT {
-        x: (lp.0 & 0xFFFF) as i16 as i32,
-        y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32,
     }
 }
 
@@ -491,7 +410,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let (w, h) = (f.layout.width, f.layout.height);
                 if let Some(mut canvas) = Canvas::new(w, h) {
                     f.paint(&mut canvas);
-                    let _ = BitBlt(hdc, 0, 0, w, h, Some(canvas.dc), 0, 0, SRCCOPY);
+                    canvas.copy_to(hdc, 0, 0);
                 }
             });
             let _ = EndPaint(hwnd, &ps);
@@ -513,36 +432,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => {
             let pt = point_from(lp);
-            let start_tracking = with_flyout(|f| {
-                let hit = f.layout.hit(pt);
-                if std::mem::replace(&mut f.hover, hit) != hit {
+            let moved = with_flyout(|f| f.pointer.moved(f.layout.hit(pt)));
+            if let Some((changed, entered)) = moved {
+                if changed {
                     invalidate(hwnd);
                 }
-                !std::mem::replace(&mut f.tracking_mouse, true)
-            });
-            if start_tracking == Some(true) {
-                let mut event = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                let _ = TrackMouseEvent(&mut event);
+                if entered {
+                    track_leave(hwnd);
+                }
             }
             LRESULT(0)
         }
         WM_MOUSELEAVE => {
-            with_flyout(|f| {
-                f.tracking_mouse = false;
-                f.hover = None;
-            });
+            with_flyout(|f| f.pointer.left());
             invalidate(hwnd);
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
             let pressed = with_flyout(|f| {
-                f.pressed = f.layout.hit(point_from(lp));
-                f.pressed
+                f.pointer.pressed = f.layout.hit(point_from(lp));
+                f.pointer.pressed
             });
             if pressed.flatten().is_some() {
                 SetCapture(hwnd);
@@ -552,31 +461,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONUP => {
             // Taken before ReleaseCapture, which sends WM_CAPTURECHANGED.
-            let clicked = with_flyout(|f| {
-                let hit = f.layout.hit(point_from(lp));
-                f.pressed.take().map(|pressed| (pressed, hit))
-            })
-            .flatten();
-            if let Some((pressed, hit)) = clicked {
+            let released = with_flyout(|f| f.pointer.released(f.layout.hit(point_from(lp))));
+            if let Some(clicked) = released.flatten() {
                 let _ = ReleaseCapture();
                 invalidate(hwnd);
-                if hit == Some(pressed) {
-                    perform(pressed);
+                if let Some(action) = clicked {
+                    perform(action);
                 }
             }
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
-            if with_flyout(|f| f.pressed.take()).flatten().is_some() {
+            if with_flyout(|f| f.pointer.pressed.take())
+                .flatten()
+                .is_some()
+            {
                 invalidate(hwnd);
             }
             LRESULT(0)
         }
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
             // Sent before WM_MOUSEMOVE updates `hover`, so test the live position.
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = ScreenToClient(hwnd, &mut pt);
+            let pt = client_cursor_pos(hwnd);
             let over_target = with_flyout(|f| f.layout.hit(pt)).flatten().is_some();
             let shape = if over_target { IDC_HAND } else { IDC_ARROW };
             SetCursor(LoadCursorW(None, shape).ok());
@@ -625,32 +531,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 // Theme
 // ---------------------------------------------------------------------------
 
-// Colours are 0xRRGGBB, which is also the DIB's native pixel layout.
-const AMBER: u32 = 0xF5A63C;
-const GREEN: u32 = 0x22C55E;
-const SLATE: u32 = 0x64748B;
-
-fn colorref(rgb: u32) -> COLORREF {
-    COLORREF((rgb & 0xFF) << 16 | (rgb & 0xFF00) | (rgb >> 16) & 0xFF)
-}
-
-/// Mix `over` onto `under` with `alpha` in 0..=1.
-fn blend(under: u32, over: u32, alpha: f32) -> u32 {
-    let channel = |shift: u32| {
-        let a = ((under >> shift) & 0xFF) as f32;
-        let b = ((over >> shift) & 0xFF) as f32;
-        ((a + (b - a) * alpha).round() as u32) << shift
-    };
-    channel(16) | channel(8) | channel(0)
-}
-
 struct Palette {
     card: u32,
     border: u32,
     text: u32,
     text_dim: u32,
     divider: u32,
-    track: u32,
     hover: u32,
 }
 
@@ -663,7 +549,6 @@ impl Palette {
                 text: 0xF3F4F6,
                 text_dim: 0x9BA1B0,
                 divider: 0x2E313D,
-                track: 0x2E313D,
                 hover: 0x2B2E3A,
             }
         } else {
@@ -673,7 +558,6 @@ impl Palette {
                 text: 0x18181B,
                 text_dim: 0x646873,
                 divider: 0xE8E6E0,
-                track: 0xE8E6E0,
                 hover: 0xEFECE6,
             }
         }
@@ -707,14 +591,6 @@ fn pill_style(state: TrayState, dark: bool) -> PillStyle {
     }
 }
 
-// ---------------------------------------------------------------------------
-// GDI helpers
-// ---------------------------------------------------------------------------
-
-fn scale(logical: i32, dpi: i32) -> i32 {
-    (logical * dpi + 48) / 96
-}
-
 struct Fonts {
     hero: HFONT,
     brand: HFONT,
@@ -742,248 +618,14 @@ impl Fonts {
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for font in [
+        delete_fonts(&[
             self.hero,
             self.brand,
             self.button,
             self.body,
             self.small,
             self.pill,
-        ] {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(font.0));
-            }
-        }
-    }
-}
-
-fn create_font(face: &str, size: i32, weight: i32, dpi: i32) -> HFONT {
-    let mut lf = LOGFONTW {
-        lfHeight: -scale(size, dpi),
-        lfWeight: weight,
-        lfQuality: CLEARTYPE_QUALITY,
-        ..Default::default()
-    };
-    for (dst, src) in lf.lfFaceName.iter_mut().zip(face.encode_utf16()) {
-        *dst = src;
-    }
-    unsafe { CreateFontIndirectW(&lf) }
-}
-
-/// A memory DC that is freed on drop.
-struct MemoryDc(HDC);
-
-impl MemoryDc {
-    fn new() -> Option<Self> {
-        let dc = unsafe { CreateCompatibleDC(None) };
-        (!dc.is_invalid()).then_some(Self(dc))
-    }
-}
-
-impl std::ops::Deref for MemoryDc {
-    type Target = HDC;
-
-    fn deref(&self) -> &HDC {
-        &self.0
-    }
-}
-
-impl Drop for MemoryDc {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DeleteDC(self.0);
-        }
-    }
-}
-
-fn text_width(dc: HDC, font: HFONT, text: &str) -> i32 {
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    let mut size = SIZE::default();
-    unsafe {
-        let old = SelectObject(dc, HGDIOBJ(font.0));
-        let _ = GetTextExtentPoint32W(dc, &wide, &mut size);
-        SelectObject(dc, old);
-    }
-    size.cx
-}
-
-fn font_ascent(dc: HDC, font: HFONT) -> i32 {
-    let mut metrics = TEXTMETRICW::default();
-    unsafe {
-        let old = SelectObject(dc, HGDIOBJ(font.0));
-        let _ = GetTextMetricsW(dc, &mut metrics);
-        SelectObject(dc, old);
-    }
-    metrics.tmAscent
-}
-
-/// Off-screen 32-bit top-down surface. GDI draws the text; shapes are written
-/// straight to the pixels because GDI's own shapes are not anti-aliased.
-struct Canvas {
-    dc: HDC,
-    bitmap: HBITMAP,
-    old_bitmap: HGDIOBJ,
-    bits: *mut u32,
-    width: i32,
-    height: i32,
-}
-
-impl Canvas {
-    fn new(width: i32, height: i32) -> Option<Self> {
-        if width <= 0 || height <= 0 {
-            return None;
-        }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        unsafe {
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-            let dc = CreateCompatibleDC(None);
-            if dc.is_invalid() || bits.is_null() {
-                let _ = DeleteDC(dc);
-                let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                return None;
-            }
-            let old_bitmap = SelectObject(dc, HGDIOBJ(bitmap.0));
-            SetBkMode(dc, TRANSPARENT);
-            Some(Self {
-                dc,
-                bitmap,
-                old_bitmap,
-                bits: bits as *mut u32,
-                width,
-                height,
-            })
-        }
-    }
-
-    fn pixels(&mut self) -> &mut [u32] {
-        unsafe {
-            // GDI batches drawing; finish it before touching the memory.
-            let _ = GdiFlush();
-            std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize)
-        }
-    }
-
-    fn clear(&mut self, color: u32) {
-        self.pixels().fill(color);
-    }
-
-    fn fill_rect(&mut self, rect: RECT, color: u32) {
-        let (width, height) = (self.width, self.height);
-        let (left, right) = (rect.left.clamp(0, width), rect.right.clamp(0, width));
-        let pixels = self.pixels();
-        for y in rect.top.max(0)..rect.bottom.min(height) {
-            let row = (y * width) as usize;
-            if left < right {
-                pixels[row + left as usize..row + right as usize].fill(color);
-            }
-        }
-    }
-
-    /// Fill the shape where `distance` (signed, in pixels) is negative,
-    /// anti-aliasing its edge.
-    fn fill_shape(&mut self, bounds: RECT, color: u32, distance: impl Fn(f32, f32) -> f32) {
-        let (width, height) = (self.width, self.height);
-        let pixels = self.pixels();
-        for y in bounds.top.max(0)..bounds.bottom.min(height) {
-            for x in bounds.left.max(0)..bounds.right.min(width) {
-                let coverage = (0.5 - distance(x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0);
-                if coverage > 0.0 {
-                    let px = &mut pixels[(y * width + x) as usize];
-                    *px = blend(*px, color, coverage);
-                }
-            }
-        }
-    }
-
-    fn fill_rounded(&mut self, rect: RECT, radius: f32, color: u32) {
-        let half_w = (rect.right - rect.left) as f32 / 2.0;
-        let half_h = (rect.bottom - rect.top) as f32 / 2.0;
-        let (cx, cy) = (rect.left as f32 + half_w, rect.top as f32 + half_h);
-        let radius = radius.min(half_w).min(half_h);
-        self.fill_shape(rect, color, |x, y| {
-            let dx = (x - cx).abs() - (half_w - radius);
-            let dy = (y - cy).abs() - (half_h - radius);
-            dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius
-        });
-    }
-
-    fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: u32) {
-        let bounds = RECT {
-            left: (cx - radius).floor() as i32 - 1,
-            top: (cy - radius).floor() as i32 - 1,
-            right: (cx + radius).ceil() as i32 + 1,
-            bottom: (cy + radius).ceil() as i32 + 1,
-        };
-        self.fill_shape(bounds, color, |x, y| (x - cx).hypot(y - cy) - radius);
-    }
-
-    /// Right-pointing triangle filling `rect`.
-    fn fill_play(&mut self, rect: RECT, color: u32) {
-        let (left, right) = (rect.left as f32, rect.right as f32);
-        let half_h = (rect.bottom - rect.top) as f32 / 2.0;
-        let cy = rect.top as f32 + half_h;
-        let run = right - left;
-        let edge = run.hypot(half_h);
-        self.fill_shape(rect, color, |x, y| {
-            let slanted = ((x - left) * half_h + (y - cy).abs() * run - run * half_h) / edge;
-            slanted.max(left - x)
-        });
-    }
-
-    /// Alpha-blend a square, straight-alpha BGRA image.
-    fn draw_bgra(&mut self, left: i32, top: i32, size: i32, image: &[u8]) {
-        let (width, height) = (self.width, self.height);
-        let pixels = self.pixels();
-        for (i, src) in image.as_chunks::<4>().0.iter().enumerate() {
-            let x = left + i as i32 % size;
-            let y = top + i as i32 / size;
-            if (0..width).contains(&x) && (0..height).contains(&y) {
-                let color = (src[2] as u32) << 16 | (src[1] as u32) << 8 | src[0] as u32;
-                let px = &mut pixels[(y * width + x) as usize];
-                *px = blend(*px, color, src[3] as f32 / 255.0);
-            }
-        }
-    }
-
-    fn text(&self, text: &str, rect: RECT, font: HFONT, color: u32, format: DRAW_TEXT_FORMAT) {
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        if wide.is_empty() {
-            return;
-        }
-        let mut rect = rect;
-        unsafe {
-            let old = SelectObject(self.dc, HGDIOBJ(font.0));
-            SetTextColor(self.dc, colorref(color));
-            DrawTextW(
-                self.dc,
-                &mut wide,
-                &mut rect,
-                format | DT_SINGLELINE | DT_NOPREFIX,
-            );
-            SelectObject(self.dc, old);
-        }
-    }
-}
-
-impl Drop for Canvas {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.dc, self.old_bitmap);
-            let _ = DeleteDC(self.dc);
-            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
-        }
+        ]);
     }
 }
 
@@ -1007,8 +649,7 @@ struct Layout {
     hero: RECT,
     subtitle: RECT,
     cta: RECT,
-    rows: Vec<RECT>,
-    dividers: Vec<i32>,
+    divider: i32,
     footer: Vec<FooterButton>,
 }
 
@@ -1036,21 +677,7 @@ impl Layout {
             bottom: header.bottom - px(1),
         };
 
-        let mut dividers = vec![px(159)];
-        let mut y = 160;
-        let mut rows = Vec::new();
-        if !snapshot.breakdown.is_empty() {
-            y += 9;
-            for _ in snapshot.breakdown.iter().take(MAX_ROWS) {
-                rows.push(band(y, 24));
-                y += 32;
-            }
-            y += 3;
-            dividers.push(px(y));
-            y += 1;
-        }
-
-        let (button_top, button_bottom) = (px(y + 4), px(y + 4) + px(28));
+        let (button_top, button_bottom) = (px(164), px(164) + px(28));
         let button = |action, label, left: i32, width: i32, enabled| FooterButton {
             action,
             label,
@@ -1112,14 +739,13 @@ impl Layout {
 
         Self {
             width,
-            height: px(y + 36),
+            height: px(196),
             header,
             pill,
             hero: band(44, 40),
             subtitle: band(84, 18),
             cta: band(111, 36),
-            rows,
-            dividers,
+            divider: px(159),
             footer,
         }
     }
@@ -1136,7 +762,7 @@ impl Layout {
 
     fn hit(&self, pt: POINT) -> Option<FlyoutAction> {
         self.targets()
-            .find(|(_, r)| (r.left..r.right).contains(&pt.x) && (r.top..r.bottom).contains(&pt.y))
+            .find(|(_, rect)| contains(*rect, pt))
             .map(|(action, _)| action)
     }
 }
@@ -1187,16 +813,13 @@ impl Flyout {
         self.paint_header(canvas, &palette);
         self.paint_hero(canvas, &palette);
         self.paint_cta(canvas);
-        self.paint_breakdown(canvas, &palette);
-        for &y in &self.layout.dividers {
-            let line = RECT {
-                left: self.px(PAD),
-                top: y,
-                right: self.layout.width - self.px(PAD),
-                bottom: y + self.px(1),
-            };
-            canvas.fill_rect(line, palette.divider);
-        }
+        let line = RECT {
+            left: self.px(PAD),
+            top: self.layout.divider,
+            right: self.layout.width - self.px(PAD),
+            bottom: self.layout.divider + self.px(1),
+        };
+        canvas.fill_rect(line, palette.divider);
         self.paint_footer(canvas, &palette);
     }
 
@@ -1279,6 +902,22 @@ impl Flyout {
             palette.text_dim,
             DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS,
         );
+        if let Some((name, color)) = &self.snapshot.project {
+            let area = self.layout.subtitle;
+            let used = text_width(canvas.dc, self.fonts.body, &self.snapshot.subtitle);
+            let dot = area.left + used + self.px(14);
+            let middle = (area.top + area.bottom) as f32 / 2.0 + self.px(1) as f32;
+            let radius = 3.0 * self.dpi as f32 / 96.0;
+            let label = RECT {
+                left: dot + self.px(8),
+                ..area
+            };
+            if label.right - label.left > self.px(24) {
+                canvas.fill_circle(dot as f32, middle, radius, *color);
+                let format = DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
+                canvas.text(name, label, self.fonts.body, palette.text_dim, format);
+            }
+        }
     }
 
     fn paint_cta(&self, canvas: &mut Canvas) {
@@ -1286,11 +925,11 @@ impl Flyout {
         let (label, fill, text) = match (self.snapshot.state, self.dark) {
             (TrayState::Tracking, false) => ("Pause tracking", 0x181A22, 0xFFFFFF),
             (TrayState::Tracking, true) => ("Pause tracking", 0x323644, 0xFFFFFF),
-            (TrayState::Paused, _) => ("Resume tracking", AMBER, 0x111216),
-            (TrayState::Idle, _) => ("Start tracking", AMBER, 0x111216),
+            (TrayState::Paused, _) => ("Resume tracking", AMBER, INK),
+            (TrayState::Idle, _) => ("Start tracking", AMBER, INK),
         };
-        let over = self.hover == Some(FlyoutAction::TogglePause);
-        let fill = match self.pressed {
+        let over = self.pointer.hover == Some(FlyoutAction::TogglePause);
+        let fill = match self.pointer.pressed {
             Some(FlyoutAction::TogglePause) if over => blend(fill, 0x000000, 0.12),
             None if over => blend(fill, 0xFFFFFF, 0.12),
             _ => fill,
@@ -1345,67 +984,12 @@ impl Flyout {
         );
     }
 
-    fn paint_breakdown(&self, canvas: &mut Canvas, palette: &Palette) {
-        let breakdown = &self.snapshot.breakdown;
-        let largest = breakdown.iter().map(|(_, secs)| *secs).max().unwrap_or(0);
-        let whole = self.snapshot.today_secs.max(largest).max(1);
-        for (i, ((name, secs), row)) in breakdown.iter().zip(&self.layout.rows).enumerate() {
-            let line = RECT {
-                bottom: row.top + self.px(17),
-                ..*row
-            };
-            let time = crate::desktop::format_duration(*secs);
-            let time_width = text_width(canvas.dc, self.fonts.small, &time);
-            canvas.text(
-                &time,
-                line,
-                self.fonts.small,
-                palette.text_dim,
-                DT_RIGHT | DT_VCENTER,
-            );
-            canvas.text(
-                name,
-                RECT {
-                    right: line.right - time_width - self.px(12),
-                    ..line
-                },
-                self.fonts.small,
-                palette.text,
-                DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS,
-            );
-
-            let track = RECT {
-                top: row.bottom - self.px(4),
-                ..*row
-            };
-            let radius = self.px(2) as f32;
-            canvas.fill_rounded(track, radius, palette.track);
-            if *secs > 0 {
-                let full = (track.right - track.left) as f64;
-                let filled = (full * *secs as f64 / whole as f64).round() as i32;
-                let color = if i < 2 && name != "Other" {
-                    AMBER
-                } else {
-                    SLATE
-                };
-                canvas.fill_rounded(
-                    RECT {
-                        right: track.left + filled.max(self.px(4)),
-                        ..track
-                    },
-                    radius,
-                    color,
-                );
-            }
-        }
-    }
-
     fn paint_footer(&self, canvas: &mut Canvas, palette: &Palette) {
         for button in &self.layout.footer {
             let rect = button.rect;
-            let over = self.hover == Some(button.action);
-            let pressed = self.pressed == Some(button.action);
-            if button.enabled && over && (pressed || self.pressed.is_none()) {
+            let over = self.pointer.hover == Some(button.action);
+            let pressed = self.pointer.pressed == Some(button.action);
+            if button.enabled && over && (pressed || self.pointer.pressed.is_none()) {
                 let fill = if pressed {
                     blend(palette.hover, palette.text, 0.08)
                 } else {
@@ -1473,10 +1057,10 @@ mod tests {
             today_secs: 13_338,
             target_hours: 8.0,
             subtitle: "Since 9:04".into(),
-            breakdown: Vec::new(),
             configured: true,
             has_timesheet_url: true,
             syncing: false,
+            project: None,
         }
     }
 
@@ -1550,24 +1134,10 @@ mod tests {
     }
 
     #[test]
-    fn layout_grows_with_breakdown_rows_up_to_four() {
+    fn layout_has_the_expected_size() {
         let fonts = Fonts::new(96);
-        let height = |rows: usize| {
-            let breakdown = vec![("Project".to_string(), 60); rows];
-            Layout::compute(
-                &FlyoutSnapshot {
-                    breakdown,
-                    ..snapshot()
-                },
-                &fonts,
-                96,
-            )
-            .height
-        };
-        assert_eq!(height(0), 196);
-        assert!(height(1) > height(0));
-        assert!(height(4) > height(3));
-        assert_eq!(height(6), height(4));
+        let layout = Layout::compute(&snapshot(), &fonts, 96);
+        assert_eq!((layout.width, layout.height), (304, 196));
     }
 
     #[test]

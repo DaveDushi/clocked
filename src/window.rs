@@ -8,49 +8,66 @@
 
 use std::time::{Duration, Instant};
 
-use chrono::{DateTime, Local, Utc};
+use chrono::{Local, Utc};
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, FALSE, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT,
-    TRUE, WPARAM,
+    GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::RegisterSuspendResumeNotification;
 use windows::Win32::System::RemoteDesktop::{
     WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
 };
-use windows::Win32::System::Threading::{CreateMutexW, GetCurrentThreadId};
-use windows::Win32::UI::Controls::{
-    TASKDIALOGCONFIG, TASKDIALOG_BUTTON, TASKDIALOG_NOTIFICATIONS, TDF_USE_COMMAND_LINKS,
-    TDM_CLICK_BUTTON, TDN_CREATED, TDN_DESTROYED,
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
 };
 use windows::Win32::UI::Shell::{ShellExecuteW, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::desktop::format_duration;
+use crate::desktop::{format_duration, idle_warning_text, Effect};
+use crate::edge::{RailAction, RailPrefs, Start, Strip};
 use crate::events::{map_power, map_session, Action};
 use crate::flyout::{FlyoutAction, FlyoutSnapshot};
+use crate::projects::{self, Choice, Removed, Switched};
 use crate::tray::{TrayIcons, TrayState};
+use crate::ui::task_dialog;
+use crate::ui::theme::{parse_hex, AMBER};
+use crate::ui::window::{screen_reader_active, wide};
 
 const CLASS_NAME: PCWSTR = w!("ClockedHiddenWindow");
 
 // Custom + timer identifiers.
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_SYNC_DONE: u32 = WM_APP + 2;
-const WM_PROMPT_AFTER_HOURS: u32 = WM_APP + 3;
+/// Ask the open question in a native dialog instead of at the screen edge.
+const WM_NATIVE_PROMPT: u32 = WM_APP + 3;
 const WM_SETTINGS_SAVED: u32 = WM_APP + 4;
 const WM_UPDATE_CHECK_DONE: u32 = WM_APP + 5;
-const WM_PROMPT_IDLE_RECLAIM: u32 = WM_APP + 6;
+/// An answer clicked at the screen edge; see [`crate::edge::decode_answer`].
+const WM_PROMPT_ANSWER: u32 = WM_APP + 6;
 /// WPARAM: `Box<String>` with the Worker URL to sign in to.
 const WM_SIGN_IN: u32 = WM_APP + 7;
 /// WPARAM: `Box<Result<SignedIn, String>>`.
 const WM_SIGN_IN_DONE: u32 = WM_APP + 8;
 const WM_FLYOUT_ACTION: u32 = WM_APP + 9;
+/// WPARAM: `Box<RailAction>`.
+const WM_RAIL_ACTION: u32 = WM_APP + 10;
+const WM_SYNC_REQUEST: u32 = WM_APP + 11;
+
+/// Ctrl+Alt+P: pick a project from the keyboard.
+const HOTKEY_PROJECTS: i32 = 1;
+// Keys in the local database.
+const META_RAIL_POSITION: &str = "rail_position";
+const META_RAIL_PINNED: &str = "rail_pinned";
 const TIMER_HEARTBEAT: usize = 1;
 const TIMER_SYNC: usize = 2;
 const TIMER_UPDATE_CHECK: usize = 3;
-/// Fast poll for foreground focus changes (segment-accurate app timing).
-const TIMER_ACTIVITY: usize = 4;
+/// Working hours starting, going idle and coming back.
+const TIMER_POLICY: usize = 4;
+const POLICY_INTERVAL_MS: u32 = 5_000;
+/// While the idle countdown is up, so that input takes it down promptly.
+const COUNTDOWN_INTERVAL_MS: u32 = 1_000;
 
 // Blocking-sync budget on shutdown/quit. Windows only guarantees a few seconds
 // after `WM_QUERYENDSESSION`, so keep this well under that.
@@ -69,10 +86,7 @@ const IDM_SETTINGS: usize = 107;
 const IDM_DOWNLOAD_UPDATE: usize = 108;
 const IDM_WORK_TEAM: usize = 109;
 const IDM_SIGN_IN: usize = 110;
-
-// Keep the tray short: a few project lines, at most one site line.
-const BREAKDOWN_MAX_ROWS: usize = 3;
-const CONTEXT_MAX_ROWS: usize = 2;
+const IDM_RAIL: usize = 111;
 
 struct AppState {
     core: crate::desktop::DesktopState,
@@ -81,7 +95,15 @@ struct AppState {
     icons: TrayIcons,
     taskbar_created: u32,
     syncing: bool,
-    after_hours_dialog_up: bool,
+    /// Something changed during a sync, which may have missed it.
+    sync_again: bool,
+    projects_in_use: bool,
+    /// What the rail's strip can still correct or undo.
+    last_switch: Option<Switched>,
+    last_removed: Option<Removed>,
+    /// Whether the popup window at the screen edge exists.
+    edge: bool,
+    native_prompt_up: bool,
     update_status: crate::update::UpdateStatus,
     update_checked_at: Option<Instant>,
 }
@@ -111,27 +133,13 @@ impl AppState {
         }
     }
 
-    fn project_breakdown(&self, now: DateTime<Utc>) -> Vec<(String, i64)> {
-        if !self.core.config.track_projects {
-            return Vec::new();
-        }
-        let mut rows = crate::db::today_by_project(&self.core.conn, now).unwrap_or_default();
-        if rows.len() > BREAKDOWN_MAX_ROWS {
-            let other = rows.drain(BREAKDOWN_MAX_ROWS..).map(|(_, secs)| secs).sum();
-            rows.push(("Other".into(), other));
-        }
-        rows
-    }
-
     fn flyout_snapshot(&self) -> FlyoutSnapshot {
         let now = Utc::now();
         let config = &self.core.config;
         let state = self.tray_state();
         let subtitle = match state {
             TrayState::Tracking => {
-                if let Some(label) = self.core.current_activity_label() {
-                    format!("Today · {label}")
-                } else if let Some(started) = self.core.session_started_local() {
+                if let Some(started) = self.core.session_started_local() {
                     format!("Tracking since {}", started.format("%H:%M"))
                 } else {
                     "Tracking".to_string()
@@ -150,11 +158,191 @@ impl AppState {
             today_secs: crate::db::today_total_secs(&self.core.conn, now).unwrap_or(0),
             target_hours: config.target_hours,
             subtitle,
-            breakdown: self.project_breakdown(now),
             configured: config.is_configured(),
             has_timesheet_url: !config.effective_worker_url().trim().is_empty(),
             syncing: self.syncing,
+            project: projects::view(&self.core.conn)
+                .ok()
+                .and_then(|view| view.active)
+                .map(|p| (p.name, parse_hex(&p.color).unwrap_or(AMBER))),
         }
+    }
+
+    /// Show the current projects on the rail. Also picks up what the command line
+    /// or a sync changed.
+    fn refresh_projects(&mut self) {
+        let view = match projects::view(&self.core.conn) {
+            Ok(view) => view,
+            Err(e) => return crate::logln!("projects error: {e}"),
+        };
+        let in_use = view.in_use();
+        if std::mem::replace(&mut self.projects_in_use, in_use) != in_use {
+            // Only taken from other apps while there is something to open.
+            let works = unsafe {
+                if in_use {
+                    let modifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
+                    RegisterHotKey(Some(self.hwnd), HOTKEY_PROJECTS, modifiers, 'P' as u32)
+                        .map_err(|e| crate::logln!("Ctrl+Alt+P is taken: {e}"))
+                        .is_ok()
+                } else {
+                    let _ = UnregisterHotKey(Some(self.hwnd), HOTKEY_PROJECTS);
+                    false
+                }
+            };
+            crate::edge::set_rail_hotkey(works);
+        }
+        let today = projects::today(&self.core.conn, Utc::now()).unwrap_or_else(|e| {
+            crate::logln!("projects error: {e}");
+            projects::Today::default()
+        });
+        let tracking = self.core.is_clocked_in();
+        let paused = self.core.is_paused();
+        crate::edge::set_projects(in_use.then_some(view), today, tracking, paused);
+        if in_use {
+            match projects::morning_peek(&self.core.conn, Local::now()) {
+                Ok(Some(_)) => crate::edge::peek_project(),
+                Ok(None) => {}
+                Err(e) => crate::logln!("projects error: {e}"),
+            }
+        }
+    }
+
+    fn rail_action(&mut self, action: RailAction) {
+        if let Err(e) = self.try_rail_action(action) {
+            crate::logln!("projects error: {e}");
+            self.notify("clocked", "Couldn't save that. Try again.");
+        }
+    }
+
+    fn try_rail_action(&mut self, action: RailAction) -> rusqlite::Result<()> {
+        let conn = &self.core.conn;
+        let now = Utc::now();
+        let strip = match action {
+            RailAction::PickTeam => {
+                self.pick_work_team();
+                return Ok(());
+            }
+            // The window procedure handles these.
+            RailAction::Menu | RailAction::TogglePause => return Ok(()),
+            RailAction::Pinned(pinned) => {
+                if pinned {
+                    let prefs = RailPrefs {
+                        hidden: false,
+                        ..RailPrefs::load(conn)?
+                    };
+                    prefs.save(conn)?;
+                }
+                return crate::db::meta_set(conn, META_RAIL_PINNED, if pinned { "1" } else { "0" });
+            }
+            RailAction::Moved(x, y) => {
+                return crate::db::meta_set(conn, META_RAIL_POSITION, &format!("{x},{y}"));
+            }
+            RailAction::Switch(project) => {
+                let Some(switched) = projects::switch(conn, project.as_deref(), now)? else {
+                    return Ok(());
+                };
+                self.offer_start(switched);
+                None
+            }
+            RailAction::Choose(name) => match projects::choose(conn, &name, now)? {
+                Choice::Switched(switched) => {
+                    self.offer_start(switched);
+                    None
+                }
+                Choice::AlreadyActive => return Ok(()),
+                Choice::NotAllowed | Choice::InvalidName => {
+                    self.notify("clocked", "You can't add that project here.");
+                    return Ok(());
+                }
+            },
+            RailAction::Remove(id) => {
+                let Some(removed) = projects::remove(conn, &id, now)? else {
+                    return Ok(());
+                };
+                let strip = Strip {
+                    name: removed.project.name.clone(),
+                    hidden: removed.hidden,
+                };
+                self.last_removed = Some(removed);
+                Some(strip)
+            }
+            RailAction::Since(minutes) => {
+                if let Some(switched) = &self.last_switch {
+                    projects::set_since(conn, switched, Some(minutes))?;
+                }
+                None
+            }
+            RailAction::UndoSwitch => {
+                if let Some(switched) = self.last_switch.take() {
+                    projects::set_since(conn, &switched, None)?;
+                }
+                crate::edge::set_start(None);
+                None
+            }
+            RailAction::UndoRemove => {
+                if let Some(removed) = self.last_removed.take() {
+                    projects::undo_remove(conn, &removed)?;
+                }
+                None
+            }
+        };
+        crate::edge::show_strip(strip);
+        self.update_tooltip();
+        self.do_sync();
+        Ok(())
+    }
+
+    /// Let the rail correct when `switched` began.
+    fn offer_start(&mut self, switched: Switched) {
+        crate::edge::set_start(Some(Start::new(
+            switched.project(),
+            switched.previous(),
+            switched.at(),
+        )));
+        self.last_switch = Some(switched);
+    }
+
+    fn rail_prefs(&self) -> RailPrefs {
+        RailPrefs::load(&self.core.conn).unwrap_or_else(|e| {
+            crate::logln!("rail settings error: {e}");
+            RailPrefs::default()
+        })
+    }
+
+    fn rail_hidden(&self) -> bool {
+        self.rail_prefs().hidden
+    }
+
+    fn set_rail_hidden(&self, hidden: bool) {
+        let prefs = RailPrefs {
+            hidden,
+            ..self.rail_prefs()
+        };
+        if let Err(e) = prefs.save(&self.core.conn) {
+            crate::logln!("rail update error: {e}");
+        }
+        crate::edge::set_rail_prefs(prefs);
+        if hidden {
+            crate::edge::toast(
+                "Project rail hidden",
+                "To bring it back, right-click the clocked tray icon and choose Show project rail.",
+            );
+        }
+    }
+
+    /// Ask which team to work for, off this thread, then fetch its projects.
+    fn pick_work_team(&self) {
+        let cfg = self.core.config.clone();
+        let hwnd = self.hwnd.0 as isize;
+        std::thread::spawn(move || unsafe {
+            if choose_work_team(&cfg).is_err() {
+                MessageBoxW(None, w!("Could not confirm the active team. Check your connection and reopen Working for."), w!("clocked"), MB_ICONWARNING | MB_SETFOREGROUND);
+                return;
+            }
+            projects::request_refresh();
+            let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+            let _ = PostMessageW(Some(hwnd), WM_SYNC_REQUEST, WPARAM(0), LPARAM(0));
+        });
     }
 
     fn update_tooltip(&mut self) {
@@ -172,6 +360,50 @@ impl AppState {
         crate::tray::set_tip(&mut self.nid, &tip);
         crate::tray::modify(&self.nid);
         crate::flyout::update_if_visible(snapshot);
+        self.refresh_projects();
+    }
+
+    /// Painted popups are invisible to screen readers, which do read native
+    /// dialogs and notifications.
+    fn use_edge(&self) -> bool {
+        self.edge && !screen_reader_active()
+    }
+
+    fn notify(&self, title: &str, body: &str) {
+        if self.use_edge() {
+            crate::edge::toast(title, body);
+        } else {
+            crate::tray::notify(&self.nid, title, body);
+        }
+    }
+
+    fn show_prompt(&self) {
+        let prompt = self.core.prompt().copied();
+        if prompt.is_none() || self.use_edge() {
+            crate::edge::set_prompt(prompt);
+        } else {
+            // The dialog blocks, so it must not run inside this event.
+            unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_NATIVE_PROMPT, WPARAM(0), LPARAM(0));
+            }
+        }
+    }
+
+    fn show_idle_warning(&self, deadline: Option<chrono::DateTime<Utc>>) {
+        let interval = if deadline.is_some() {
+            COUNTDOWN_INTERVAL_MS
+        } else {
+            POLICY_INTERVAL_MS
+        };
+        unsafe {
+            SetTimer(Some(self.hwnd), TIMER_POLICY, interval, None);
+        }
+        match deadline {
+            Some(at) if !self.use_edge() => {
+                crate::tray::notify(&self.nid, "clocked", &idle_warning_text(at));
+            }
+            _ => crate::edge::set_idle_warning(deadline),
+        }
     }
 
     fn do_sync(&mut self) {
@@ -185,8 +417,7 @@ impl AppState {
     fn start_sync(&mut self, manual: bool) {
         if !self.core.config.is_configured() {
             if manual {
-                crate::tray::notify(
-                    &self.nid,
+                self.notify(
                     "clocked",
                     "Sign in first: click the clocked icon and choose Sign in.",
                 );
@@ -195,8 +426,9 @@ impl AppState {
         }
         if self.syncing {
             if manual {
-                crate::tray::notify(&self.nid, "clocked", "Sync already in progress…");
+                self.notify("clocked", "Sync already in progress…");
             }
+            self.sync_again = true;
             return;
         }
         self.syncing = true;
@@ -240,8 +472,7 @@ impl AppState {
         match &self.update_status {
             crate::update::UpdateStatus::Available { version, .. } => {
                 crate::logln!("update available: v{version}");
-                crate::tray::notify(
-                    &self.nid,
+                self.notify(
                     "clocked update available",
                     &format!("Version v{version} is ready to download from the tray menu."),
                 );
@@ -249,153 +480,15 @@ impl AppState {
             crate::update::UpdateStatus::UpToDate { version } => {
                 crate::logln!("clocked is up to date: v{version}");
                 if manual {
-                    crate::tray::notify(
-                        &self.nid,
-                        "clocked",
-                        &format!("You're up to date on v{version}."),
-                    );
+                    self.notify("clocked", &format!("You're up to date on v{version}."));
                 }
             }
             crate::update::UpdateStatus::Failed if manual => {
-                crate::tray::notify(
-                    &self.nid,
-                    "clocked",
-                    "Couldn't check for updates. Try again later.",
-                );
+                self.notify("clocked", "Couldn't check for updates. Try again later.");
             }
             crate::update::UpdateStatus::Failed => {}
             crate::update::UpdateStatus::Unknown | crate::update::UpdateStatus::Checking => {}
         }
-    }
-}
-
-fn prompt_after_hours(hwnd: HWND) -> bool {
-    let text = to_wide("It's outside your working hours. Are you working?");
-    let title = to_wide("clocked");
-    unsafe {
-        MessageBoxW(
-            Some(hwnd),
-            PCWSTR(text.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
-        ) == IDYES
-    }
-}
-
-const AWAY_COUNT: i32 = 100;
-const AWAY_FROM_NOW: i32 = 101;
-const AWAY_DONE: i32 = 102;
-
-thread_local! {
-    /// The open after-hours away task dialog, so work-hours start can click it closed.
-    static AWAY_DIALOG: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-}
-
-type TaskDialogIndirectFn = unsafe extern "system" fn(
-    *const TASKDIALOGCONFIG,
-    *mut i32,
-    *mut i32,
-    *mut windows::core::BOOL,
-) -> windows::core::HRESULT;
-
-/// Resolved at runtime: only Common-Controls v6 exports it, and a missing manifest
-/// must not stop the app from launching.
-fn task_dialog_indirect() -> Option<TaskDialogIndirectFn> {
-    unsafe {
-        let module = LoadLibraryW(w!("comctl32.dll")).ok()?;
-        let proc = GetProcAddress(module, windows::core::s!("TaskDialogIndirect"))?;
-        Some(std::mem::transmute::<
-            unsafe extern "system" fn() -> isize,
-            TaskDialogIndirectFn,
-        >(proc))
-    }
-}
-
-unsafe extern "system" fn away_dialog_callback(
-    hwnd: HWND,
-    msg: TASKDIALOG_NOTIFICATIONS,
-    _wparam: WPARAM,
-    _lparam: LPARAM,
-    _data: isize,
-) -> windows::core::HRESULT {
-    if msg == TDN_CREATED {
-        AWAY_DIALOG.with(|d| d.set(hwnd.0 as isize));
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE,
-        );
-        let _ = SetForegroundWindow(hwnd);
-    } else if msg == TDN_DESTROYED {
-        AWAY_DIALOG.with(|d| d.set(0));
-    }
-    windows::core::HRESULT(0)
-}
-
-fn prompt_away_after_hours(hwnd: HWND, minutes: i64) -> crate::desktop::AwayAnswer {
-    use crate::desktop::AwayAnswer;
-    let Some(task_dialog) = task_dialog_indirect() else {
-        return if prompt_after_hours(hwnd) {
-            AwayAnswer::FromNow
-        } else {
-            AwayAnswer::Done
-        };
-    };
-    let title = to_wide("clocked");
-    let main = to_wide(&format!(
-        "You were away for about {minutes} min, and it's outside your working hours."
-    ));
-    let count = to_wide(&format!(
-        "Count it and keep working\nAdds the {minutes} min you were away"
-    ));
-    let from_now = to_wide("Keep working from now\nThe away time isn't counted");
-    let done = to_wide("I'm done\nStay clocked out for the rest of the day");
-    let buttons = [
-        TASKDIALOG_BUTTON {
-            nButtonID: AWAY_COUNT,
-            pszButtonText: PCWSTR(count.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: AWAY_FROM_NOW,
-            pszButtonText: PCWSTR(from_now.as_ptr()),
-        },
-        TASKDIALOG_BUTTON {
-            nButtonID: AWAY_DONE,
-            pszButtonText: PCWSTR(done.as_ptr()),
-        },
-    ];
-    let config = TASKDIALOGCONFIG {
-        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
-        hwndParent: hwnd,
-        dwFlags: TDF_USE_COMMAND_LINKS,
-        pszWindowTitle: PCWSTR(title.as_ptr()),
-        pszMainInstruction: PCWSTR(main.as_ptr()),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        nDefaultButton: AWAY_FROM_NOW,
-        pfCallback: Some(away_dialog_callback),
-        ..Default::default()
-    };
-    let mut clicked = 0;
-    let result = unsafe {
-        task_dialog(
-            &config,
-            &mut clicked,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-    };
-    if result.is_err() {
-        crate::logln!("away prompt failed: {result:?}");
-    }
-    match clicked {
-        AWAY_COUNT => AwayAnswer::CountAway,
-        AWAY_DONE => AwayAnswer::Done,
-        _ => AwayAnswer::FromNow,
     }
 }
 
@@ -428,7 +521,7 @@ fn choose_work_team(cfg: &crate::config::Config) -> Result<(), Box<dyn std::erro
         id: String::new(),
         name: "Personal".into(),
     });
-    let labels: Vec<_> = state
+    let labels: Vec<String> = state
         .teams
         .iter()
         .map(|team| {
@@ -437,43 +530,16 @@ fn choose_work_team(cfg: &crate::config::Config) -> Result<(), Box<dyn std::erro
             } else {
                 ""
             };
-            to_wide(&format!(
-                "{}{suffix}",
-                team.name.replace(['\r', '\n', '\0'], " ")
-            ))
+            format!("{}{suffix}", team.name.replace(['\r', '\n', '\0'], " "))
         })
         .collect();
-    let buttons: Vec<_> = labels
-        .iter()
-        .enumerate()
-        .map(|(i, label)| TASKDIALOG_BUTTON {
-            nButtonID: 100 + i as i32,
-            pszButtonText: PCWSTR(label.as_ptr()),
-        })
-        .collect();
-    let config = TASKDIALOGCONFIG {
-        cbSize: std::mem::size_of::<TASKDIALOGCONFIG>() as u32,
-        dwFlags: TDF_USE_COMMAND_LINKS
-            | windows::Win32::UI::Controls::TDF_ALLOW_DIALOG_CANCELLATION,
-        pszWindowTitle: w!("clocked"),
-        pszMainInstruction: w!("Who are you working for?"),
-        pszContent: w!("Switch now on all devices. Past hours stay where they are."),
-        cButtons: buttons.len() as u32,
-        pButtons: buttons.as_ptr(),
-        ..Default::default()
-    };
-    let dialog = task_dialog_indirect().ok_or("Team dialog unavailable")?;
-    let mut clicked = 0;
-    unsafe {
-        dialog(
-            &config,
-            &mut clicked,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-        )
-        .ok()?
-    };
-    if let Some(team) = state.teams.get((clicked - 100) as usize) {
+    let chosen = task_dialog::choose(
+        "Who are you working for?",
+        "Switch now on all devices. Past hours stay where they are.",
+        &labels,
+        &|| true,
+    )?;
+    if let Some(team) = chosen.and_then(|i| state.teams.get(i)) {
         client
             .post(url)
             .bearer_auth(&cfg.bearer_token)
@@ -484,113 +550,43 @@ fn choose_work_team(cfg: &crate::config::Config) -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-fn prompt_reclaim(hwnd: HWND, minutes: i64) -> bool {
-    let text = to_wide(&format!(
-        "You were away for about {minutes} min with no keyboard or mouse activity.\n\n\
-         Were you still working (e.g. in a meeting, on a call, or reading)? \
-         Count that time as worked?"
-    ));
-    let title = to_wide("clocked");
-    unsafe {
-        MessageBoxW(
-            Some(hwnd),
-            PCWSTR(text.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND | MB_TOPMOST,
-        ) == IDYES
+/// Ask the open question in a native dialog. Tracking carries on underneath: the
+/// dialog pumps messages, closes itself once its question is out of date, and a
+/// newer question is asked next.
+unsafe fn ask_natively(ptr: *mut AppState) {
+    if std::mem::replace(&mut (*ptr).native_prompt_up, true) {
+        return;
     }
+    while let Some(prompt) = (*ptr).core.prompt().copied() {
+        let text = prompt.text();
+        let labels: Vec<String> = text.options.iter().map(|(_, l)| l.clone()).collect();
+        let still_open = || (*ptr).core.prompt().is_some_and(|p| p.id == prompt.id);
+        let chosen = task_dialog::choose(&text.title, "", &labels, &still_open);
+        let answer = match chosen {
+            Ok(Some(i)) => text.options[i].0,
+            Ok(None) => prompt.dismissed_answer(),
+            Err(e) => {
+                crate::logln!("prompt dialog error: {e}");
+                break;
+            }
+        };
+        let effects = (*ptr).core.answer_prompt(prompt.id, answer);
+        apply_effects(ptr, effects);
+    }
+    (*ptr).native_prompt_up = false;
 }
 
-unsafe fn apply_effects(ptr: *mut AppState, effects: Vec<crate::desktop::Effect>) {
+unsafe fn apply_effects(ptr: *mut AppState, effects: Vec<Effect>) {
     for effect in effects {
         match effect {
-            crate::desktop::Effect::Sync => (*ptr).do_sync(),
-            crate::desktop::Effect::Notify(body) => {
-                crate::tray::notify(&(*ptr).nid, "clocked", &body)
-            }
-            crate::desktop::Effect::PromptAfterHours => {
-                let _ = PostMessageW(
-                    Some((*ptr).hwnd),
-                    WM_PROMPT_AFTER_HOURS,
-                    WPARAM(0),
-                    LPARAM(0),
-                );
-            }
-            crate::desktop::Effect::PromptReclaim { minutes } => {
-                let _ = PostMessageW(
-                    Some((*ptr).hwnd),
-                    WM_PROMPT_IDLE_RECLAIM,
-                    WPARAM(minutes as usize),
-                    LPARAM(0),
-                );
-            }
-            crate::desktop::Effect::DismissAfterHoursPrompt => {
-                let away = AWAY_DIALOG.with(|d| d.get());
-                if away != 0 {
-                    let _ = SendMessageW(
-                        HWND(away as *mut core::ffi::c_void),
-                        TDM_CLICK_BUTTON.0 as u32,
-                        Some(WPARAM(AWAY_FROM_NOW as usize)),
-                        None,
-                    );
-                } else if (*ptr).after_hours_dialog_up {
-                    dismiss_owned_message_box((*ptr).hwnd);
-                }
-            }
+            Effect::Sync => (*ptr).do_sync(),
+            Effect::Notify(body) => (*ptr).notify("clocked", &body),
+            Effect::PromptChanged => (*ptr).show_prompt(),
+            Effect::IdleWarning { deadline } => (*ptr).show_idle_warning(Some(deadline)),
+            Effect::ClearIdleWarning => (*ptr).show_idle_warning(None),
         }
     }
     (*ptr).update_tooltip();
-}
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-/// End a `MessageBoxW` owned by `owner` (dialog class `#32770`) by simulating
-/// Yes. Called from the nested pump while the after-hours box is up so work
-/// start can clear it without a click. No-op when no matching dialog exists.
-fn dismiss_owned_message_box(owner: HWND) {
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
-        let owner = HWND(lparam.0 as *mut core::ffi::c_void);
-        let dlg_owner = match GetWindow(hwnd, GW_OWNER) {
-            Ok(h) => h,
-            Err(_) => return TRUE,
-        };
-        if dlg_owner.0 != owner.0 {
-            return TRUE;
-        }
-        let mut class = [0u16; 32];
-        let n = GetClassNameW(hwnd, &mut class);
-        if n <= 0 {
-            return TRUE;
-        }
-        let class_name = String::from_utf16_lossy(&class[..n as usize]);
-        if class_name != "#32770" {
-            return TRUE;
-        }
-        // Prefer EndDialog (MessageBox is a dialog). IDYES matches a Yes click.
-        let _ = EndDialog(hwnd, IDYES.0 as isize);
-        FALSE
-    }
-    unsafe {
-        let _ = EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(enum_proc),
-            LPARAM(owner.0 as isize),
-        );
-    }
-}
-
-/// Format a duration in seconds as `2h 05m`, or `45m` under an hour, for the
-/// tray breakdown lines.
-fn truncate(s: &str, max: usize) -> String {
-    let n = s.chars().count();
-    if n <= max {
-        s.to_string()
-    } else {
-        let t: String = s.chars().take(max.saturating_sub(1)).collect();
-        format!("{t}…")
-    }
 }
 
 /// Open a URL in the default browser. Used to launch the Worker dashboard,
@@ -601,7 +597,7 @@ fn open_url(url: &str) {
     if url.is_empty() {
         return;
     }
-    let wide = to_wide(url);
+    let wide = wide(url);
     unsafe {
         ShellExecuteW(
             None,
@@ -634,38 +630,53 @@ fn sign_in(hwnd: HWND, worker_url: String) {
     });
 }
 
+/// The rail's own right-click menu. Like [`show_menu`], holds no borrow of
+/// `AppState` while the menu is up.
+unsafe fn show_rail_menu(hwnd: HWND, ptr: *mut AppState) {
+    let label = if (*ptr).rail_hidden() {
+        w!("Keep project rail on screen")
+    } else {
+        w!("Hide project rail")
+    };
+    let Ok(menu) = CreatePopupMenu() else {
+        return;
+    };
+    let _ = AppendMenuW(menu, MF_STRING, IDM_RAIL, label);
+    if track_menu(hwnd, menu) == IDM_RAIL {
+        let hidden = (*ptr).rail_hidden();
+        (*ptr).set_rail_hidden(!hidden);
+    }
+}
+
+/// Show `menu` at the pointer, free it, and return the chosen command or 0.
+unsafe fn track_menu(hwnd: HWND, menu: HMENU) -> usize {
+    let _ = SetForegroundWindow(hwnd);
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let cmd = TrackPopupMenu(
+        menu,
+        TPM_RIGHTBUTTON | TPM_RETURNCMD,
+        pt.x,
+        pt.y,
+        None,
+        hwnd,
+        None,
+    );
+    let _ = DestroyMenu(menu);
+    // Classic dismissal fix so the menu closes on outside click.
+    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
+    cmd.0 as usize
+}
+
 /// Build and show the tray context menu. Uses `TPM_RETURNCMD` and holds no
 /// borrow of `AppState` while `TrackPopupMenu` pumps its own modal loop.
 unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
-    let (
-        status,
-        today,
-        breakdown,
-        contexts,
-        suggestions,
-        worker_url,
-        clocked_in,
-        configured,
-        update_label,
-        update_enabled,
-    ) = {
+    let (status, today, worker_url, clocked_in, configured, update_label, update_enabled) = {
         let app = &*ptr;
         let update = app.effective_update_status();
-        let now = Utc::now();
-        let (contexts, suggestions) = if app.config.track_projects {
-            (
-                crate::db::today_by_context(&app.conn, now).unwrap_or_default(),
-                crate::db::suggest_assignments(&app.conn, &app.rules, 3).unwrap_or_default(),
-            )
-        } else {
-            (Vec::new(), Vec::new())
-        };
         (
             app.status_line(),
             app.today_line(),
-            app.project_breakdown(now),
-            contexts,
-            suggestions,
             app.config.effective_worker_url().to_string(),
             app.is_clocked_in(),
             app.config.is_configured(),
@@ -679,49 +690,10 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
     };
 
     // —— Status (gray, scannable) ——
-    let wstatus = to_wide(&status);
-    let wtoday = to_wide(&today);
+    let wstatus = wide(&status);
+    let wtoday = wide(&today);
     let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(wstatus.as_ptr()));
     let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(wtoday.as_ptr()));
-
-    // —— Compact breakdown (projects, then top sites) ——
-    if !breakdown.is_empty() || !contexts.is_empty() {
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-    }
-    for (project, secs) in &breakdown {
-        // Fixed-width feel: "  Coding              1h 20m"
-        let line = to_wide(&format!(
-            "  {:<18}  {}",
-            truncate(project, 18),
-            format_duration(*secs)
-        ));
-        let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(line.as_ptr()));
-    }
-    if !contexts.is_empty() {
-        // Indent sites under projects so the menu reads as one block.
-        for (ctx, secs) in contexts.iter().take(CONTEXT_MAX_ROWS) {
-            let line = to_wide(&format!(
-                "    · {:<16} {}",
-                truncate(ctx, 16),
-                format_duration(*secs)
-            ));
-            let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(line.as_ptr()));
-        }
-    }
-    // Unassigned apps with enough time — nudge to Settings → Projects.
-    if !suggestions.is_empty() {
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_GRAYED, 0, w!("Unassigned (set in Settings)"));
-        for (app, secs) in suggestions.iter() {
-            let label = crate::rules::pretty_app_name(app);
-            let line = to_wide(&format!(
-                "  {:<18}  {}",
-                truncate(&label, 18),
-                format_duration(*secs)
-            ));
-            let _ = AppendMenuW(menu, MF_GRAYED, 0, PCWSTR(line.as_ptr()));
-        }
-    }
 
     // —— Primary actions ——
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
@@ -738,6 +710,14 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
         let _ = AppendMenuW(menu, MF_STRING, IDM_OPEN_TIMESHEET, w!("Open timesheet"));
     }
     let _ = AppendMenuW(menu, MF_STRING, IDM_SETTINGS, w!("Settings"));
+    if (*ptr).projects_in_use && (*ptr).edge {
+        let flags = if (*ptr).rail_hidden() {
+            MF_STRING
+        } else {
+            MF_STRING | MF_CHECKED
+        };
+        let _ = AppendMenuW(menu, flags, IDM_RAIL, w!("Show project rail"));
+    }
 
     // —— Secondary (only when useful) ——
     if configured {
@@ -747,7 +727,7 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
     // Always show updates: clickable to re-check, or opens download when one exists.
     // Only grayed while a check is in flight (`update_enabled` false).
     let update_flags = if update_enabled { MF_STRING } else { MF_GRAYED };
-    let wupdate = to_wide(&update_label);
+    let wupdate = wide(&update_label);
     let _ = AppendMenuW(
         menu,
         update_flags,
@@ -758,23 +738,11 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     let _ = AppendMenuW(menu, MF_STRING, IDM_QUIT, w!("Quit"));
 
-    let _ = SetForegroundWindow(hwnd);
-    let mut pt = POINT::default();
-    let _ = GetCursorPos(&mut pt);
-    let cmd = TrackPopupMenu(
-        menu,
-        TPM_RIGHTBUTTON | TPM_RETURNCMD,
-        pt.x,
-        pt.y,
-        None,
-        hwnd,
-        None,
-    );
-    let _ = DestroyMenu(menu);
-    // Classic dismissal fix so the menu closes on outside click.
-    let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
-
-    match cmd.0 as usize {
+    match track_menu(hwnd, menu) {
+        IDM_RAIL => {
+            let hidden = (*ptr).rail_hidden();
+            (*ptr).set_rail_hidden(!hidden);
+        }
         IDM_PAUSE => {
             let effects = (*ptr).core.toggle_pause();
             apply_effects(ptr, effects);
@@ -782,14 +750,7 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
         IDM_SIGN_IN => sign_in(hwnd, worker_url),
         IDM_SETTINGS => crate::settings::open(hwnd.0 as isize, WM_SETTINGS_SAVED, WM_SIGN_IN),
         IDM_OPEN_TIMESHEET => open_timesheet(&(*ptr).core.config),
-        IDM_WORK_TEAM => {
-            let cfg = (*ptr).core.config.clone();
-            std::thread::spawn(move || {
-                if choose_work_team(&cfg).is_err() {
-                    MessageBoxW(None, w!("Could not confirm the active team. Check your connection and reopen Working for."), w!("clocked"), MB_ICONWARNING | MB_SETFOREGROUND);
-                }
-            });
-        }
+        IDM_WORK_TEAM => (*ptr).pick_work_team(),
         IDM_SYNC_NOW => (*ptr).do_sync_manual(),
         IDM_DOWNLOAD_UPDATE => {
             let url = (*ptr).update_status.download_url().map(str::to_owned);
@@ -823,12 +784,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
     match msg {
         WM_POWERBROADCAST => {
-            if matches!(map_power(wparam.0 as u32), Action::Close("suspend")) {
-                (*ptr).core.prepare_for_suspend();
-                return LRESULT(1);
-            }
             let effects = match map_power(wparam.0 as u32) {
                 Action::ClockIn(r) => (*ptr).core.open_event(r),
+                Action::Close("suspend") => (*ptr).core.prepare_for_suspend(),
                 Action::Close(r) => (*ptr).core.close_event(r),
                 Action::Ignore => Vec::new(),
             };
@@ -844,35 +802,44 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             apply_effects(ptr, effects);
             LRESULT(0)
         }
-        WM_PROMPT_AFTER_HOURS => {
-            let (show, effects) = (*ptr).core.begin_after_hours_prompt();
-            apply_effects(ptr, effects);
-            if show {
-                (*ptr).after_hours_dialog_up = true;
-                let effects = match (*ptr).core.pending_away_minutes() {
-                    Some(minutes) => {
-                        let answer = prompt_away_after_hours(hwnd, minutes);
-                        (*ptr).after_hours_dialog_up = false;
-                        (*ptr).core.answer_away_after_hours(answer)
-                    }
-                    None => {
-                        let working = prompt_after_hours(hwnd);
-                        (*ptr).after_hours_dialog_up = false;
-                        (*ptr).core.answer_after_hours(working)
-                    }
-                };
+        WM_NATIVE_PROMPT => {
+            ask_natively(ptr);
+            LRESULT(0)
+        }
+        WM_PROMPT_ANSWER => {
+            if let Some((id, answer)) = crate::edge::decode_answer(wparam, lparam) {
+                let effects = (*ptr).core.answer_prompt(id, answer);
                 apply_effects(ptr, effects);
             }
             LRESULT(0)
         }
-        WM_PROMPT_IDLE_RECLAIM => {
-            let reclaim = prompt_reclaim(hwnd, wparam.0 as i64);
-            let effects = (*ptr).core.answer_reclaim(reclaim);
-            apply_effects(ptr, effects);
+        WM_RAIL_ACTION => {
+            let raw = wparam.0 as *mut RailAction;
+            if !raw.is_null() {
+                match *Box::from_raw(raw) {
+                    RailAction::Menu => show_rail_menu(hwnd, ptr),
+                    RailAction::TogglePause => {
+                        let effects = (*ptr).core.toggle_pause();
+                        apply_effects(ptr, effects);
+                    }
+                    action => (*ptr).rail_action(action),
+                }
+            }
+            LRESULT(0)
+        }
+        WM_HOTKEY => {
+            if wparam.0 == HOTKEY_PROJECTS as usize {
+                crate::edge::toggle_rail_input();
+            }
+            LRESULT(0)
+        }
+        WM_SYNC_REQUEST => {
+            (*ptr).do_sync();
             LRESULT(0)
         }
         WM_SETTINGS_SAVED => {
             (*ptr).core.reload();
+            crate::edge::set_rail_prefs((*ptr).rail_prefs());
             (*ptr).do_sync();
             (*ptr).update_tooltip();
             LRESULT(0)
@@ -902,16 +869,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER => {
             match wparam.0 {
                 TIMER_HEARTBEAT => {
-                    (*ptr).core.record_activity_tick();
                     let effects = (*ptr).core.heartbeat();
                     apply_effects(ptr, effects);
                 }
-                TIMER_ACTIVITY => {
-                    // ~5s: auto-dismiss after-hours dialog soon after work start
-                    // (heartbeat alone is 60s and can leave the box up too long).
-                    let effects = (*ptr).core.maybe_enter_working_hours();
-                    (*ptr).core.record_activity_tick();
-                    apply_effects(ptr, effects);
+                TIMER_POLICY => {
+                    let effects = (*ptr).core.policy_tick();
+                    if !effects.is_empty() {
+                        apply_effects(ptr, effects);
+                    }
+                    (*ptr).refresh_projects();
                 }
                 TIMER_SYNC => (*ptr).do_sync(),
                 TIMER_UPDATE_CHECK => (*ptr).check_for_updates(false),
@@ -974,8 +940,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if !raw.is_null() {
                 let result = *Box::from_raw(raw);
                 if result.manual {
-                    crate::tray::notify(&app.nid, "clocked", &result.notify_body());
+                    app.notify("clocked", &result.notify_body());
                 }
+            }
+            if std::mem::take(&mut app.sync_again) {
+                app.do_sync();
             }
             app.update_tooltip();
             LRESULT(0)
@@ -993,7 +962,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             app.clock_out_blocking("quit");
             crate::tray::remove(&app.nid);
             let _ = WTSUnRegisterSessionNotification(hwnd);
+            let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PROJECTS);
             crate::flyout::destroy();
+            crate::edge::destroy();
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -1053,11 +1024,24 @@ pub fn run() -> windows::core::Result<()> {
             icons,
             taskbar_created,
             syncing: false,
-            after_hours_dialog_up: false,
+            sync_again: false,
+            projects_in_use: false,
+            last_switch: None,
+            last_removed: None,
+            edge: crate::edge::create(hwnd, WM_PROMPT_ANSWER, WM_RAIL_ACTION),
+            native_prompt_up: false,
             update_status: crate::update::UpdateStatus::Unknown,
             update_checked_at: None,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
+
+        let meta = |key| crate::db::meta_get(&(*ptr).core.conn, key).ok().flatten();
+        let position = meta(META_RAIL_POSITION).and_then(|raw| {
+            let (x, y) = raw.split_once(',')?;
+            Some((x.parse().ok()?, y.parse().ok()?))
+        });
+        let pinned = meta(META_RAIL_PINNED).as_deref() == Some("1");
+        crate::edge::restore_rail(position, pinned, (*ptr).rail_prefs());
 
         // Apply the initial tracking state before adding the icon to the tray.
         let effects = (*ptr).core.startup(true);
@@ -1068,8 +1052,7 @@ pub fn run() -> windows::core::Result<()> {
         crate::tray::add(&(*ptr).nid);
 
         let _ = SetTimer(Some(hwnd), TIMER_HEARTBEAT, 60_000, None);
-        // 5s focus poll — segment tracker attributes exact elapsed times.
-        let _ = SetTimer(Some(hwnd), TIMER_ACTIVITY, 5_000, None);
+        let _ = SetTimer(Some(hwnd), TIMER_POLICY, POLICY_INTERVAL_MS, None);
         let _ = SetTimer(
             Some(hwnd),
             TIMER_SYNC,

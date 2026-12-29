@@ -4,8 +4,8 @@
 //!
 //! Each `decide_*` function takes a snapshot of the relevant state and returns an
 //! *intent* the caller executes against the database, tray, and prompts. The
-//! caller still owns side effects and the mutable flags (`idle_warned`,
-//! `idle_out`, remembered after-hours answer, etc.).
+//! caller still owns side effects and the mutable flags (`idle_out`, the prompt,
+//! the remembered after-hours answer, etc.).
 //!
 //! Both Windows (`window.rs`) and macOS (`macos/mod.rs`) drive this module so
 //! idle / after-hours policy cannot drift between platforms.
@@ -34,12 +34,14 @@ pub enum IdleDecision {
     /// Idle past the timeout while clocked in: clock out "idle", backdated this
     /// many seconds (to the last input) so the dead time isn't counted.
     ClockOutIdle { backdate_secs: i64 },
-    /// Input returned after an idle-out; the away gap is worth a reclaim prompt.
-    PromptReclaim { idle_since_secs_ago: i64 },
+    /// Input returned after an idle-out: resume with reason "active" and ask
+    /// whether the time away was worked.
+    ResumeAndReclaim,
     /// Input returned after an idle-out; just resume with reason "active".
     ResumeActive,
-    /// Approaching the idle cutoff: warn once that we'll clock out soon.
-    Warn { minutes_left: i64 },
+    /// Approaching the idle cutoff. Returned on every check until input returns
+    /// or the cutoff passes.
+    Warn { secs_left: u64 },
 }
 
 /// Snapshot of the state `decide_idle` needs. Assembled by the caller each tick.
@@ -52,8 +54,6 @@ pub struct IdleParams {
     pub in_call: bool,
     pub clocked_in: bool,
     pub idle_out: bool,
-    pub reclaim_pending: bool,
-    pub idle_warned: bool,
     /// `Some(secs_ago)` when an idle-out latched after a real (non-empty)
     /// clock-out, giving the backdate anchor for a reclaim prompt.
     pub idle_since_secs_ago: Option<i64>,
@@ -70,7 +70,7 @@ pub fn decide_idle(p: &IdleParams) -> IdleDecision {
         // A live mic/camera means the user is on a call: count as present even
         // with no keyboard/mouse input, up to the presence cap.
         if p.idle_secs < MEDIA_PRESENCE_MAX_SECS && p.in_call {
-            if p.idle_out && !p.reclaim_pending {
+            if p.idle_out {
                 return IdleDecision::ResumeFromCall;
             }
             return IdleDecision::Nothing;
@@ -85,31 +85,23 @@ pub fn decide_idle(p: &IdleParams) -> IdleDecision {
 
     // Below the timeout.
     if p.idle_out {
-        if p.reclaim_pending {
-            return IdleDecision::Nothing; // reclaim modal already up
-        }
-        if let Some(since_ago) = p.idle_since_secs_ago {
-            if (RECLAIM_MIN_SECS..=RECLAIM_MAX_SECS).contains(&since_ago) {
-                return IdleDecision::PromptReclaim {
-                    idle_since_secs_ago: since_ago,
-                };
-            }
-        }
-        return IdleDecision::ResumeActive;
+        let worth_asking = p
+            .idle_since_secs_ago
+            .is_some_and(|ago| (RECLAIM_MIN_SECS..=RECLAIM_MAX_SECS).contains(&ago));
+        return if worth_asking {
+            IdleDecision::ResumeAndReclaim
+        } else {
+            IdleDecision::ResumeActive
+        };
     }
 
-    // Still counting time: warn once as we approach the cutoff, unless a live
+    // Still counting time: warn as we approach the cutoff, unless a live
     // mic/camera means we're on a call and won't clock out.
     let warn_at = p.timeout_secs.saturating_sub(p.warning_secs);
-    if p.warning_secs > 0
-        && p.idle_secs >= warn_at
-        && warn_at > 0
-        && !p.idle_warned
-        && !p.in_call
-        && p.clocked_in
-    {
-        let minutes_left = (p.timeout_secs - p.idle_secs).div_ceil(60) as i64;
-        return IdleDecision::Warn { minutes_left };
+    if p.warning_secs > 0 && p.idle_secs >= warn_at && warn_at > 0 && !p.in_call && p.clocked_in {
+        return IdleDecision::Warn {
+            secs_left: p.timeout_secs - p.idle_secs,
+        };
     }
     IdleDecision::Nothing
 }
@@ -149,9 +141,9 @@ pub fn decide_open(within_hours: Option<bool>, remembered: Option<bool>) -> Open
 /// True when a deferred "are you working?" prompt should be auto-dismissed and
 /// treated as a normal clock-in: working hours are on (or the feature is off).
 ///
-/// Callers re-check this (1) before showing the modal, (2) after the user
-/// answers if the dialog sat open past work start, and (3) on heartbeat so a
-/// laptop left open after a "not working" answer starts tracking at 9:00.
+/// Callers re-check this when the user answers, in case the prompt stayed up past
+/// work start, and every few seconds so a laptop left open after a "not working"
+/// answer starts tracking at 9:00.
 pub fn should_auto_accept_after_hours(within_hours: Option<bool>) -> bool {
     !matches!(within_hours, Some(false))
 }
@@ -169,8 +161,6 @@ mod tests {
             in_call: false,
             clocked_in: true,
             idle_out: false,
-            reclaim_pending: false,
-            idle_warned: false,
             idle_since_secs_ago: None,
         }
     }
@@ -211,10 +201,6 @@ mod tests {
         // Latched idle-out, on a call: resume.
         p.idle_out = true;
         assert_eq!(decide_idle(&p), IdleDecision::ResumeFromCall);
-
-        // ...unless a reclaim prompt is already pending.
-        p.reclaim_pending = true;
-        assert_eq!(decide_idle(&p), IdleDecision::Nothing);
     }
 
     #[test]
@@ -236,12 +222,7 @@ mod tests {
         p.idle_secs = 5; // back under timeout
         p.idle_out = true;
         p.idle_since_secs_ago = Some(600); // 10 min gap — worth reclaiming
-        assert_eq!(
-            decide_idle(&p),
-            IdleDecision::PromptReclaim {
-                idle_since_secs_ago: 600
-            }
-        );
+        assert_eq!(decide_idle(&p), IdleDecision::ResumeAndReclaim);
 
         // Gap too small to bother: just resume.
         p.idle_since_secs_ago = Some(RECLAIM_MIN_SECS - 1);
@@ -254,26 +235,16 @@ mod tests {
         // Empty-session idle-out (no anchor): resume.
         p.idle_since_secs_ago = None;
         assert_eq!(decide_idle(&p), IdleDecision::ResumeActive);
-
-        // Reclaim modal already up: nothing.
-        p.reclaim_pending = true;
-        p.idle_since_secs_ago = Some(600);
-        assert_eq!(decide_idle(&p), IdleDecision::Nothing);
     }
 
     #[test]
-    fn warns_once_approaching_cutoff() {
+    fn warns_approaching_cutoff() {
         let mut p = base();
         p.timeout_secs = 900;
         p.idle_secs = 900 - IDLE_WARN_LEAD_SECS + 1; // inside the warn window
-        assert_eq!(decide_idle(&p), IdleDecision::Warn { minutes_left: 2 });
-
-        // Already warned: stay quiet.
-        p.idle_warned = true;
-        assert_eq!(decide_idle(&p), IdleDecision::Nothing);
+        assert_eq!(decide_idle(&p), IdleDecision::Warn { secs_left: 119 });
 
         // On a call: no warning.
-        p.idle_warned = false;
         p.in_call = true;
         assert_eq!(decide_idle(&p), IdleDecision::Nothing);
 
@@ -291,7 +262,7 @@ mod tests {
         p.idle_secs = 1499;
         assert_eq!(decide_idle(&p), IdleDecision::Nothing);
         p.idle_secs = 1500;
-        assert_eq!(decide_idle(&p), IdleDecision::Warn { minutes_left: 5 });
+        assert_eq!(decide_idle(&p), IdleDecision::Warn { secs_left: 300 });
         p.warning_secs = 0;
         p.idle_secs = 1799;
         assert_eq!(decide_idle(&p), IdleDecision::Nothing);

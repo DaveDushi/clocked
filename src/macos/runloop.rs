@@ -58,20 +58,14 @@ fn applescript_escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
-/// Queue the after-hours "are you working?" modal on the main thread.
-pub(super) fn defer_after_hours_prompt() {
-    imp::defer(imp::Deferred::AfterHours);
+/// The question changed: ask the new one once the current event is done, and
+/// close an alert that is still asking the old one.
+pub(super) fn prompt_changed() {
+    imp::prompt_changed();
 }
 
-/// If the after-hours NSAlert is on screen, end it as Yes so work-start can
-/// auto-clock-in without a click. No-op when the alert is not showing.
-pub(super) fn dismiss_after_hours_alert_if_showing() {
-    imp::dismiss_after_hours_alert_if_showing();
-}
-
-/// Queue the idle-reclaim modal on the main thread.
-pub(super) fn defer_reclaim_prompt() {
-    imp::defer(imp::Deferred::Reclaim);
+pub(super) fn show_projects(view: &crate::projects::View) {
+    imp::show_projects(view);
 }
 
 type SignInResult = Result<crate::signin::SignedIn, String>;
@@ -209,6 +203,9 @@ fn handle_notification(name: &str) {
 fn tick_heartbeat() {
     with_state(|app| app.heartbeat_tick());
 }
+fn tick_policy() {
+    with_state(|app| app.policy_tick());
+}
 fn tick_sync() {
     with_state(|app| app.sync_now());
 }
@@ -228,22 +225,11 @@ fn menu_quit() {
     with_state(|app| app.quit());
     imp::terminate_app();
 }
-fn resolve_after_hours(working: bool) {
-    with_state(|app| app.after_hours_answered(working));
+fn open_prompt() -> Option<crate::desktop::Prompt> {
+    with_state(|app| app.prompt()).flatten()
 }
-
-/// Re-check the deferred prompt after releasing any earlier state borrow.
-fn begin_after_hours_prompt() -> bool {
-    with_state(|app| app.begin_after_hours_prompt()).unwrap_or(false)
-}
-fn pending_away_minutes() -> Option<i64> {
-    with_state(|app| app.pending_away_minutes()).flatten()
-}
-fn resolve_away_after_hours(answer: crate::desktop::AwayAnswer) {
-    with_state(|app| app.away_after_hours_answered(answer));
-}
-fn resolve_reclaim(reclaim: bool) {
-    with_state(|app| app.reclaim_answered(reclaim));
+fn answer_prompt(id: u64, answer: crate::desktop::PromptAnswer) {
+    with_state(|app| app.answer_prompt(id, answer));
 }
 fn menu_set_token() {
     if let Some(token) = imp::prompt_text("Paste your clocked sync token:") {
@@ -263,30 +249,28 @@ fn start_at_login_state() -> bool {
 // ---- objc2 / AppKit implementation -----------------------------------------
 
 mod imp {
-    use std::cell::RefCell;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::cell::{Cell, RefCell};
 
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
     use objc2::{define_class, msg_send, sel, MainThreadOnly};
     use objc2_app_kit::{
-        NSAlert, NSApplication, NSApplicationActivationPolicy, NSMenu, NSMenuItem, NSStatusBar,
-        NSStatusItem, NSWorkspace,
+        NSAlert, NSApplication, NSApplicationActivationPolicy, NSEvent, NSEventModifierFlags,
+        NSEventType, NSMenu, NSMenuItem, NSStatusBar, NSStatusItem, NSWorkspace,
     };
     use objc2_foundation::{
         MainThreadMarker, NSDistributedNotificationCenter, NSNotification, NSObjectProtocol,
-        NSString, NSTimer,
+        NSPoint, NSRunLoop, NSRunLoopCommonModes, NSString, NSTimer,
     };
 
     use crate::events::{DID_WAKE, SCREEN_LOCKED, SCREEN_UNLOCKED, WILL_SLEEP};
 
     // NSVariableStatusItemLength — a self-sizing status item.
     const VARIABLE_STATUS_ITEM_LENGTH: f64 = -1.0;
-    // NSAlertFirstButtonReturn — the first (Yes) button.
+    // NSAlertFirstButtonReturn. Later buttons count up from it.
     const ALERT_FIRST_BUTTON: isize = 1000;
-
-    /// True while the after-hours NSAlert modal is on screen (not reclaim).
-    static AFTER_HOURS_ALERT_UP: AtomicBool = AtomicBool::new(false);
+    /// Ends an alert whose question is out of date; no button returns this.
+    const ALERT_OUTDATED: isize = 0;
 
     // Long-lived objects kept alive for the process lifetime. The status item
     // vanishes if dropped; NSNotificationCenter does not retain observers, so the
@@ -294,11 +278,12 @@ mod imp {
     thread_local! {
         static CONTROLLER: RefCell<Option<Retained<Controller>>> = const { RefCell::new(None) };
         static STATUS_ITEM: RefCell<Option<Retained<NSStatusItem>>> = const { RefCell::new(None) };
-    }
-
-    pub enum Deferred {
-        AfterHours,
-        Reclaim,
+        /// "Working on", whose submenu `show_projects` replaces.
+        static PROJECTS_ITEM: RefCell<Option<Retained<NSMenuItem>>> = const { RefCell::new(None) };
+        /// `ask_open_prompts` is running; it picks up newer questions by itself.
+        static ASKING: Cell<bool> = const { Cell::new(false) };
+        /// Its alert is on screen.
+        static ALERT_UP: Cell<bool> = const { Cell::new(false) };
     }
 
     define_class!(
@@ -315,6 +300,10 @@ mod imp {
             #[unsafe(method(heartbeat:))]
             fn heartbeat(&self, _t: Option<&NSTimer>) {
                 super::tick_heartbeat();
+            }
+            #[unsafe(method(policyTick:))]
+            fn policy_tick(&self, _t: Option<&NSTimer>) {
+                super::tick_policy();
             }
             #[unsafe(method(syncTick:))]
             fn sync_tick(&self, _t: Option<&NSTimer>) {
@@ -339,6 +328,14 @@ mod imp {
             #[unsafe(method(menuWork:))]
             fn menu_work(&self, _s: Option<&AnyObject>) {
                 super::with_state(|app| app.open_timesheet(true));
+            }
+            #[unsafe(method(menuProject:))]
+            fn menu_project(&self, sender: Option<&AnyObject>) {
+                // The item carries the project's id, or nothing for "No project".
+                let id: Option<Retained<AnyObject>> =
+                    sender.and_then(|item| unsafe { msg_send![item, representedObject] });
+                let id = id.and_then(|id| id.downcast::<NSString>().ok());
+                super::with_state(|app| app.pick_project(id.map(|id| id.to_string())));
             }
             #[unsafe(method(menuQuit:))]
             fn menu_quit(&self, _s: Option<&AnyObject>) {
@@ -368,26 +365,9 @@ mod imp {
                     }
                 }
             }
-            #[unsafe(method(afterHoursPrompt:))]
-            fn after_hours_prompt(&self, _s: Option<&AnyObject>) {
-                // If work hours started while this was queued, skip the dialog.
-                if !super::begin_after_hours_prompt() {
-                    return;
-                }
-                match super::pending_away_minutes() {
-                    Some(minutes) => {
-                        super::resolve_away_after_hours(run_away_after_hours(minutes))
-                    }
-                    None => super::resolve_after_hours(run_after_hours_yes_no()),
-                }
-            }
-            #[unsafe(method(reclaimPrompt:))]
-            fn reclaim_prompt(&self, _s: Option<&AnyObject>) {
-                let yes = run_yes_no(
-                    "You were away with no keyboard or mouse activity.",
-                    "Were you still working (a meeting, a call, reading)? Count it as worked?",
-                );
-                super::resolve_reclaim(yes);
+            #[unsafe(method(askPrompt:))]
+            fn ask_prompt(&self, _s: Option<&AnyObject>) {
+                ask_open_prompts();
             }
             #[unsafe(method(onWorkspaceNote:))]
             fn on_workspace_note(&self, note: &NSNotification) {
@@ -447,22 +427,40 @@ mod imp {
         app.terminate(None);
     }
 
-    /// Enqueue a prompt selector to run at the next run-loop pass (non-reentrant),
-    /// mirroring the Windows `PostMessage` deferral so overlapping wake/unlock
-    /// events can't stack two modals.
-    pub fn defer(which: Deferred) {
+    /// Runs inside a borrow of `AppState`, so the alert waits for the next
+    /// run-loop pass.
+    pub fn prompt_changed() {
+        if ASKING.get() {
+            if let (true, Some(mtm)) = (ALERT_UP.get(), MainThreadMarker::new()) {
+                let app = NSApplication::sharedApplication(mtm);
+                app.stopModalWithCode(ALERT_OUTDATED);
+                // The alert only notices after its next event, and none may come
+                // when this runs from a timer.
+                let wake = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+                    NSEventType::ApplicationDefined,
+                    NSPoint::ZERO,
+                    NSEventModifierFlags::empty(),
+                    0.0,
+                    0,
+                    None,
+                    0,
+                    0,
+                    0,
+                );
+                if let Some(event) = wake {
+                    app.postEvent_atStart(&event, true);
+                }
+            }
+            return;
+        }
         CONTROLLER.with(|c| {
             if let Some(controller) = c.borrow().as_ref() {
-                let sel = match which {
-                    Deferred::AfterHours => sel!(afterHoursPrompt:),
-                    Deferred::Reclaim => sel!(reclaimPrompt:),
-                };
                 let obj: &Controller = controller;
                 let no_arg: Option<&AnyObject> = None;
                 unsafe {
                     let _: () = msg_send![
                         obj,
-                        performSelectorOnMainThread: sel,
+                        performSelectorOnMainThread: sel!(askPrompt:),
                         withObject: no_arg,
                         waitUntilDone: false,
                     ];
@@ -487,6 +485,11 @@ mod imp {
             "Open timesheet",
             sel!(menuTimesheet:),
         );
+        let projects = NSMenuItem::new(mtm);
+        projects.setTitle(&NSString::from_str("Working on"));
+        projects.setHidden(true);
+        menu.addItem(&projects);
+        PROJECTS_ITEM.with(|slot| *slot.borrow_mut() = Some(projects));
         add_item(&menu, mtm, controller, "Working for...", sel!(menuWork:));
         add_item(&menu, mtm, controller, "Sync now", sel!(menuSyncNow:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -513,6 +516,49 @@ mod imp {
         menu.addItem(&NSMenuItem::separatorItem(mtm));
         add_item(&menu, mtm, controller, "Quit clocked", sel!(menuQuit:));
         menu
+    }
+
+    /// List the projects under "Working on", which is hidden while not in use.
+    pub fn show_projects(view: &crate::projects::View) {
+        let Some(mtm) = MainThreadMarker::new() else {
+            return;
+        };
+        let item = PROJECTS_ITEM.with(|slot| slot.borrow().clone());
+        let controller = CONTROLLER.with(|slot| slot.borrow().clone());
+        let (Some(item), Some(controller)) = (item, controller) else {
+            return;
+        };
+        let menu = NSMenu::new(mtm);
+        let add = |title: &str, id: Option<&str>, on: bool| {
+            let entry = add_item(&menu, mtm, &controller, title, sel!(menuProject:));
+            let id = id.map(NSString::from_str);
+            unsafe {
+                let _: () = msg_send![&*entry, setRepresentedObject: id.as_deref()];
+                let _: () = msg_send![&*entry, setState: on as isize];
+            }
+        };
+        let active = view.active.as_ref().map(|p| p.id.as_str());
+        for project in &view.projects {
+            add(
+                &project.name,
+                Some(&project.id),
+                active == Some(&project.id),
+            );
+        }
+        if !view.projects.is_empty() {
+            menu.addItem(&NSMenuItem::separatorItem(mtm));
+        }
+        add("No project", None, active.is_none());
+        menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add_item(
+            &menu,
+            mtm,
+            &controller,
+            "Manage projects…",
+            sel!(menuTimesheet:),
+        );
+        item.setSubmenu(Some(&menu));
+        item.setHidden(!view.in_use());
     }
 
     fn add_item(
@@ -567,96 +613,62 @@ mod imp {
 
     fn schedule_timers(controller: &Retained<Controller>) {
         let target: &AnyObject = controller;
-        // The run loop retains scheduled timers, so the returned handles can drop.
-        unsafe {
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                60.0,
-                target,
-                sel!(heartbeat:),
-                None,
-                true,
-            );
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                crate::sync::SYNC_INTERVAL.as_secs_f64(),
-                target,
-                sel!(syncTick:),
-                None,
-                true,
-            );
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                21600.0,
-                target,
-                sel!(updateTick:),
-                None,
-                true,
-            );
+        let timers = [
+            (60.0, sel!(heartbeat:)),
+            (5.0, sel!(policyTick:)),
+            (crate::sync::SYNC_INTERVAL.as_secs_f64(), sel!(syncTick:)),
+            (21600.0, sel!(updateTick:)),
             // AppState lives on this thread, so it picks up finished sign-ins here.
-            NSTimer::scheduledTimerWithTimeInterval_target_selector_userInfo_repeats(
-                1.0,
-                target,
-                sel!(signInTick:),
-                None,
-                true,
-            );
+            (1.0, sel!(signInTick:)),
+        ];
+        let run_loop = NSRunLoop::currentRunLoop();
+        for (seconds, action) in timers {
+            // Common modes keep tracking policy running while an alert or menu is
+            // open. The run loop retains the timer.
+            unsafe {
+                let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                    seconds, target, action, None, true,
+                );
+                run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
+            }
         }
     }
 
-    /// Show a two-button Yes/No modal on the main thread; true = "Yes".
-    fn run_yes_no(message: &str, informative: &str) -> bool {
+    /// Ask the open question, then whatever question replaced it meanwhile.
+    fn ask_open_prompts() {
+        if ASKING.replace(true) {
+            return;
+        }
+        while let Some(prompt) = super::open_prompt() {
+            let text = prompt.text();
+            let labels = text.options.iter().map(|(_, label)| label.as_str());
+            let choice = run_alert(&text.title, "", labels);
+            let answer = choice
+                .and_then(|i| text.options.get(i))
+                .map_or(prompt.dismissed_answer(), |(answer, _)| *answer);
+            // Does nothing when the question went out of date.
+            super::answer_prompt(prompt.id, answer);
+        }
+        ASKING.set(false);
+    }
+
+    /// Show an alert with one button per label. Returns the clicked index.
+    fn run_alert<'a>(
+        message: &str,
+        informative: &str,
+        labels: impl Iterator<Item = &'a str>,
+    ) -> Option<usize> {
         let mtm = MainThreadMarker::new().expect("prompt on the main thread");
         let alert = NSAlert::new(mtm);
         alert.setMessageText(&NSString::from_str(message));
         alert.setInformativeText(&NSString::from_str(informative));
-        alert.addButtonWithTitle(&NSString::from_str("Yes"));
-        alert.addButtonWithTitle(&NSString::from_str("No"));
-        alert.runModal() == ALERT_FIRST_BUTTON
-    }
-
-    /// After-hours Yes/No only — marks the alert so a work-hours timer can
-    /// `stopModalWithCode` without closing an idle-reclaim dialog.
-    fn run_after_hours_yes_no() -> bool {
-        AFTER_HOURS_ALERT_UP.store(true, Ordering::SeqCst);
-        let working = run_yes_no("It's outside your working hours.", "Are you working?");
-        AFTER_HOURS_ALERT_UP.store(false, Ordering::SeqCst);
-        working
-    }
-
-    /// The three-way after-hours prompt shown when returning from idle. The first
-    /// button is what `dismiss_after_hours_alert_if_showing` simulates.
-    fn run_away_after_hours(minutes: i64) -> crate::desktop::AwayAnswer {
-        use crate::desktop::AwayAnswer;
-        let mtm = MainThreadMarker::new().expect("prompt on the main thread");
-        let alert = NSAlert::new(mtm);
-        alert.setMessageText(&NSString::from_str(&format!(
-            "You were away for about {minutes} min, and it's outside your working hours."
-        )));
-        alert.setInformativeText(&NSString::from_str(
-            "Count that time and keep working, keep working from now, or stop for today?",
-        ));
-        alert.addButtonWithTitle(&NSString::from_str("Keep working from now"));
-        alert.addButtonWithTitle(&NSString::from_str(&format!("Count the {minutes} min")));
-        alert.addButtonWithTitle(&NSString::from_str("I'm done"));
-        AFTER_HOURS_ALERT_UP.store(true, Ordering::SeqCst);
+        for label in labels {
+            alert.addButtonWithTitle(&NSString::from_str(label));
+        }
+        ALERT_UP.set(true);
         let response = alert.runModal();
-        AFTER_HOURS_ALERT_UP.store(false, Ordering::SeqCst);
-        match response - ALERT_FIRST_BUTTON {
-            1 => AwayAnswer::CountAway,
-            2 => AwayAnswer::Done,
-            _ => AwayAnswer::FromNow,
-        }
-    }
-
-    pub(super) fn dismiss_after_hours_alert_if_showing() {
-        if !AFTER_HOURS_ALERT_UP.load(Ordering::SeqCst) {
-            return;
-        }
-        let Some(mtm) = MainThreadMarker::new() else {
-            return;
-        };
-        let app = NSApplication::sharedApplication(mtm);
-        // NSAlertFirstButtonReturn — treat as Yes / working.
-        app.stopModalWithCode(ALERT_FIRST_BUTTON);
-        crate::logln!("after-hours: auto-dismissed prompt (now within working hours)");
+        ALERT_UP.set(false);
+        usize::try_from(response - ALERT_FIRST_BUTTON).ok()
     }
 
     /// Prompt for a single line of text via `osascript`; `None` on cancel/empty.

@@ -22,6 +22,8 @@ const SHUTDOWN_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct AppState {
     core: crate::desktop::DesktopState,
     syncing: Arc<AtomicBool>,
+    /// What the menu's project list currently shows.
+    shown_projects: Option<crate::projects::View>,
 }
 
 impl AppState {
@@ -29,6 +31,7 @@ impl AppState {
         Self {
             core: crate::desktop::DesktopState::new(),
             syncing: Arc::new(AtomicBool::new(false)),
+            shown_projects: None,
         }
     }
 
@@ -37,11 +40,12 @@ impl AppState {
             match effect {
                 crate::desktop::Effect::Sync => self.start_sync(false),
                 crate::desktop::Effect::Notify(body) => runloop::notify("clocked", &body),
-                crate::desktop::Effect::PromptAfterHours => runloop::defer_after_hours_prompt(),
-                crate::desktop::Effect::PromptReclaim { .. } => runloop::defer_reclaim_prompt(),
-                crate::desktop::Effect::DismissAfterHoursPrompt => {
-                    runloop::dismiss_after_hours_alert_if_showing()
+                crate::desktop::Effect::PromptChanged => runloop::prompt_changed(),
+                crate::desktop::Effect::IdleWarning { deadline } => {
+                    runloop::notify("clocked", &crate::desktop::idle_warning_text(deadline))
                 }
+                // A delivered notification cannot be taken back.
+                crate::desktop::Effect::ClearIdleWarning => {}
             }
         }
     }
@@ -69,12 +73,40 @@ impl AppState {
         let effects = self.core.startup(true);
         self.apply_effects(effects);
         self.check_for_updates();
+        self.refresh_projects();
+    }
+
+    /// Redraw the project list if a click, a sync or the command line changed it.
+    fn refresh_projects(&mut self) {
+        match crate::projects::view(&self.core.conn) {
+            Ok(view) if self.shown_projects.as_ref() != Some(&view) => {
+                runloop::show_projects(&view);
+                self.shown_projects = Some(view);
+            }
+            Ok(_) => {}
+            Err(e) => crate::logln!("projects error: {e}"),
+        }
+    }
+
+    /// Work on `project` from now on, or on none.
+    pub(crate) fn pick_project(&mut self, project: Option<String>) {
+        let now = chrono::Utc::now();
+        if let Err(e) = crate::projects::switch(&self.core.conn, project.as_deref(), now) {
+            crate::logln!("projects error: {e}");
+        }
+        self.refresh_projects();
+        self.start_sync(false);
     }
 
     pub(crate) fn heartbeat_tick(&mut self) {
-        self.core.record_activity_tick();
         let effects = self.core.heartbeat();
         self.apply_effects(effects);
+    }
+
+    pub(crate) fn policy_tick(&mut self) {
+        let effects = self.core.policy_tick();
+        self.apply_effects(effects);
+        self.refresh_projects();
     }
 
     pub(crate) fn open_cmd(&mut self, reason: &'static str) {
@@ -83,11 +115,11 @@ impl AppState {
     }
 
     pub(crate) fn close_cmd(&mut self, reason: &'static str) {
-        if reason == "suspend" {
-            self.core.prepare_for_suspend();
-            return;
-        }
-        let effects = self.core.close_event(reason);
+        let effects = if reason == "suspend" {
+            self.core.prepare_for_suspend()
+        } else {
+            self.core.close_event(reason)
+        };
         self.apply_effects(effects);
     }
 
@@ -110,28 +142,12 @@ impl AppState {
         }
     }
 
-    pub(crate) fn begin_after_hours_prompt(&mut self) -> bool {
-        let (show, effects) = self.core.begin_after_hours_prompt();
-        self.apply_effects(effects);
-        show
+    pub(crate) fn prompt(&self) -> Option<crate::desktop::Prompt> {
+        self.core.prompt().copied()
     }
 
-    pub(crate) fn after_hours_answered(&mut self, working: bool) {
-        let effects = self.core.answer_after_hours(working);
-        self.apply_effects(effects);
-    }
-
-    pub(crate) fn pending_away_minutes(&self) -> Option<i64> {
-        self.core.pending_away_minutes()
-    }
-
-    pub(crate) fn away_after_hours_answered(&mut self, answer: crate::desktop::AwayAnswer) {
-        let effects = self.core.answer_away_after_hours(answer);
-        self.apply_effects(effects);
-    }
-
-    pub(crate) fn reclaim_answered(&mut self, reclaim: bool) {
-        let effects = self.core.answer_reclaim(reclaim);
+    pub(crate) fn answer_prompt(&mut self, id: u64, answer: crate::desktop::PromptAnswer) {
+        let effects = self.core.answer_prompt(id, answer);
         self.apply_effects(effects);
     }
 

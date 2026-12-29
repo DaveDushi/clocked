@@ -5,6 +5,7 @@ mod gtk;
 mod settings;
 mod sleep;
 
+use std::cell::RefCell;
 use std::fs::{File, OpenOptions};
 use std::ops::{Deref, DerefMut};
 use std::os::fd::AsRawFd;
@@ -16,7 +17,8 @@ use std::time::Duration;
 
 use chrono::Utc;
 
-use crate::desktop::{AwayAnswer, DesktopState, Effect};
+use crate::desktop::{DesktopState, Effect};
+use crate::projects::{self, View};
 
 const TICK_SECS: u32 = 5;
 const SHUTDOWN_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
@@ -62,6 +64,8 @@ struct AppState {
     shut_down: bool,
     sleep_requests: Option<std::sync::mpsc::Receiver<sleep::Request>>,
     sign_in_outcome: Option<std::sync::mpsc::Receiver<Result<crate::signin::SignedIn, String>>>,
+    /// `prompt_callback` is running; it picks up newer questions by itself.
+    asking: bool,
 }
 
 impl Deref for AppState {
@@ -90,6 +94,7 @@ impl AppState {
             shut_down: false,
             sleep_requests: None,
             sign_in_outcome: None,
+            asking: false,
         }
     }
 
@@ -132,11 +137,12 @@ impl AppState {
             effects.extend(self.core.finish_sign_in(result));
         }
 
-        self.core.record_activity_tick();
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks.is_multiple_of(60 / TICK_SECS as u64) {
-            effects.extend(self.core.heartbeat());
-        }
+        effects.extend(if self.ticks.is_multiple_of(60 / TICK_SECS as u64) {
+            self.core.heartbeat()
+        } else {
+            self.core.policy_tick()
+        });
         if self
             .ticks
             .is_multiple_of(crate::sync::SYNC_INTERVAL.as_secs() / TICK_SECS as u64)
@@ -252,7 +258,8 @@ impl AppState {
         );
     }
 
-    fn apply_settings(&mut self, update: settings::Update, autostart: bool) {
+    /// `autostart` and `projects` are what the dialog opened with.
+    fn apply_settings(&mut self, update: settings::Update, autostart: bool, projects: bool) {
         if let Err(e) = update.config.save() {
             crate::logln!("settings save error: {e}");
             notify(&format!("Could not save settings: {e}"));
@@ -269,6 +276,11 @@ impl AppState {
             if let Err(e) = result {
                 crate::logln!("autostart update error: {e}");
                 autostart_error = Some(e);
+            }
+        }
+        if update.projects != projects {
+            if let Err(e) = projects::set_enabled(&self.core.conn, update.projects) {
+                crate::logln!("projects error: {e}");
             }
         }
         self.core.reload();
@@ -321,10 +333,23 @@ impl AppState {
         }
     }
 
+    /// Work on `project` from now on, or on none.
+    fn pick_project(&mut self, project: Option<&str>) {
+        if let Err(e) = projects::switch(&self.core.conn, project, Utc::now()) {
+            crate::logln!("projects error: {e}");
+        }
+        self.do_sync();
+        self.refresh_ui();
+    }
+
     fn refresh_ui(&self) {
         let Some(ui) = &self.ui else {
             return;
         };
+        match projects::view(&self.core.conn) {
+            Ok(view) => ui.show_projects(view),
+            Err(e) => crate::logln!("projects error: {e}"),
+        }
         let status = self.status_line();
         let today = self.today_line();
         let pause = if self.is_clocked_in() {
@@ -361,6 +386,16 @@ struct Ui {
     pause: gtk::Widget,
     autostart: gtk::Widget,
     sign_in: gtk::Widget,
+    app: *mut AppState,
+    projects: gtk::Widget,
+    /// What the project list currently shows.
+    shown_projects: RefCell<Option<View>>,
+}
+
+/// What a click on a project in the menu means.
+struct Pick {
+    app: *mut AppState,
+    project: Option<String>,
 }
 
 impl Ui {
@@ -374,6 +409,7 @@ impl Ui {
         gtk::separator(menu);
         let pause = gtk::menu_item(menu, "Pause tracking", Some(on_pause), data);
         gtk::menu_item(menu, "Open timesheet", Some(on_timesheet), data);
+        let projects = gtk::menu_item(menu, "Working on", None, data);
         gtk::menu_item(menu, "Working for...", Some(on_work), data);
         gtk::menu_item(menu, "Sync now", Some(on_sync), data);
         gtk::separator(menu);
@@ -383,6 +419,7 @@ impl Ui {
         gtk::separator(menu);
         gtk::menu_item(menu, "Quit", Some(on_quit), data);
         gtk::show_all(menu);
+        gtk::set_visible(projects, false);
 
         let icon_name = "clocked-symbolic".to_string();
         let indicator = gtk::indicator(menu, &icon_name, tray_icon_theme_path().as_deref());
@@ -394,7 +431,47 @@ impl Ui {
             pause,
             autostart,
             sign_in,
+            app,
+            projects,
+            shown_projects: RefCell::new(None),
         }
+    }
+
+    /// List the projects under "Working on", which is hidden while not in use.
+    fn show_projects(&self, view: View) {
+        if self.shown_projects.borrow().as_ref() == Some(&view) {
+            return;
+        }
+        let menu = gtk::menu();
+        let add = |name: &str, project: Option<&str>, active: bool| {
+            let mark = if active { "✓ " } else { "    " };
+            let pick = Box::new(Pick {
+                app: self.app,
+                project: project.map(str::to_string),
+            });
+            gtk::menu_item_owning(
+                menu,
+                &format!("{mark}{name}"),
+                Some(on_project),
+                Box::into_raw(pick).cast(),
+                Some(free_pick),
+            );
+        };
+        let active = view.active.as_ref().map(|p| p.id.as_str());
+        for project in &view.projects {
+            let id = project.id.as_str();
+            add(&project.name, Some(id), active == Some(id));
+        }
+        if !view.projects.is_empty() {
+            gtk::separator(menu);
+        }
+        add("No project", None, active.is_none());
+        gtk::separator(menu);
+        let app = self.app.cast();
+        gtk::menu_item(menu, "Manage projects…", Some(on_timesheet), app);
+        gtk::set_submenu(self.projects, menu);
+        gtk::set_visible(self.projects, view.in_use());
+        self.shown_projects.replace(Some(view));
     }
 }
 
@@ -403,79 +480,63 @@ fn apply_effects(app: *mut AppState, effects: Vec<Effect>) {
         match effect {
             Effect::Sync => unsafe { (&mut *app).do_sync() },
             Effect::Notify(body) => notify(&body),
-            Effect::PromptAfterHours => {
-                let (show, follow_up) = unsafe { (&mut *app).core.begin_after_hours_prompt() };
-                apply_effects(app, follow_up);
-                if show {
-                    let away = unsafe { (&*app).core.pending_away_minutes() };
-                    let follow_up = match away {
-                        Some(minutes) => {
-                            let answer = match gtk::choose(
-                                "clocked",
-                                &format!(
-                                    "You were away for about {minutes} minutes, and it's \
-                                     outside your configured working hours."
-                                ),
-                                &[
-                                    "I'm done",
-                                    "Count it and keep working",
-                                    "Keep working from now",
-                                ],
-                                2,
-                            ) {
-                                Some(0) => AwayAnswer::Done,
-                                Some(1) => AwayAnswer::CountAway,
-                                _ => AwayAnswer::FromNow,
-                            };
-                            unsafe { (&mut *app).core.answer_away_after_hours(answer) }
-                        }
-                        None => {
-                            let working = gtk::ask(
-                                "clocked",
-                                "This is outside your configured working hours. Are you working?",
-                                "Yes, start tracking",
-                                "No",
-                            );
-                            unsafe { (&mut *app).core.answer_after_hours(working) }
-                        }
-                    };
-                    apply_effects(app, follow_up);
-                }
+            // GLib never re-enters a timer that is still running, so a dialog opened
+            // from the tick would stop time tracking until it was answered.
+            Effect::PromptChanged if unsafe { !(*app).asking } => {
+                gtk::post(prompt_callback, app.cast());
             }
-            Effect::PromptReclaim { minutes } => {
-                let reclaim = gtk::ask(
-                    "clocked",
-                    &format!(
-                        "You were away for about {minutes} minutes. Count that time as worked?"
-                    ),
-                    "Yes, count it",
-                    "No",
-                );
-                let follow_up = unsafe { (&mut *app).core.answer_reclaim(reclaim) };
-                apply_effects(app, follow_up);
+            Effect::PromptChanged => gtk::close_choice(),
+            Effect::IdleWarning { deadline } => {
+                notify(&crate::desktop::idle_warning_text(deadline))
             }
-            // GTK's modal API has no stable cross-desktop programmatic close
-            // hook. The answer handler becomes a no-op after the shared state
-            // has already auto-accepted the pending prompt.
-            Effect::DismissAfterHoursPrompt => {}
+            // A delivered notification cannot be taken back.
+            Effect::ClearIdleWarning => {}
         }
     }
     unsafe { (&*app).refresh_ui() };
 }
 
+/// Ask the open question, then whatever question replaced it meanwhile. Holds no
+/// borrow of `AppState` during the dialog, which keeps the main loop running.
+unsafe extern "C" fn prompt_callback(data: *mut std::ffi::c_void) -> i32 {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let app = data.cast::<AppState>();
+        if std::mem::replace(&mut (*app).asking, true) {
+            return;
+        }
+        while let Some(prompt) = (&*app).core.prompt().copied() {
+            let text = prompt.text();
+            let labels: Vec<&str> = text.options.iter().map(|(_, l)| l.as_str()).collect();
+            let answer = gtk::choose("clocked", &text.title, &labels, 0)
+                .map_or(prompt.dismissed_answer(), |i| text.options[i].0);
+            if (*app).shut_down {
+                break;
+            }
+            // Does nothing when the question went out of date.
+            let effects = (&mut *app).core.answer_prompt(prompt.id, answer);
+            apply_effects(app, effects);
+        }
+        (*app).asking = false;
+    }));
+    0
+}
+
 unsafe extern "C" fn sleep_callback(data: *mut std::ffi::c_void) -> i32 {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let app = &mut *data.cast::<AppState>();
+        let ptr = data.cast::<AppState>();
+        let app = &mut *ptr;
+        let mut effects = Vec::new();
         while let Some(Ok(request)) = app
             .sleep_requests
             .as_ref()
             .map(|receiver| receiver.try_recv())
         {
             if std::time::Instant::now() < request.deadline && !app.shut_down {
-                app.core.prepare_for_suspend();
+                effects.extend(app.core.prepare_for_suspend());
             }
             let _ = request.done.send(());
         }
+        apply_effects(ptr, effects);
     }));
     0
 }
@@ -499,6 +560,28 @@ macro_rules! callback {
             }));
         }
     };
+}
+
+/// The switch redraws the menu that this item is in, so it waits its turn.
+unsafe extern "C" fn on_project(_: gtk::Widget, data: *mut std::ffi::c_void) {
+    let pick = &*data.cast::<Pick>();
+    let pick = Box::new(Pick {
+        app: pick.app,
+        project: pick.project.clone(),
+    });
+    gtk::post(pick_callback, Box::into_raw(pick).cast());
+}
+
+unsafe extern "C" fn pick_callback(data: *mut std::ffi::c_void) -> i32 {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let pick = Box::from_raw(data.cast::<Pick>());
+        (&mut *pick.app).pick_project(pick.project.as_deref());
+    }));
+    0
+}
+
+unsafe extern "C" fn free_pick(data: *mut std::ffi::c_void, _closure: *mut std::ffi::c_void) {
+    drop(Box::from_raw(data.cast::<Pick>()));
 }
 
 callback!(on_pause, |app: &mut AppState| {
@@ -529,8 +612,9 @@ unsafe extern "C" fn on_settings(_: gtk::Widget, data: *mut std::ffi::c_void) {
         // nested event loop: heartbeat timer callbacks remain live underneath.
         let current = (&*app).config.clone();
         let autostart = crate::autostart::is_enabled();
-        if let Some(update) = settings::show(&current, autostart) {
-            (&mut *app).apply_settings(update, autostart);
+        let projects = projects::view(&(*app).core.conn).is_ok_and(|view| view.enabled);
+        if let Some(update) = settings::show(&current, autostart, projects) {
+            (&mut *app).apply_settings(update, autostart, projects);
         }
     }));
 }
