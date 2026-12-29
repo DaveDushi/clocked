@@ -123,6 +123,7 @@ actor LiveConnection {
     private var backoff = LiveBackoff()
     private var pending: LiveHint = []
     private var pongs = 0
+    private var connecting = false
     private var approvalWait: Task<Void, Error>?
     private var lastPoll = ContinuousClock.now
 
@@ -135,7 +136,9 @@ actor LiveConnection {
     }
 
     /// A manual refresh or action can confirm approval before the next poll.
+    /// Opening a socket also refreshes, which must not hide that sockets keep dropping.
     func refreshed() {
+        guard !connecting else { return }
         backoff.reset()
         approvalWait?.cancel()
     }
@@ -154,6 +157,8 @@ actor LiveConnection {
     private func connect() async -> Int? {
         pongs = 0
         pending = []
+        connecting = true
+        defer { connecting = false }
         let socket: any LiveSocket
         do { socket = try dial() } catch { return nil }
         let (wake, signal) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
@@ -203,9 +208,7 @@ actor LiveConnection {
             while !pending.isEmpty {
                 let what = pending
                 pending = []
-                if await changed(what) {
-                    backoff.reset()
-                } else {
+                if await !changed(what) {
                     pending.formUnion(what)
                     guard await sleep(timing.retry) else { return }
                 }

@@ -245,6 +245,19 @@ test("sockets close when the old tokens are gone but the new one could not be sa
   assert.equal(live.take().filter((c) => c.user === "ann" && "close" in c).length, 1);
 });
 
+test("switches from a fast clock keep their order", async (t) => {
+  const { sqlite, app } = await fixture(t);
+  sqlite.exec("INSERT INTO projects(id,owner_user_id,name,created_by,created_at) VALUES('p1','solo','One','solo',1),('p2','solo','Two','solo',1)");
+  const ahead = Date.now() + 60_000;
+  // Ids decide ties, so the last switch gets the lowest one.
+  for (const [first, last] of [["z1", "a1"], ["z2", "a2"]]) {
+    const response = await app("solo", "/desktop/projects/switch", { changes: [
+      { id: first, scope: "", projectId: "p1", atMs: ahead }, { id: last, scope: "", projectId: "p2", atMs: ahead + 1 },
+    ] });
+    assert.equal((await response.json()).activeProjectId, "p2");
+  }
+});
+
 test("a switch id belongs to the account that used it first", async (t) => {
   const { env, sqlite, app, hints } = await fixture(t);
   const change = (id) => ({ id, scope: "", projectId: null });

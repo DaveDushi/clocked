@@ -105,7 +105,7 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
     const seen = await savedSwitches(items.map(item => item?.id).filter(validId));
     const available = new Map<string,Set<string>>();
     let last = active;
-    for (const item of items) {
+    for (const [index, item] of items.entries()) {
       if (!item || typeof item !== "object") return error("Invalid switch");
       const { id = crypto.randomUUID(), scope = active, atMs = now, projectId } = item;
       if (!scopes.has(scope)) return error("Unknown scope",403);
@@ -118,7 +118,8 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
           if (!available.has(scope)) available.set(scope,new Set((await list(scope)).filter(p => p.archivedAt === null).map(p => p.id)));
           if (!available.get(scope)!.has(projectId)) return error("Invalid switch");
         }
-        writes.push(change(id,scope,projectId,atMs));
+        // A fast clock can put several of these in the future. Capping them all at `now` would lose their order.
+        writes.push(change(id,scope,projectId,Math.min(atMs,now - (items.length - 1 - index))));
         seen.set(id,{id,user_id:userId,organization_id:scope || null,project_id:projectId});
       }
       accepted.push(id);
