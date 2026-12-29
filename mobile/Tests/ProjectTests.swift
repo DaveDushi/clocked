@@ -20,7 +20,7 @@ enum ProjectTests {
         """
         let state = try decoder.decode(ClockAttributes.ContentState.self, from: Data(legacy.utf8))
         precondition(state.projectName == nil && state.projectColor == nil)
-        precondition(state.alternateProjectId == nil && state.alternateProjectName == nil)
+        precondition(state.alternateProjectId == nil && state.alternateProjectName == nil && state.scope == nil)
         let paused = state.current!
         try SessionStore.save(SessionList(sessions: [paused]))
         try SessionStore.saveProjects(snapshot)

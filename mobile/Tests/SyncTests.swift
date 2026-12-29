@@ -1,0 +1,299 @@
+import Foundation
+
+/// Stands in for the Keychain.
+enum DeviceToken {
+    nonisolated(unsafe) private static var stored: String?
+    private static let lock = NSLock()
+
+    static func read() throws -> String {
+        guard let token = lock.withLock({ stored }) else { throw ClockError.unauthorized }
+        return token
+    }
+    static func save(_ value: String) throws { lock.withLock { stored = value } }
+    static func remove() throws { lock.withLock { stored = nil } }
+}
+
+enum SyncTests {
+    private static let scope = "team"
+
+    static func run() async throws {
+        defer { UserDefaults.standard.removePersistentDomain(forName: SessionStore.testGroup) }
+        try await actionsDrawTheServersProject()
+        try await failedRefetchKeepsWhatIsShown()
+        try await failedSwapRefetchDrawsTheSwap()
+        try await startUploadsItsToken()
+        try await refreshesOverlap()
+        try await actionOvertakesRefresh()
+        try await hintsRefresh()
+        try await revokedTokenSignsOut()
+        print("Sync tests passed")
+    }
+
+    private static func snapshot(_ active: String?, names: [String] = ["design", "research", "writing"]) -> ProjectSnapshot {
+        let projects = names.map { ClockProject(id: $0, name: $0.capitalized, color: "#66b7d4", archivedAt: nil) }
+        return ProjectSnapshot(enabled: true, activeScope: scope, activeProjectId: active, scopes: [
+            ProjectScope(scope: scope, name: "Studio", canCreate: true, canArchive: true,
+                         activeProjectId: active, projects: projects)
+        ])
+    }
+
+    private static func session(_ id: String = "s", paused: Bool = false) -> PhoneSession {
+        let start = Int64(Date().timeIntervalSince1970 * 1000) - 3_600_000
+        return PhoneSession(id: id, startMs: start, endMs: nil, needsReview: false, pausedMs: paused ? start + 60_000 : nil)
+    }
+
+    /// The phone last saw Design. The laptop has since switched to `active`.
+    private static func setUp(server active: String, shown: String? = nil, running: Bool = true, paused: Bool = false)
+        async throws -> (ClockService, FakeServer, FakeLockScreen, Sockets) {
+        let current = session(paused: paused)
+        let list = SessionList(sessions: running ? [current] : [])
+        try DeviceToken.save("clk_test")
+        try SessionStore.save(list)
+        try SessionStore.saveProjects(snapshot("design"))
+        let server = FakeServer(sessions: list.sessions, projects: snapshot(active))
+        let screen = FakeLockScreen(running ? [ShownActivity(
+            id: "activity", sessionID: "s",
+            state: .running(current, scope: snapshot(shown ?? "design").current))] : [])
+        let sockets = Sockets()
+        let service = ClockService(screen: screen, send: { try await server.reply(to: $0) },
+                                   openSocket: { _ in sockets.open() })
+        return (service, server, screen, sockets)
+    }
+
+    private static func actionsDrawTheServersProject() async throws {
+        var (service, server, screen, _) = try await setUp(server: "research")
+        try await service.runIntent { try await $0.setPaused(true, sessionID: "s") }
+        var state = await screen.state
+        precondition(state.projectName == "Research" && state.current?.paused == true && state.scope == scope)
+        precondition(SessionStore.projects?.activeProjectId == "research")
+        let log = await server.log
+        precondition(log.first == "POST /mobile/sessions" && log.count == 3)
+        precondition(Set(log.dropFirst()) == ["GET /mobile/sessions", "GET /mobile/projects"])
+
+        (service, server, screen, _) = try await setUp(server: "research", paused: true)
+        try await service.runIntent { try await $0.setPaused(false, sessionID: "s") }
+        state = await screen.state
+        precondition(state.projectName == "Research" && state.current?.id == "resumed" && state.current?.paused == false)
+        // The button may still name the session from before the break.
+        try await service.runIntent { try await $0.stop(sessionID: "s") }
+        let shown = await screen.shown()
+        precondition(shown.isEmpty && SessionStore.active(at: .now) == nil)
+
+        // The laptop switches again just after this swap. The newest one is drawn.
+        (service, server, screen, _) = try await setUp(server: "research")
+        await server.edit { $0.laterSwitch = "writing" }
+        try await service.runIntent { try await $0.switchProject(id: "research", scope: scope) }
+        state = await screen.state
+        let sent = await server.switches
+        precondition(state.projectName == "Writing" && sent == ["team/research"])
+    }
+
+    private static func failedRefetchKeepsWhatIsShown() async throws {
+        // A push has drawn Research, but the cache still says Design.
+        let (service, server, screen, _) = try await setUp(server: "research", shown: "research")
+        await server.edit { $0.failReads = true }
+        try await service.runIntent { try await $0.setPaused(true, sessionID: "s") }
+        let state = await screen.state
+        precondition(state.projectName == "Research" && state.alternateProjectId == "design")
+        precondition(state.current?.paused == true && SessionStore.active(at: .now)?.paused == true)
+    }
+
+    private static func failedSwapRefetchDrawsTheSwap() async throws {
+        let (service, server, screen, _) = try await setUp(server: "design")
+        await server.edit { $0.failReads = true }
+        try await service.runIntent { try await $0.switchProject(id: "research", scope: scope) }
+        let state = await screen.state
+        precondition(state.projectName == "Research" && state.alternateProjectId == "design")
+        precondition(SessionStore.projects?.activeProjectId == "research")
+        // The button can offer a project this phone has not cached.
+        var unknown = state
+        unknown.alternateProjectId = "new"
+        unknown.alternateProjectName = "New"
+        let drawn = unknown.switched(to: "new", in: nil)
+        precondition(drawn.projectName == "New" && drawn.projectColor == nil && drawn.alternateProjectId == nil)
+    }
+
+    private static func startUploadsItsToken() async throws {
+        let (service, server, screen, _) = try await setUp(server: "research", running: false)
+        try await service.runIntent { try await $0.start() }
+        let state = await screen.state
+        let uploads = await server.uploads
+        precondition(state.projectName == "Research" && uploads.count == 1)
+        precondition(uploads[0] == ["shiftId": state.current!.id, "token": "c0ffee", "environment": "sandbox"])
+        // An activity that was already running, with or without a token, adds no wait.
+        let before = ContinuousClock.now
+        try await service.runIntent { try await $0.setPaused(true, sessionID: state.current!.id) }
+        precondition(ContinuousClock.now - before < .seconds(1))
+    }
+
+    private static func refreshesOverlap() async throws {
+        let (service, server, _, _) = try await setUp(server: "research")
+        await server.edit { $0.delay = .milliseconds(200) }
+        let first = Task { try await service.refresh() }
+        try await until { await server.log.count == 2 }
+        // The first refresh has already read Research.
+        await server.edit { $0.projects = snapshot("writing") }
+        let others = (0..<3).map { _ in Task { try await service.refresh() } }
+        _ = try await first.value
+        for other in others { _ = try await other.value }
+        let count = await server.log.count
+        precondition(count == 4 && SessionStore.projects?.activeProjectId == "writing")
+    }
+
+    private static func actionOvertakesRefresh() async throws {
+        let (service, server, screen, _) = try await setUp(server: "design")
+        await server.edit { $0.delay = .milliseconds(200) }
+        let refresh = Task { try await service.refresh() }
+        try await until { await server.log.count == 2 }
+        try await service.switchProject(id: "research", scope: scope)
+        var state = await screen.state
+        precondition(state.projectName == "Research")
+        _ = try await refresh.value
+        state = await screen.state
+        let history = await screen.history
+        precondition(state.projectName == "Research" && !history.contains("Design"))
+    }
+
+    private static func hintsRefresh() async throws {
+        let (service, server, screen, sockets) = try await setUp(server: "research")
+        let listening = Task { await service.listen() }
+        try await until { await screen.state.projectName == "Research" }
+        await server.edit { $0.projects = snapshot("writing") }
+        sockets.last.say(#"{"type":"changed","what":["projects"]}"#)
+        try await until { await screen.state.projectName == "Writing" }
+        listening.cancel()
+        await listening.value
+        precondition(sockets.last.isClosed && sockets.count == 1)
+    }
+
+    private static func revokedTokenSignsOut() async throws {
+        let (service, server, screen, _) = try await setUp(server: "research")
+        await server.edit { $0.revoked = true }
+        do {
+            try await service.refresh()
+            fatalError("Expected the refresh to fail")
+        } catch ClockError.unauthorized {}
+        let shown = await screen.shown()
+        precondition(shown.isEmpty && !SessionStore.isConnected && SessionStore.projects == nil)
+        let again = try await service.refresh()
+        precondition(!again)
+    }
+}
+
+private actor FakeServer {
+    var sessions: [PhoneSession]
+    var projects: ProjectSnapshot
+    var failReads = false
+    var revoked = false
+    var delay: Duration = .zero
+    var laterSwitch: String?
+    private(set) var log: [String] = []
+    private(set) var switches: [String] = []
+    private(set) var uploads: [[String: String]] = []
+
+    init(sessions: [PhoneSession], projects: ProjectSnapshot) {
+        self.sessions = sessions
+        self.projects = projects
+    }
+
+    func edit(_ change: @Sendable (isolated FakeServer) -> Void) { change(self) }
+
+    func reply(to request: URLRequest) async throws -> (Data, URLResponse) {
+        let method = request.httpMethod ?? "GET"
+        let path = request.url!.path
+        log.append(method + " " + path)
+        func answer(_ data: Data, _ status: Int = 200) -> (Data, URLResponse) {
+            (data, HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!)
+        }
+        if revoked { return answer(Data(), 401) }
+        if method == "GET" {
+            if failReads { throw URLError(.timedOut) }
+            // Read before the delay, so a slow reply is an old one.
+            let data = path == "/mobile/projects" ? try JSONEncoder().encode(projects)
+                : try JSONEncoder().encode(SessionList(sessions: sessions))
+            if delay > .zero { try await Task.sleep(for: delay) }
+            return answer(data)
+        }
+        let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
+        switch path {
+        case "/mobile/sessions":
+            change(body["action"] as! String, body["id"] as! String)
+            return answer(try JSONEncoder().encode(SessionList(sessions: sessions)))
+        case "/mobile/projects/switch":
+            let id = body["projectId"] as! String
+            let scope = body["scope"] as! String
+            switches.append(scope + "/" + id)
+            projects.apply(scope: scope, project: nil, activeId: id)
+            let data = try JSONSerialization.data(withJSONObject: ["ok": true, "activeProjectId": id])
+            if let laterSwitch { projects.apply(scope: scope, project: nil, activeId: laterSwitch) }
+            return answer(data)
+        case "/mobile/activity":
+            if method == "POST" { uploads.append(body as! [String: String]) }
+            return answer(Data("{}".utf8))
+        default: return answer(Data(), 404)
+        }
+    }
+
+    private func change(_ action: String, _ id: String) {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        if action == "start" {
+            sessions.append(PhoneSession(id: id, startMs: now, endMs: nil, needsReview: false))
+        }
+        guard let index = sessions.firstIndex(where: { $0.id == id && $0.endMs == nil }) else { return }
+        let old = sessions[index]
+        switch action {
+        case "pause": sessions[index].pausedMs = now
+        case "stop", "resume":
+            sessions[index] = PhoneSession(id: id, startMs: old.startMs, endMs: old.pausedMs ?? now,
+                                           needsReview: false, shiftId: old.shiftId)
+            if action == "resume" {
+                sessions.append(PhoneSession(id: "resumed", startMs: now, endMs: nil, needsReview: false,
+                                             shiftId: old.shiftId ?? old.id, shiftStartMs: old.startMs))
+            }
+        default: break
+        }
+    }
+}
+
+private actor FakeLockScreen: LockScreen {
+    private var activities: [ShownActivity]
+    private var watching: Set<String>
+    /// Every project drawn, in order.
+    private(set) var history: [String] = []
+
+    init(_ activities: [ShownActivity]) {
+        self.activities = activities
+        // These were started without a push token.
+        watching = Set(activities.map(\.id))
+    }
+
+    var state: ClockAttributes.ContentState { activities[0].state }
+    func shown() -> [ShownActivity] { activities }
+
+    func update(_ id: String, to state: ClockAttributes.ContentState, staleDate: Date) {
+        guard let index = activities.firstIndex(where: { $0.id == id }) else { return }
+        activities[index].state = state
+        history.append(state.projectName ?? "")
+    }
+
+    func end(_ id: String, with state: ClockAttributes.ContentState) {
+        activities.removeAll { $0.id == id }
+    }
+
+    func start(_ attributes: ClockAttributes, state: ClockAttributes.ContentState) -> Bool {
+        activities.append(ShownActivity(id: UUID().uuidString, sessionID: attributes.sessionID, state: state))
+        return true
+    }
+
+    func watch(_ tokens: ActivityTokens) {
+        for activity in activities where watching.insert(activity.id).inserted {
+            Task {
+                await tokens.began(activity.id, shift: activity.sessionID)
+                try await Task.sleep(for: .milliseconds(150))
+                await tokens.received("c0ffee", for: activity.id)
+            }
+        }
+    }
+
+    func reloadWidgets() {}
+}

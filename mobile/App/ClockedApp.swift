@@ -4,6 +4,10 @@ import SwiftUI
 
 @main
 struct ClockedApp: App {
+    init() {
+        Task { await ClockService.shared.watchActivities() }
+    }
+
     var body: some Scene {
         WindowGroup {
             ClockScreen()
@@ -59,9 +63,17 @@ private struct ClockScreen: View {
             readCache()
         }
         .task(id: phase) {
-            guard phase == .active else { return }
-            readCache()
-            await refresh()
+            switch phase {
+            case .active:
+                readCache()
+                await refresh()
+            case .background: await ClockService.shared.cancelRefresh()
+            default: break
+            }
+        }
+        .task(id: phase == .active && connected) {
+            guard phase == .active, connected else { return }
+            await ClockService.shared.listen()
         }
         .task(id: active?.deadline) {
             guard let deadline = active?.deadline else { return }
@@ -83,6 +95,8 @@ private struct ClockScreen: View {
             .frame(maxWidth: 480)
             .frame(maxWidth: .infinity)
         }
+        // The floating tab bar covers the end of the scroll view.
+        .contentMargins(.bottom, 64, for: .scrollContent)
         .refreshable { await refresh() }
         .background(Color.clockInk.ignoresSafeArea())
     }
@@ -318,7 +332,7 @@ private struct ClockScreen: View {
     }
 
     private func refresh() async {
-        guard connected, !busy else { return }
+        guard connected else { return }
         do {
             try await ClockService.shared.refresh()
             readCache()

@@ -35,6 +35,9 @@ struct HoursScreen: View {
     /// A change was saved, but these hours were loaded before it.
     @State private var outdated = false
     @State private var loads = 0
+    /// Loads up to this one began before the hours on screen, or before a saved change.
+    @State private var settled = 0
+    @State private var visible = false
 
     private var isCombined: Bool { query.work == nil && !teams.isEmpty }
     private var shown: Hours? { loaded == query ? hours : nil }
@@ -90,6 +93,12 @@ struct HoursScreen: View {
         .onChange(of: query.work) { notice = nil }
         .task(id: Trigger(query: query, active: phase == .active)) {
             if phase == .active { await load() }
+        }
+        .onAppear { visible = true }
+        .onDisappear { visible = false }
+        .onReceive(NotificationCenter.default.publisher(for: .clockedTimesheetChanged)) { _ in
+            // Opening the tab or the app loads it anyway.
+            if visible, phase == .active { Task { await load() } }
         }
     }
 
@@ -153,6 +162,7 @@ struct HoursScreen: View {
     private func saved(month: String, text: String) {
         notice = text
         outdated = true
+        settled = loads
         if month == period {
             Task { await load() }
         } else {
@@ -285,7 +295,8 @@ struct HoursScreen: View {
         let version = loads
         do {
             let result = try await ClockService.shared.hours(period: request.period, work: request.work)
-            guard !Task.isCancelled, request == query, version == loads else { return }
+            guard !Task.isCancelled, request == query, version > settled else { return }
+            settled = version
             hours = result
             teams = result.teams
             current = String(result.today.prefix(7))
