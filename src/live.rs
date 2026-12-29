@@ -34,6 +34,7 @@ const TIMING: Timing = Timing {
 enum Event {
     Wake,
     Success,
+    Recovered,
     Unauthorized,
     Stop,
 }
@@ -83,7 +84,15 @@ impl Listener {
         if matches!(event, Event::Unauthorized) {
             self.state.unauthorized.store(true, Ordering::Release);
         }
-        let interrupt = !matches!(event, Event::Success);
+        // Record recovery in response order. An older success may still be queued
+        // behind a slow upgrade when a later HTTP request rejects the token.
+        let event = match event {
+            Event::Success if self.state.unauthorized.swap(false, Ordering::AcqRel) => {
+                Event::Recovered
+            }
+            other => other,
+        };
+        let interrupt = !matches!(event, Event::Success | Event::Recovered);
         let _ = self.events.send(event);
         if interrupt {
             if let Some(socket) = self.state.socket.lock().unwrap().as_ref() {
@@ -250,12 +259,6 @@ fn run(cfg: &Config, state: &State, rx: mpsc::Receiver<Event>, timing: Timing, n
         state.socket.lock().unwrap().take();
         if status == Some(401) {
             state.unauthorized.store(true, Ordering::Release);
-            // Requests that succeeded before this refusal say nothing about it.
-            while let Ok(event) = rx.try_recv() {
-                if matches!(event, Event::Stop) {
-                    return;
-                }
-            }
         }
         if opened.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(60)) {
             backoff = None;
@@ -281,9 +284,12 @@ fn run(cfg: &Config, state: &State, rx: mpsc::Receiver<Event>, timing: Timing, n
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
                 Err(_) | Ok(Event::Stop) => return,
                 Ok(Event::Wake) if !paused && !hourly => break,
-                Ok(Event::Success) => {
+                Ok(result @ (Event::Success | Event::Recovered)) => {
+                    if state.unauthorized.load(Ordering::Acquire) {
+                        continue;
+                    }
                     backoff = None;
-                    if state.unauthorized.swap(false, Ordering::AcqRel) || status == Some(403) {
+                    if matches!(result, Event::Recovered) || status == Some(403) {
                         break;
                     }
                 }
@@ -700,6 +706,28 @@ mod tests {
         cfg.bearer_token = "replacement".into();
         assert!(account_status(&cfg, listener));
         assert!(!account_status(&Config::default(), listener));
+    }
+
+    #[test]
+    fn http_refusal_supersedes_a_success_queued_during_upgrade() {
+        let server = Server::new(FAST);
+        let stream = server.accept(WAIT).unwrap();
+        assert!(stream.peek(&mut [0; 1]).unwrap() > 0);
+        server
+            .listener
+            .http_result(reqwest::StatusCode::OK, true, false);
+        server
+            .listener
+            .http_result(reqwest::StatusCode::UNAUTHORIZED, true, false);
+        assert!(
+            server.accept(FAST.burst * 4).is_none(),
+            "older success resumed a rejected socket"
+        );
+        assert!(server.listener.state.unauthorized.load(Ordering::Acquire));
+        server
+            .listener
+            .http_result(reqwest::StatusCode::OK, true, false);
+        let _peer = server.open();
     }
 
     #[test]
