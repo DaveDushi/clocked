@@ -167,7 +167,7 @@ impl ActivityTracker {
 
     /// Friendly label for the currently open focus segment, e.g.
     /// `"VS Code — clocked"` or `"Chrome — github.com"`.
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     pub fn current_label(&self) -> Option<String> {
         let seg = self.open.as_ref()?;
         let app = crate::rules::pretty_app_name(&seg.app);
