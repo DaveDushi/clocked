@@ -235,6 +235,16 @@ test("an account without approval gets no hints, even by way of its team", async
   }
 });
 
+test("sockets close when the old tokens are gone but the new one could not be saved", async (t) => {
+  const { sqlite, live, web } = await fixture(t);
+  await web("ann", "/api/token");
+  sqlite.exec("CREATE TRIGGER full BEFORE INSERT ON api_token BEGIN SELECT RAISE(ABORT, 'full'); END");
+  live.take();
+  assert.equal((await web("ann", "/api/token/regenerate", {})).status, 500);
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM api_token WHERE userId='ann'").get().n, 0);
+  assert.equal(live.take().filter((c) => c.user === "ann" && "close" in c).length, 1);
+});
+
 test("a switch id belongs to the account that used it first", async (t) => {
   const { env, sqlite, app, hints } = await fixture(t);
   const change = (id) => ({ id, scope: "", projectId: null });
@@ -246,9 +256,12 @@ test("a switch id belongs to the account that used it first", async (t) => {
 
   // The id is taken after it was checked, by this account's own retry or by another account.
   const { DB } = env;
-  for (const [user, id, status] of [["solo", "race-own", 200], ["ann", "race-other", 409]]) {
+  sqlite.exec("INSERT INTO projects(id,owner_user_id,name,created_by,created_at) VALUES('solo-project','solo','Solo','solo',1)");
+  for (const [user, id, status, project = null] of [
+    ["solo", "race-own", 200], ["ann", "race-other", 409], ["solo", "race-changed", 409, "solo-project"],
+  ]) {
     env.DB = { ...DB, batch(statements) {
-      sqlite.prepare("INSERT INTO project_change(id,user_id,at_ms,created_at) VALUES(?,?,1,1)").run(id, user);
+      sqlite.prepare("INSERT INTO project_change(id,user_id,project_id,at_ms,created_at) VALUES(?,?,?,1,1)").run(id, user, project);
       return DB.batch(statements);
     } };
     assert.deepEqual(await hints(app("solo", path, change(id)), status), []);

@@ -130,7 +130,11 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
       if (wrote.includes(false)) {
         // Someone saved one of these ids since the check above. Our own retry is fine.
         const stored = await savedSwitches(accepted);
-        if (accepted.some(id => stored.get(id)?.user_id !== userId)) return error("Conflicting switch id",409);
+        const same = (id: string) => {
+          const sent = seen.get(id)!, kept = stored.get(id);
+          return kept?.user_id === sent.user_id && kept.project_id === sent.project_id && kept.organization_id === sent.organization_id;
+        };
+        if (!accepted.every(same)) return error("Conflicting switch id",409);
       }
     }
     return Response.json({ ok:true, accepted, activeProjectId:await current(last) });

@@ -230,9 +230,12 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
     if (!(await rateLimitAllowDurable(env.DB, `token-regen:${user.id}`, 5, 60 * 60_000))) {
       return json({ error: "too many requests" }, 429);
     }
-    const token = await rotateToken(env, user.id);
-    closeLive(env, ctx, user.id, null);
-    return json(token);
+    try {
+      return json(await rotateToken(env, user.id));
+    } finally {
+      // Issuing the new token can fail after the old ones are gone.
+      closeLive(env, ctx, user.id, null);
+    }
   }
   if (url.pathname === "/api/tokens" && req.method === "GET") {
     const user = await requireActiveUser(req, env);
