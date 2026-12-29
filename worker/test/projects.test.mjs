@@ -266,6 +266,40 @@ test("a laptop alone with a wrong clock keeps its minutes on its own clock", asy
   assert.deepEqual(await d.minutes(clock, clock + 3600e3), { A: 20, B: 40 });
 });
 
+test("picks made offline with a fast clock keep their minutes on that clock", async t => {
+  const d = devices(t, { laptop: 3600 });
+  const clock = d.start + 3600e3;
+  await d.send("laptop", d.pick("laptop", "A"));
+  const offline = [600, 1200].map((at, i) => (d.go(at), d.pick("laptop", "BC"[i])));
+  d.go(3 * 3600);
+  assert.equal(await d.send("laptop", offline), "C");
+  assert.deepEqual(await d.minutes(clock, clock + 1800e3), { A: 10, B: 10, C: 10 });
+});
+
+test("an offline correction does not jump over a newer pick from a slow phone", async t => {
+  const d = devices(t, { phone: -600, laptop: 0 });
+  const a = d.pick("laptop", "A");
+  await d.send("laptop", a);
+  d.go(300);
+  const b = d.pick("laptop", "B");
+  const since = d.pick("laptop", "B", { at: a.atMs, afterId: a.id });
+  d.go(420);
+  await d.send("phone", d.pick("phone", "C"));
+  d.go(1200);
+  assert.equal(await d.send("laptop", [since, { ...b, afterId: since.id }]), "C");
+});
+
+test("an upload time without a pick time is ignored", async t => {
+  const d = devices(t, { phone: 0 });
+  await d.send("phone", d.pick("phone", "A"));
+  d.go(10);
+  const sentAtMs = Date.now() + 600e3;
+  assert.equal((await d.call("desktop/projects/switch", { projectId: "B", scope: "", sentAtMs })).activeProjectId, "B");
+  d.go(20);
+  const { project, activeProjectId } = await d.call("desktop/projects", { scope: "", name: "New", sentAtMs });
+  assert.equal(activeProjectId, project.id);
+});
+
 test("a new project starts with its device's pick", async t => {
   const d = devices(t, { phone: 0, laptop: -9 });
   await d.send("phone", d.pick("phone", "A"));

@@ -56,18 +56,17 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
   // A device's clock may be wrong, so newer clients also say when they sent the
   // request. The gap between their two times is how long ago the switch was made.
   // `after` is the switch the device recorded just before this one, which keeps
-  // its own order however long each upload takes. A second switch at the same
-  // moment is a correction, so it goes last.
+  // its own order however long each upload takes.
   const change = (id: string, scope: string, project: string|null, at: number, sent?: number, after?: string) =>
     db.prepare(`WITH mine AS (SELECT id,at_ms,created_at,coalesce(order_ms,at_ms) AS o FROM project_change WHERE user_id=?1 AND organization_id IS ?2),
-        placed AS (SELECT max(?3,coalesce((SELECT o+1 FROM mine WHERE id=?4),0),coalesce((SELECT max(+o)+1 FROM mine WHERE at_ms=?5),0)) AS o)
+        placed AS (SELECT max(?3,coalesce((SELECT o+1 FROM mine WHERE id=?4),0)) AS o)
       INSERT INTO project_change(id,user_id,organization_id,at_ms,order_ms,project_id,created_at)
-      SELECT ?6,?1,?2,min(
-          max(min(?7,o),coalesce((SELECT at_ms FROM mine WHERE mine.o<=placed.o ORDER BY mine.o DESC,created_at DESC,id DESC LIMIT 1),0)),
+      SELECT ?5,?1,?2,min(
+          max(min(?6,?8),coalesce((SELECT at_ms FROM mine WHERE mine.o<=placed.o ORDER BY mine.o DESC,created_at DESC,id DESC LIMIT 1),0)),
           coalesce((SELECT at_ms FROM mine WHERE mine.o>placed.o ORDER BY mine.o,created_at,id LIMIT 1),8640000000000000)),
-        o,?8,?9 FROM placed WHERE true ON CONFLICT(id) DO NOTHING`)
+        o,?7,?8 FROM placed WHERE true ON CONFLICT(id) DO NOTHING`)
       .bind(userId,scope || null,sent === undefined ? Math.min(now,at) : now - Math.max(0,sent - at),
-        after ?? null,sent === undefined ? null : at,id,at,project,now);
+        after ?? null,id,at,project,now);
   if (req.method === "GET" && !action) {
     const enabled = !!(await db.prepare("SELECT projects_enabled AS enabled FROM user_settings WHERE userId=?").bind(userId).first<{enabled:number}>())?.enabled;
     const result = await Promise.all([...scopes].map(async ([scope, info]) => ({
@@ -133,7 +132,7 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
           if (!available.get(scope)!.has(projectId)) return error("Invalid switch");
         }
         // Without `sentAtMs`, a fast clock can put several of these in the future. Capping them all at `now` would lose their order.
-        writes.push(sentAtMs === undefined ? change(id,scope,projectId,Math.min(atMs,now - (items.length - 1 - index)))
+        writes.push(sentAtMs === undefined || item.atMs === undefined ? change(id,scope,projectId,Math.min(atMs,now - (items.length - 1 - index)))
           : change(id,scope,projectId,atMs,sentAtMs,afterId ?? undefined));
         seen.set(id,{id,user_id:userId,organization_id:scope || null,project_id:projectId});
       }
@@ -195,7 +194,7 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
     : db.prepare("INSERT INTO projects(id,owner_user_id,organization_id,name,color,created_by,created_at) VALUES(?,?,?,?,?,?,?)")
       .bind(id,scope ? null : userId,scope || null,project.name,project.color,userId,now)];
   if (!patch && !scope) writes.push(toggle(true));
-  if (!patch && activate) writes.push(change(changeId,scope,id,atMs,sentAtMs,afterId ?? undefined));
+  if (!patch && activate) writes.push(change(changeId,scope,id,atMs,b.atMs === undefined ? undefined : sentAtMs,afterId ?? undefined));
   if (patch && archived && await current(scope) === id) writes.push(change(crypto.randomUUID(),scope,null,now));
   await db.batch(writes);
   announce(affected(scope),["projects"],{urgent:patch ? archived !== undefined : activate});
