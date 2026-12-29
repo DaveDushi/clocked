@@ -45,6 +45,14 @@ wrangler("d1", "execute", "clocked", "--command", `
     VALUES('sim','sim','credential','sim','pbkdf2$100000$${salt.toString("base64")}$${digest}',datetime('now'),datetime('now'));
   INSERT INTO api_token(token,token_hash,userId,id,name,createdAt)
     VALUES('h:${hash}','${hash}','sim','sim-device','iPhone',datetime('now'));
+  INSERT INTO user_settings(userId,projects_enabled) VALUES('sim',1)
+    ON CONFLICT(userId) DO UPDATE SET projects_enabled=1;
+  INSERT INTO projects(id,owner_user_id,name,color,created_by,created_at) VALUES
+    ('design','sim','Design','#f5a63c','sim',(unixepoch()-32400)*1000),
+    ('research','sim','Research','#66b7d4','sim',(unixepoch()-32400)*1000);
+  INSERT INTO project_change(id,user_id,at_ms,project_id,created_at) VALUES
+    ('first','sim',(unixepoch()-28800)*1000,'design',unixepoch()*1000),
+    ('second','sim',(unixepoch()-14400)*1000,'research',unixepoch()*1000);
   INSERT INTO mobile_session(id,user_id,start_ms)
     VALUES('f5211968-8082-4618-8112-0b9a20a734e3','sim',(unixepoch()-32400)*1000);
 `);

@@ -31,6 +31,7 @@ struct SessionTests {
         precondition(running.elapsed(at: Date(timeIntervalSince1970: 6)) == 4)
         precondition(running.resolved(at: deadline).endMs == 28_801_000)
         print("Phone session tests passed")
+        try ProjectTests.run()
         try HoursTests.run()
     }
 }

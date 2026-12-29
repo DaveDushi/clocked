@@ -49,6 +49,25 @@ struct BreakIntent: LiveActivityIntent {
     }
 }
 
+struct SwitchProjectIntent: LiveActivityIntent {
+    static var title: LocalizedStringResource = "Switch Project"
+    @Parameter(title: "Project ID") var projectId: String
+    @Parameter(title: "Project Name") var projectName: String
+
+    init() {}
+    init(projectId: String, projectName: String) {
+        self.projectId = projectId
+        self.projectName = projectName
+    }
+
+    func perform() async throws -> some IntentResult {
+        #if !WIDGET_EXTENSION
+        try await ClockService.shared.switchProject(id: projectId)
+        #endif
+        return .result()
+    }
+}
+
 struct ToggleClockIntent: LiveActivityIntent {
     static var title: LocalizedStringResource = "Toggle Clock"
     func perform() async throws -> some IntentResult {

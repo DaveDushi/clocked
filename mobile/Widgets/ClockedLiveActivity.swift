@@ -7,14 +7,23 @@ struct ClockedLiveActivity: Widget {
     var body: some WidgetConfiguration {
         ActivityConfiguration(for: ClockAttributes.self) { context in
             let display = SessionDisplay(context: context)
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 4) {
-                    display.heading
-                    display.time.font(.system(size: 32, weight: .medium, design: .rounded))
-                    display.started
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        display.heading
+                        display.time.font(.system(size: 32, weight: .medium, design: .rounded))
+                        display.started
+                    }
+                    Spacer(minLength: 0)
+                    display.action
                 }
-                Spacer(minLength: 0)
-                display.action
+                if context.state.projectName != nil || context.state.alternateProjectId != nil {
+                    HStack {
+                        display.project
+                        Spacer(minLength: 0)
+                        display.swap
+                    }
+                }
             }
             .padding(.horizontal, 18)
             .padding(.vertical, 14)
@@ -25,7 +34,10 @@ struct ClockedLiveActivity: Widget {
             let display = SessionDisplay(context: context)
             return DynamicIsland {
                 DynamicIslandExpandedRegion(.leading) {
-                    display.heading
+                    VStack(alignment: .leading, spacing: 3) {
+                        display.heading
+                        display.project
+                    }
                 }
                 DynamicIslandExpandedRegion(.trailing) {
                     display.started
@@ -81,6 +93,29 @@ private struct SessionDisplay {
         }
         .font(.subheadline.bold())
         .foregroundStyle(Color.clockAmber)
+    }
+
+    @ViewBuilder var project: some View {
+        if let name = context.state.projectName {
+            HStack(spacing: 5) {
+                Circle().fill(Color.project(context.state.projectColor)).frame(width: 8, height: 8)
+                Text(name).font(.subheadline.weight(.medium)).lineLimit(1)
+            }
+        }
+    }
+
+    @ViewBuilder var swap: some View {
+        if !ended, !capped, let id = context.state.alternateProjectId,
+           let name = context.state.alternateProjectName {
+            Button(intent: SwitchProjectIntent(projectId: id, projectName: name)) {
+                Text("⇄ " + name).font(.subheadline.bold()).lineLimit(1)
+                    .foregroundStyle(Color.clockAmber)
+                    .padding(.horizontal, 12).frame(minHeight: 34)
+                    .background(Color.clockAmber.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Switch to " + name)
+        }
     }
 
     var started: some View {

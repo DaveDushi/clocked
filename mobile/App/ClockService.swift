@@ -3,11 +3,14 @@ import Foundation
 import WidgetKit
 
 enum ClockError: LocalizedError {
+    case project, duplicateProject
     case signIn, deviceLimit, signOut, hours
     case unauthorized, keychain, conflict, unavailable, invalidEdit, busy, restricted, pending, paused, rateLimited
 
     var errorDescription: String? {
         switch self {
+        case .project: "Couldn’t update projects. Refresh and try again."
+        case .duplicateProject: "A project with this name already exists."
         case .signIn: "Sign-in expired or was interrupted. Please sign in again."
         case .deviceLimit: "Remove an unused device in Clocked web settings, then sign in again."
         case .signOut: "Couldn’t revoke this device. Check your connection and try again."
@@ -50,6 +53,7 @@ actor ClockService {
         guard !value.isEmpty, !value.contains(where: { $0.isWhitespace || $0.isNewline })
         else { throw ClockError.unauthorized }
         try await sync(token: value)
+        try? await refreshProjects()
     }
     #endif
 
@@ -72,6 +76,7 @@ actor ClockService {
         let account = try JSONDecoder().decode(Credentials.self, from: data)
         do {
             try await sync(token: account.token, email: account.email)
+            try? await refreshProjects()
         } catch {
             try? await revoke(account.token)
             throw error
@@ -104,6 +109,83 @@ actor ClockService {
     func refresh() async throws {
         guard SessionStore.isConnected, !changing else { return }
         try await sync()
+        try? await refreshProjects()
+    }
+
+    private func projectRequest(_ path: String = "", method: String = "GET", body: Data? = nil) async throws -> Data {
+        var request = URLRequest(url: Self.serverURL.appending(path: "mobile/projects" + path), timeoutInterval: 10)
+        request.setValue("Bearer " + (try DeviceToken.read()), forHTTPHeaderField: "Authorization")
+        request.httpMethod = method
+        if let body {
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = body
+        }
+        let (data, response) = try await client.data(for: request)
+        switch (response as? HTTPURLResponse)?.statusCode {
+        case 200, 201: return data
+        case 401: throw ClockError.unauthorized
+        case 409 where path.isEmpty: throw ClockError.duplicateProject
+        case 429: throw ClockError.rateLimited
+        default: throw ClockError.project
+        }
+    }
+
+    func refreshProjects() async throws {
+        guard SessionStore.isConnected, !changing else { return }
+        let version = revision
+        let data = try await projectRequest()
+        guard version == revision, !changing else { return }
+        let snapshot = try JSONDecoder().decode(ProjectSnapshot.self, from: data)
+        guard snapshot != SessionStore.projects else { return }
+        changing = true
+        defer { changing = false }
+        try await publishProjects(snapshot)
+    }
+
+    func switchProject(id: String?, scope: String? = nil, atMs: Int64? = nil) async throws {
+        let change = ProjectSwitch(projectId: id, scope: scope, atMs: atMs)
+        try await mutateProjects("/switch", scope: scope, body: JSONEncoder().encode(change))
+    }
+
+    func createProject(name: String, scope: String, activate: Bool) async throws {
+        let body = try JSONSerialization.data(withJSONObject: ["name": name, "scope": scope, "activate": activate])
+        try await mutateProjects("", scope: scope, body: body)
+    }
+
+    func archiveProject(id: String) async throws {
+        let scope = SessionStore.projects?.scopes.first { $0.projects.contains { $0.id == id } }?.scope
+        try await mutateProjects("/" + id, scope: scope, method: "PATCH",
+                                 body: JSONEncoder().encode(["archived": true]))
+    }
+
+    private func mutateProjects(_ path: String, scope: String?, method: String = "POST", body: Data) async throws {
+        struct Result: Decodable {
+            let project: ClockProject?
+            let activeProjectId: String?
+        }
+        guard !changing else { throw ClockError.busy }
+        changing = true
+        revision += 1
+        defer { changing = false }
+        let data = try await projectRequest(path, method: method, body: body)
+        let result = try JSONDecoder().decode(Result.self, from: data)
+        // The response is authoritative even when an older atMs loses to a newer change.
+        if var snapshot = SessionStore.projects {
+            snapshot.apply(scope: scope ?? snapshot.activeScope, project: result.project, activeId: result.activeProjectId)
+            try await publishProjects(snapshot)
+        } else {
+            let latest = try await projectRequest()
+            try await publishProjects(JSONDecoder().decode(ProjectSnapshot.self, from: latest))
+        }
+    }
+
+    private func publishProjects(_ snapshot: ProjectSnapshot) async throws {
+        try SessionStore.saveProjects(snapshot)
+        WidgetCenter.shared.reloadAllTimelines()
+        guard let session = SessionStore.active(at: .now) else { return }
+        for activity in Activity<ClockAttributes>.activities where activity.attributes.sessionID == (session.shiftId ?? session.id) {
+            await activity.update(ActivityContent(state: .running(session, scope: snapshot.current), staleDate: session.deadline))
+        }
     }
 
     /// The account's timesheet, computers included. Never cached on the phone.
@@ -125,6 +207,53 @@ actor ClockService {
         case 403: throw ClockError.pending
         case 429: throw ClockError.rateLimited
         default: throw ClockError.hours
+        }
+    }
+
+    func saveEntry(id: String?, date: String, start: String, end: String, overnight: Bool, work: String) async throws {
+        struct Entry: Encodable {
+            let id: String?
+            let date, start, end: String
+            let overnight: Bool
+            let timezone: String
+        }
+        let entry = Entry(id: id, date: date, start: start, end: end, overnight: overnight,
+                          timezone: TimeZone.current.identifier)
+        try await mutateEntry(method: id == nil ? "POST" : "PATCH", work: work, body: JSONEncoder().encode(entry))
+    }
+
+    func deleteEntry(id: String, work: String) async throws {
+        try await mutateEntry(method: "DELETE", work: work, body: JSONEncoder().encode(["id": id]))
+    }
+
+    private func mutateEntry(method: String, work: String, body: Data) async throws {
+        struct Reply: Decodable {
+            let ok: Bool?
+            let error: String?
+        }
+        struct Rejection: LocalizedError {
+            let errorDescription: String?
+        }
+        var url = Self.serverURL.appending(path: "mobile/manual-session")
+        url.append(queryItems: [URLQueryItem(name: "work", value: work)])
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.httpMethod = method
+        request.httpBody = body
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer " + (try DeviceToken.read()), forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await client.data(for: request) else { throw ClockError.unavailable }
+        let reply = try? JSONDecoder().decode(Reply.self, from: data)
+        switch (response as? HTTPURLResponse)?.statusCode {
+        case 200 where reply?.ok == true: return
+        case 401:
+            try? await refresh()
+            throw ClockError.unauthorized
+        case 400, 403:
+            guard let error = reply?.error else { throw ClockError.unavailable }
+            throw Rejection(errorDescription: error)
+        case 404, 409: throw ClockError.conflict
+        case 429: throw ClockError.rateLimited
+        default: throw ClockError.unavailable
         }
     }
 
@@ -173,6 +302,7 @@ actor ClockService {
             changing = true
             if newToken != nil {
                 try DeviceToken.save(token)
+                try SessionStore.saveProjects(nil)
                 SessionStore.accountEmail = email
             }
             try await publish(list)
@@ -230,7 +360,7 @@ actor ClockService {
         var running = false
         for activity in Activity<ClockAttributes>.activities {
             if let active, activity.attributes.sessionID == (active.shiftId ?? active.id), !running {
-                await activity.update(ActivityContent(state: .init(endedAt: nil, current: active),
+                await activity.update(ActivityContent(state: .running(active, scope: SessionStore.projects?.current),
                                                       staleDate: active.deadline))
                 running = true
                 continue
@@ -244,7 +374,7 @@ actor ClockService {
         let attributes = ClockAttributes(sessionID: active.shiftId ?? active.id, start: active.shiftStart, deadline: active.deadline)
         do {
             _ = try Activity.request(attributes: attributes,
-                                     content: ActivityContent(state: .init(endedAt: nil, current: active), staleDate: active.deadline),
+                                     content: ActivityContent(state: .running(active, scope: SessionStore.projects?.current), staleDate: active.deadline),
                                      pushType: nil)
         } catch {
             SessionStore.setError("Clocked in. Live Activity unavailable. Open Clocked to retry.")

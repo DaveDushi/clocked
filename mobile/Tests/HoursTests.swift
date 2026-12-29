@@ -15,7 +15,26 @@ enum HoursTests {
          "teams":[]}
         """
         let hours = try JSONDecoder().decode(Hours.self, from: Data(response.utf8))
+        precondition(!hours.canAdd && !hours.canEdit)
+        for (permission, work, add, edit) in [("full", "", true, true), ("full", "team", true, true),
+                                             ("add_only", "team", true, false), ("none", "team", false, false),
+                                             ("unknown", "team", false, false)] {
+            let scoped = response.replacingOccurrences(of: #""teams":[]"#, with: """
+            "teams":[],"editWork":"\(work)","editPermission":"\(permission)"
+            """)
+            let sheet = try JSONDecoder().decode(Hours.self, from: Data(scoped.utf8))
+            precondition(sheet.editWork == work && sheet.canAdd == add && sheet.canEdit == edit)
+        }
         precondition(hours.isCurrent && hours.weekMinutes == 360 && hours.overtimeMinutes == nil)
+        precondition(hours.projects == nil)
+        let withProjects = response.replacingOccurrences(of: #""teams":[]"#, with: """
+        "teams":[],"projects":[{"id":"a","name":"Design","color":"#f5a63c","minutes":240},
+                                {"id":null,"name":"No project","color":"#89939e","minutes":60}]
+        """)
+        let report = try JSONDecoder().decode(Hours.self, from: Data(withProjects.utf8))
+        precondition(report.projects?.first?.color == "#f5a63c")
+        precondition(report.projects?.last?.id == nil && report.projects?.last?.name == "No project")
+        precondition(report.projects?.reduce(0) { $0 + $1.minutes } == report.recordedDays[0].minutes)
         // Today is not a missed day yet.
         precondition(hours.rows.map(\.date) == ["2026-09-03", "2026-09-02", "2026-09-01"])
         precondition(hours.rows[1].duty && hours.rows[1].day == nil && !hours.rows[0].duty)
@@ -38,6 +57,20 @@ enum HoursTests {
          "teams":[]}
         """
         let late = try JSONDecoder().decode(Hours.self, from: Data(night.utf8))
+        let secondDay = """
+        {"id":"overnight","date":"2026-09-08","start":"00:00","end":"04:00","minutes":240,
+         "startMin":0,"startMs":1788818400000,"timezone":"Europe/Berlin",
+         "sessionStartUtc":"2026-09-07T18:00:00.000Z","sessionEndUtc":"2026-09-08T02:00:00.000Z"}
+        """
+        let slice = try JSONDecoder().decode(Hours.Session.self, from: Data(secondDay.utf8))
+        guard let draft = EntryDraft(editing: slice) else { fatalError("Expected an editable session") }
+        precondition(draft.dateValue == "2026-09-07" && draft.overnight && draft.minutes == 480)
+        precondition(draft.startValue == "20:00" && draft.endValue == "04:00")
+        precondition(draft.overlap(in: [slice]) == nil)
+        precondition(EntryDraft(date: "2026-09-07", start: "23:00", end: "01:00").overlap(in: [slice]) == slice)
+        let filled = EntryDraft(filling: late.recordedDays[0].breaks[0], on: late.recordedDays[0])
+        precondition(filled.dateValue == "2026-09-08" && filled.minutes == 60)
+        precondition(filled.problem(latest: "2026-09-07") != nil)
         precondition(late.spans(on: late.recordedDays[0]) == [1200..<1470, 1530..<1680])
         precondition(late.scale(for: late.recordedDays) == 1200..<1680)
         // Weeks start on Monday, like the dashboard's.

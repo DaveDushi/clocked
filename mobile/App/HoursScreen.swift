@@ -15,6 +15,13 @@ struct HoursScreen: View {
         let active: Bool
     }
 
+    /// An open form keeps its team even if the hours behind it refresh.
+    private struct Editing: Identifiable {
+        let draft: EntryDraft
+        let work: String
+        var id: UUID { draft.id }
+    }
+
     @Environment(\.scenePhase) private var phase
     @State private var query = Query()
     @State private var loaded: Query?
@@ -22,7 +29,14 @@ struct HoursScreen: View {
     @State private var teams: [Hours.Team] = []
     @State private var current: String?
     @State private var message: String?
+    @State private var path: [String] = []
+    @State private var editing: Editing?
+    @State private var notice: String?
+    /// A change was saved, but these hours were loaded before it.
+    @State private var outdated = false
+    @State private var loads = 0
 
+    private var isCombined: Bool { query.work == nil && !teams.isEmpty }
     private var shown: Hours? { loaded == query ? hours : nil }
     private var currentPeriod: String {
         if let current { return current }
@@ -32,13 +46,20 @@ struct HoursScreen: View {
     private var period: String { query.period ?? shown?.period ?? currentPeriod }
 
     var body: some View {
-        NavigationStack {
+        NavigationStack(path: $path) {
             ScrollView {
                 VStack(alignment: .leading, spacing: 32) {
                     header
-                    if let message { failure(message) }
+                    if let message {
+                        FailureNote(text: message, retry: load)
+                        if shown == nil, !teams.isEmpty { teamMenu }
+                    }
                     if let hours = shown {
                         summary(hours)
+                        corrections(hours)
+                        if let projects = hours.projects, !projects.isEmpty {
+                            projectSummary(projects)
+                        }
                         month(hours)
                     } else if message == nil {
                         ProgressView().accessibilityLabel("Loading hours")
@@ -53,10 +74,20 @@ struct HoursScreen: View {
             .navigationTitle("Timesheet")
             .toolbar(.hidden, for: .navigationBar)
             .refreshable { await load() }
-            .navigationDestination(for: Hours.Day.self) { day in
-                if let hours { DayScreen(day: day, hours: hours) }
+            .navigationDestination(for: String.self) { date in
+                if let hours {
+                    DayScreen(date: date, hours: hours, isCombined: isCombined, message: message,
+                              notice: notice, outdated: outdated, retry: load, open: open)
+                }
             }
         }
+        .sheet(item: $editing) { editing in
+            if let hours {
+                EntryEditor(draft: editing.draft, hours: hours, work: editing.work, onSaved: saved,
+                            onUncertain: { Task { await load() } })
+            }
+        }
+        .onChange(of: query.work) { notice = nil }
         .task(id: Trigger(query: query, active: phase == .active)) {
             if phase == .active { await load() }
         }
@@ -83,6 +114,7 @@ struct HoursScreen: View {
         Button {
             let next = Hours.shift(period, by: months)
             message = nil
+            notice = nil
             query.period = next >= currentPeriod ? nil : next
         } label: {
             Image(systemName: image)
@@ -93,15 +125,42 @@ struct HoursScreen: View {
         .accessibilityLabel(title)
     }
 
-    private func failure(_ text: String) -> some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Label(text, systemImage: "exclamationmark.circle").foregroundStyle(Color.clockAmber)
-            Button("Try again") { Task { await load() } }
+    @ViewBuilder private func corrections(_ hours: Hours) -> some View {
+        let hint = hours.correctionHint(isCombined: isCombined)
+        if hours.canAdd || hint != nil || notice != nil {
+            VStack(alignment: .leading, spacing: 10) {
+                if let notice { Text(notice) }
+                if hours.canAdd {
+                    Button("Add time", systemImage: "plus") {
+                        open(EntryDraft(date: hours.isCurrent ? hours.today : hours.period + "-01"))
+                    }
+                    .fontWeight(.medium)
+                    .frame(minHeight: 44)
+                    .disabled(outdated)
+                }
+                if let hint { Text(hint).foregroundStyle(.secondary) }
+            }
+            .font(.subheadline)
         }
-        .font(.callout)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding()
-        .background(Color.clockAmber.opacity(0.09), in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    private func open(_ entry: EntryDraft) {
+        guard let work = hours?.editWork else { return }
+        notice = nil
+        editing = Editing(draft: entry, work: work)
+    }
+
+    private func saved(month: String, text: String) {
+        notice = text
+        outdated = true
+        if month == period {
+            Task { await load() }
+        } else {
+            // Changing the month loads it.
+            path = []
+            message = nil
+            query.period = month >= currentPeriod ? nil : month
+        }
     }
 
     private func summary(_ hours: Hours) -> some View {
@@ -121,6 +180,34 @@ struct HoursScreen: View {
             if !teams.isEmpty { teamMenu.padding(.top, 10) }
         }
         .font(.subheadline)
+    }
+
+    private func projectSummary(_ projects: [Hours.Project]) -> some View {
+        // The Worker allocates recorded minutes across projects, excluding payroll adjustments.
+        let worked = projects.reduce(0) { $0 + $1.minutes }
+        return VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text("By project").font(.headline).accessibilityAddTraits(.isHeader)
+                Spacer()
+                Text(Hours.duration(worked)).monospacedDigit().foregroundStyle(Color.clockAmber)
+            }
+            ForEach(projects) { project in
+                VStack(spacing: 6) {
+                    HStack {
+                        Text(project.name)
+                        Spacer()
+                        Text(Hours.duration(project.minutes)).monospacedDigit().foregroundStyle(.secondary)
+                    }
+                    ProgressView(value: Double(project.minutes), total: Double(max(1, worked)))
+                        .tint(Color.project(project.color))
+                        .accessibilityHidden(true)
+                }
+                .accessibilityElement(children: .combine)
+            }
+        }
+        .font(.subheadline)
+        .padding()
+        .background(.white.opacity(0.055), in: RoundedRectangle(cornerRadius: 20))
     }
 
     private var teamMenu: some View {
@@ -166,10 +253,10 @@ struct HoursScreen: View {
                         .accessibilityAddTraits(.isHeader)
                         .padding(.bottom, 4)
                         ForEach(week.rows) { row in
-                            if let day = row.day {
-                                NavigationLink(value: day) {
+                            if row.day != nil || hours.canAdd {
+                                NavigationLink(value: row.date) {
                                     DayRow(row: row, isToday: row.date == hours.today,
-                                           spans: hours.spans(on: day), scale: scale)
+                                           spans: row.day.map { hours.spans(on: $0) } ?? [], scale: scale)
                                 }
                                 .buttonStyle(.plain)
                             } else {
@@ -194,18 +281,48 @@ struct HoursScreen: View {
 
     private func load() async {
         let request = query
+        loads += 1
+        let version = loads
         do {
             let result = try await ClockService.shared.hours(period: request.period, work: request.work)
-            guard !Task.isCancelled, request == query else { return }
+            guard !Task.isCancelled, request == query, version == loads else { return }
             hours = result
             teams = result.teams
             current = String(result.today.prefix(7))
             loaded = request
+            outdated = false
             message = nil
         } catch {
-            guard !Task.isCancelled, request == query else { return }
-            message = error.localizedDescription
+            guard !Task.isCancelled, request == query, version == loads else { return }
+            message = outdated ? "Saved, but the refresh failed. These hours may be out of date."
+                : error.localizedDescription
         }
+    }
+}
+
+private extension Hours {
+    /// Why some or all corrections are unavailable. `isCombined` shows every team's hours, which are read-only.
+    func correctionHint(isCombined: Bool) -> String? {
+        if isCombined { return "Choose a team or Personal to correct your hours." }
+        if canEdit { return nil }
+        return canAdd ? "You can add missing time. Ask your team manager to change existing sessions."
+            : "Your team manager handles corrections to your timesheet."
+    }
+}
+
+private struct FailureNote: View {
+    let text: String
+    let retry: () async -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Label(text, systemImage: "exclamationmark.circle").foregroundStyle(Color.clockAmber)
+            Button("Try again") { Task { await retry() } }
+        }
+        .font(.callout)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding()
+        .background(Color.clockAmber.opacity(0.09), in: RoundedRectangle(cornerRadius: 16))
     }
 }
 
@@ -320,65 +437,138 @@ private struct BigDuration: View {
 }
 
 private struct DayScreen: View {
-    let day: Hours.Day
+    let date: String
     let hours: Hours
+    let isCombined: Bool
+    let message: String?
+    let notice: String?
+    let outdated: Bool
+    let retry: () async -> Void
+    let open: (EntryDraft) -> Void
 
-    private var scale: Range<Int> { hours.scale(for: [day]) }
+    private var day: Hours.Day? { hours.recordedDays.first { $0.date == date } }
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 32) {
-                VStack(alignment: .leading, spacing: 6) {
-                    BigDuration(minutes: day.minutes)
-                    Text(clockRange(day.start, day.end))
-                    if day.breakMinutes > 0 { Text("\(Hours.duration(day.breakMinutes)) of breaks") }
-                    if let lunch = day.paidLunchMinutes, lunch > 0 {
-                        Text("Includes \(Hours.duration(lunch)) paid lunch")
-                    }
-                    if let overtime = day.overtimeMinutes, overtime > 0 {
-                        Text("Includes \(Hours.duration(overtime)) overtime")
-                    }
-                    if let long = day.longSessionMinutes {
-                        Text("Check this \(Hours.duration(long)) session").foregroundStyle(Color.clockAmber)
-                    }
-                }
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
-
-                VStack(spacing: 8) {
-                    WorkBar(spans: hours.spans(on: day), scale: scale).frame(height: 36)
-                    HStack {
-                        Text(hourText(scale.lowerBound))
-                        Spacer()
-                        Text(hourText(scale.upperBound))
-                    }
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-                }
-
-                VStack(spacing: 18) {
-                    ForEach(Array(hours.entries(on: day).enumerated()), id: \.offset) { _, entry in
-                        switch entry {
-                        case .session(let session):
-                            line(clockRange(session.start, session.end), source(session), session.minutes, worked: true)
-                        case .pause(let pause):
-                            line(pause.lunch == true ? "Lunch" : "Break", nil, pause.minutes, worked: false)
-                        }
-                    }
-                }
-
-                Link("Correct this day on the web", destination: ClockService.serverURL)
-                    .font(.subheadline)
-                    .frame(minHeight: 44)
+                if let message { FailureNote(text: message, retry: retry) }
+                if let day { recorded(day) } else { empty }
+                corrections
             }
             .padding(22)
             .frame(maxWidth: 480)
             .frame(maxWidth: .infinity)
         }
         .background(Color.clockInk.ignoresSafeArea())
-        .navigationTitle(dateText(day.date, .dateTime.weekday(.wide).month().day()))
+        .navigationTitle(dateText(date, .dateTime.weekday(.wide).month().day()))
         .navigationBarTitleDisplayMode(.inline)
+    }
+
+    private var corrections: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            if let notice { Text(notice) }
+            if hours.canAdd {
+                Button("Add time on this day", systemImage: "plus") { open(EntryDraft(date: date)) }
+                    .fontWeight(.medium)
+                    .frame(minHeight: 44)
+                    .disabled(outdated)
+            }
+            if let hint = hours.correctionHint(isCombined: isCombined) {
+                // The team filter is on the previous screen.
+                Text(isCombined ? "To correct this day, go back and choose a team or Personal." : hint)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.subheadline)
+    }
+
+    private var empty: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("No time recorded on this day.")
+            if hours.tzav8?.contains(date) == true {
+                Text("Tzav 8")
+            } else if date != hours.today, hours.vacation.contains(date) {
+                Text("The timesheet lists it as Vacation.")
+            }
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    @ViewBuilder private func recorded(_ day: Hours.Day) -> some View {
+        let scale = hours.scale(for: [day])
+        VStack(alignment: .leading, spacing: 6) {
+            BigDuration(minutes: day.minutes)
+            Text(clockRange(day.start, day.end))
+            if day.breakMinutes > 0 { Text("\(Hours.duration(day.breakMinutes)) of breaks") }
+            if let lunch = day.paidLunchMinutes, lunch > 0 {
+                Text("Includes \(Hours.duration(lunch)) paid lunch")
+            }
+            if let overtime = day.overtimeMinutes, overtime > 0 {
+                Text("Includes \(Hours.duration(overtime)) overtime")
+            }
+            if let long = day.longSessionMinutes {
+                Text("Check this \(Hours.duration(long)) session. Recording may have been left on.")
+                    .foregroundStyle(Color.clockAmber)
+            }
+        }
+        .font(.subheadline)
+        .foregroundStyle(.secondary)
+
+        VStack(spacing: 8) {
+            WorkBar(spans: hours.spans(on: day), scale: scale).frame(height: 36)
+            HStack {
+                Text(hourText(scale.lowerBound))
+                Spacer()
+                Text(hourText(scale.upperBound))
+            }
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .accessibilityHidden(true)
+        }
+
+        VStack(alignment: .leading, spacing: 18) {
+            ForEach(Array(hours.entries(on: day).enumerated()), id: \.offset) { _, entry in
+                switch entry {
+                case .session(let session): sessionLine(session)
+                case .pause(let pause): breakLine(pause, on: day)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func sessionLine(_ session: Hours.Session) -> some View {
+        if hours.canEdit, let draft = EntryDraft(editing: session) {
+            Button { open(draft) } label: {
+                line(clockRange(session.start, session.end), detail(session), session.minutes, worked: true, editable: true)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(outdated)
+            .accessibilityHint("Edit or remove this session")
+        } else {
+            line(clockRange(session.start, session.end), detail(session), session.minutes, worked: true)
+        }
+    }
+
+    private func breakLine(_ pause: Hours.Break, on day: Hours.Day) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            line(pause.lunch == true ? "Lunch" : "Break", nil, pause.minutes, worked: false)
+            if hours.canAdd {
+                Button("I was working") { open(EntryDraft(filling: pause, on: day)) }
+                    .font(.subheadline)
+                    .frame(minHeight: 44)
+                    .padding(.leading, 18)
+                    .disabled(outdated)
+                    .accessibilityLabel("I was working, \(clockRange(pause.start, pause.end))")
+            }
+        }
+    }
+
+    private func detail(_ session: Hours.Session) -> String? {
+        let notes = [source(session),
+                     session.startedPreviousDay ? "Started the previous day" : nil,
+                     session.continuesAfterMidnight ? "Continues after midnight" : nil].compactMap { $0 }
+        return notes.isEmpty ? nil : notes.joined(separator: ". ")
     }
 
     /// Ordinary computer time needs no label.
@@ -386,11 +576,12 @@ private struct DayScreen: View {
         switch session.entry {
         case "added": "Added by hand"
         case "edited": "Edited"
-        default: session.start_reason == "phone" ? "iPhone" : nil
+        default: session.start_reason == "phone" ? "iPhone" : session.source == "manual" ? "Started by hand" : nil
         }
     }
 
-    private func line(_ title: String, _ detail: String?, _ minutes: Int, worked: Bool) -> some View {
+    private func line(_ title: String, _ detail: String?, _ minutes: Int, worked: Bool,
+                      editable: Bool = false) -> some View {
         HStack(spacing: 14) {
             Capsule().fill(worked ? Color.clockAmber : .white.opacity(0.15)).frame(width: 4)
             VStack(alignment: .leading, spacing: 3) {
@@ -400,6 +591,9 @@ private struct DayScreen: View {
             .padding(.vertical, worked ? 8 : 0)
             Spacer()
             Text(Hours.duration(minutes)).monospacedDigit()
+            if editable {
+                Image(systemName: "pencil").foregroundStyle(Color.clockAmber).accessibilityHidden(true)
+            }
         }
         .font(worked ? .body : .subheadline)
         .foregroundStyle(worked ? .primary : .secondary)
@@ -408,7 +602,7 @@ private struct DayScreen: View {
     }
 }
 
-private func dateText(_ value: String, _ style: Date.FormatStyle) -> String {
+func dateText(_ value: String, _ style: Date.FormatStyle) -> String {
     guard let date = Hours.date(value) else { return value }
     var style = style
     style.timeZone = .gmt
@@ -422,7 +616,7 @@ private func hourText(_ minutes: Int) -> String {
 }
 
 /// Server clock times are already local to where the work happened.
-private func clockRange(_ start: String, _ end: String) -> String {
+func clockRange(_ start: String, _ end: String) -> String {
     var style = Date.FormatStyle(date: .omitted, time: .shortened)
     style.timeZone = .gmt
     let text = [start, end].map { Date(timeIntervalSince1970: Double(Hours.minutes(of: $0) * 60)).formatted(style) }

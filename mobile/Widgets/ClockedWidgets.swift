@@ -92,6 +92,7 @@ private struct ClockEntry: TimelineEntry {
     let connected: Bool
     let session: PhoneSession?
     let hasError: Bool
+    var project: ClockProject?
 }
 
 private struct ClockProvider: TimelineProvider {
@@ -101,7 +102,8 @@ private struct ClockProvider: TimelineProvider {
 
     private func entry(at date: Date) -> ClockEntry {
         ClockEntry(date: date, connected: SessionStore.isConnected,
-                   session: SessionStore.active(at: date), hasError: SessionStore.lastError != nil)
+                   session: SessionStore.active(at: date), hasError: SessionStore.lastError != nil,
+                   project: SessionStore.projects?.current?.selected)
     }
 
     func getSnapshot(in context: Context, completion: @escaping (ClockEntry) -> Void) {
@@ -206,6 +208,12 @@ private struct ClockFace: View {
                     .font(.subheadline.bold()).foregroundStyle(Color.clockAmber)
                 Spacer(minLength: 0)
                 if let session = entry.session {
+                    if let project = entry.project {
+                        HStack(spacing: 5) {
+                            Circle().fill(Color.project(project.color)).frame(width: 7, height: 7)
+                            Text(project.name).font(.caption)
+                        }
+                    }
                     WorkTime(session: session)
                         .font(.system(size: 30, weight: .medium, design: .rounded))
                 } else {

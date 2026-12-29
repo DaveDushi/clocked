@@ -22,6 +22,8 @@ private struct ClockScreen: View {
     @Environment(\.scenePhase) private var phase
     @State private var connected = SessionStore.isConnected
     @State private var sessions = SessionStore.sessions(at: .now)
+    @State private var projects = SessionStore.projects
+    @State private var showingProjects = false
     @State private var message = SessionStore.lastError
     @State private var busy = false
     @State private var editing: PhoneSession?
@@ -174,6 +176,26 @@ private struct ClockScreen: View {
         let current = active
         return VStack(spacing: 28) {
             SessionDial(session: current)
+            if let projects, let scope = projects.current, projects.enabled || !scope.available.isEmpty {
+                ProjectCard(scope: scope, session: current, showAll: { showingProjects = true }) { id in
+                    selectProject(id, scope: scope.scope)
+                }
+                .disabled(busy)
+                .sheet(isPresented: $showingProjects) {
+                    ProjectSheet(scope: scope, busy: busy, message: message,
+                                 select: { selectProject($0, scope: scope.scope) },
+                                 create: { name in
+                        perform {
+                            try await ClockService.shared.createProject(name: name, scope: scope.scope, activate: true)
+                            showingProjects = false
+                            if current == nil { try await ClockService.shared.start() }
+                        }
+                    }, finish: { id in
+                        perform { try await ClockService.shared.archiveProject(id: id) }
+                    })
+                    .presentationDetents([.medium, .large])
+                }
+            }
             if let current {
                 Button {
                     perform {
@@ -279,7 +301,17 @@ private struct ClockScreen: View {
         return crossesMidnight ? "\(from) – \(to) (+1 day)" : "\(from) – \(to)"
     }
 
+    private func selectProject(_ id: String?, scope: String) {
+        let start = active == nil && id != nil
+        perform {
+            try await ClockService.shared.switchProject(id: id, scope: scope)
+            showingProjects = false
+            if start { try await ClockService.shared.start() }
+        }
+    }
+
     private func readCache() {
+        projects = SessionStore.projects
         connected = SessionStore.isConnected
         sessions = SessionStore.sessions(at: .now)
         message = SessionStore.lastError

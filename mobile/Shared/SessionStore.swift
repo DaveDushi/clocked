@@ -1,7 +1,9 @@
+#if os(iOS)
 import ActivityKit
+#endif
 import Foundation
 
-struct ClockAttributes: ActivityAttributes {
+struct ClockAttributes {
     let sessionID: String
     let start: Date
     let deadline: Date
@@ -9,8 +11,24 @@ struct ClockAttributes: ActivityAttributes {
     struct ContentState: Codable, Hashable {
         let endedAt: Date?
         var current: PhoneSession?
+        var projectName: String?
+        var projectColor: String?
+        var alternateProjectId: String?
+        var alternateProjectName: String?
+
+        static func running(_ session: PhoneSession, scope: ProjectScope?) -> Self {
+            let project = scope?.selected
+            let alternate = scope?.alternate
+            return Self(endedAt: nil, current: session, projectName: project?.name,
+                        projectColor: project?.color, alternateProjectId: alternate?.id,
+                        alternateProjectName: alternate?.name)
+        }
     }
 }
+
+#if os(iOS)
+extension ClockAttributes: ActivityAttributes {}
+#endif
 
 extension Notification.Name {
     static let clockedChanged = Notification.Name("clockedChanged")
@@ -18,8 +36,27 @@ extension Notification.Name {
 
 enum SessionStore {
     private static var defaults: UserDefaults {
+        #if SESSION_TESTS
+        return testDefaults
+        #else
         let group = Bundle.main.object(forInfoDictionaryKey: "ClockedGroup") as! String
         return UserDefaults(suiteName: group)!
+        #endif
+    }
+
+    #if SESSION_TESTS
+    static let testGroup = "ClockedTests." + UUID().uuidString
+    private static let testDefaults = UserDefaults(suiteName: testGroup)!
+    #endif
+
+    static var projects: ProjectSnapshot? {
+        guard let data = defaults.data(forKey: "projects") else { return nil }
+        return try? JSONDecoder().decode(ProjectSnapshot.self, from: data)
+    }
+
+    static func saveProjects(_ snapshot: ProjectSnapshot?) throws {
+        defaults.set(try snapshot.map { try JSONEncoder().encode($0) }, forKey: "projects")
+        notify()
     }
 
     static var isConnected: Bool { defaults.data(forKey: "sessions") != nil }
@@ -40,13 +77,20 @@ enum SessionStore {
     }
 
     static func save(_ list: SessionList?) throws {
-        if list == nil { accountEmail = nil }
+        if list == nil {
+            accountEmail = nil
+            defaults.removeObject(forKey: "projects")
+        }
         defaults.set(try list.map { try JSONEncoder().encode($0) }, forKey: "sessions")
         setError(nil)
     }
 
     static func setError(_ message: String?) {
         defaults.set(message, forKey: "lastError")
+        notify()
+    }
+
+    private static func notify() {
         DispatchQueue.main.async {
             NotificationCenter.default.post(name: .clockedChanged, object: nil)
         }
