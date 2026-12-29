@@ -13,12 +13,13 @@ use windows::Win32::Foundation::{POINT, RECT};
 use windows::Win32::Graphics::Gdi::{DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_VCENTER};
 
 use super::prefs::{RailPrefs, ShowName};
-use super::{Fonts, Hit, Layout, Shown, AMBER, BORDER, BUTTON, CARD, TEXT, TEXT_DIM};
+use super::{Fonts, Hit, Layout, Shown};
+use crate::clock;
 use crate::desktop::format_duration;
 use crate::projects::{Project, Today, View};
 use crate::ui::gdi::{inflate, scale, text_width, Canvas, MemoryDc};
 use crate::ui::pointer::Pointer;
-use crate::ui::theme::{blend, parse_hex, GREEN, INK};
+use crate::ui::theme::{blend, parse_hex, AMBER, GREEN, INK};
 
 /// How long the start of a switch can be corrected in its row.
 const START_TIME: Duration = Duration::from_secs(8);
@@ -49,9 +50,6 @@ const ROW_H: i32 = 36;
 const STRIP_H: i32 = 34;
 const INPUT_H: i32 = 34;
 const ICON: i32 = 26;
-/// Behind the row being worked on.
-const ACTIVE: u32 = 0x2C241B;
-const TRACK: u32 = 0x3A3B46;
 
 /// Something the main window has to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +86,8 @@ pub struct Start {
     at: DateTime<Local>,
     /// Minutes from the start to `at`.
     back: i64,
+    /// Shown with AM and PM.
+    twelve: bool,
 }
 
 impl Start {
@@ -97,6 +97,7 @@ impl Start {
             previous: previous.map(Into::into),
             at,
             back: 0,
+            twelve: clock::twelve_hour(),
         }
     }
 
@@ -105,7 +106,7 @@ impl Start {
     }
 
     fn label(&self) -> String {
-        self.time().format("%H:%M").to_string()
+        clock::format(clock::minutes(self.time()), self.twelve)
     }
 
     fn step(&mut self, earlier: bool) {
@@ -118,8 +119,8 @@ impl Start {
         self.back = (self.back + by).clamp(0, START_MAX);
     }
 
-    /// Take a typed time such as `14:37`, `1437` or `9:05`. One out of reach gives
-    /// the nearest that is not.
+    /// Take a typed time such as `14:37`, `1437` or `2:37 pm`. One out of reach
+    /// gives the nearest that is not.
     fn enter(&mut self, text: &str) {
         let digits: String = text.chars().filter(char::is_ascii_digit).collect();
         let Ok(number) = digits.parse::<i64>() else {
@@ -129,11 +130,22 @@ impl Start {
         if !(3..=4).contains(&digits.len()) || hour > 23 || minute > 59 {
             return;
         }
-        let day = 24 * 60;
-        let now = (self.at.hour() * 60 + self.at.minute()) as i64;
+        let half = 12 * 60;
+        let typed = hour * 60 + minute;
+        let text = text.to_lowercase();
+        let on_dial = (1..=12).contains(&hour);
+        let times = match (text.contains('a'), text.contains('p')) {
+            (true, false) if on_dial => vec![typed % half],
+            (false, true) if on_dial => vec![typed % half + half],
+            // Without AM or PM, whichever is closer.
+            _ if on_dial && self.twelve => vec![typed % half, typed % half + half],
+            _ => vec![typed],
+        };
+        let now = clock::minutes(self.at) as i64;
         // The nearest such time, which may be on the other side of midnight.
-        let back = (now - hour * 60 - minute + day / 2).rem_euclid(day) - day / 2;
-        self.back = back.clamp(0, START_MAX);
+        let back = |time: i64| (now - time + half).rem_euclid(2 * half) - half;
+        let nearest = times.into_iter().map(back).min_by_key(|back| back.abs());
+        self.back = nearest.unwrap_or(0).clamp(0, START_MAX);
     }
 }
 
@@ -212,7 +224,8 @@ pub enum Content {
         /// Today's minutes, on the project if there is one. `None` shows the
         /// clocked icon instead.
         minutes: Option<i64>,
-        color: u32,
+        /// The project's.
+        color: Option<u32>,
         name: Option<String>,
         /// Not tracking: everything is grey.
         grey: bool,
@@ -493,7 +506,7 @@ impl Rail {
             let name = || active.map_or_else(|| "Today".into(), |p| p.name.clone());
             return Some(Content::Pill {
                 minutes: self.prefs.ring.then_some(minutes),
-                color: color.unwrap_or(TEXT),
+                color,
                 name: named.then(name),
                 grey: !self.tracking,
             });
@@ -743,7 +756,7 @@ fn status(open: &Open) -> String {
 }
 
 /// The start time and its buttons at the end of the row `line`.
-fn start_targets(line: RECT, dpi: i32) -> [(RailHit, RECT); 3] {
+fn start_targets(line: RECT, start: &StartRow, dpi: i32) -> [(RailHit, RECT); 3] {
     let px = |v: i32| scale(v, dpi);
     let inner = inflate(line, -px(6));
     let part = |right: i32, wide: i32| RECT {
@@ -753,7 +766,9 @@ fn start_targets(line: RECT, dpi: i32) -> [(RailHit, RECT); 3] {
     };
     let later = part(inner.right, 24);
     let earlier = part(later.left - px(3), 24);
-    let time = part(earlier.left - px(3), 48);
+    // Room for AM or PM.
+    let wide = if start.label.len() > 5 { 66 } else { 48 };
+    let time = part(earlier.left - px(3), wide);
     [
         (RailHit::StartTime, time),
         (RailHit::StartEarlier, earlier),
@@ -793,8 +808,8 @@ fn layout_open(open: &Open, fonts: &Fonts, dpi: i32) -> Layout {
     let remove_w = label_width(open.remove_label);
     for (i, row) in open.rows.iter().enumerate() {
         let line = rect(left, y, right, y + px(ROW_H));
-        if row.active && open.start.is_some() {
-            for (hit, rect) in start_targets(line, dpi) {
+        if let (true, Some(start)) = (row.active, &open.start) {
+            for (hit, rect) in start_targets(line, start, dpi) {
                 add(hit, rect);
             }
         } else if row.id.is_some() {
@@ -815,8 +830,8 @@ fn layout_open(open: &Open, fonts: &Fonts, dpi: i32) -> Layout {
     y = px(HEADER_H) + open.slots as i32 * px(ROW_H) + px(9);
 
     let line = rect(left, y, right, y + px(ROW_H));
-    if open.no_project && open.start.is_some() {
-        for (hit, rect) in start_targets(line, dpi) {
+    if let (true, Some(start)) = (open.no_project, &open.start) {
+        for (hit, rect) in start_targets(line, start, dpi) {
             add(hit, rect);
         }
     }
@@ -885,16 +900,24 @@ pub fn paint(content: &Content, shown: &Shown, pointer: &Pointer<Hit>, canvas: &
             grey,
         } => {
             if pointer.hover.is_some() {
-                canvas.fill_rect(rect(1, 1, layout.width, layout.height - 1), BUTTON);
+                canvas.fill_rect(
+                    rect(1, 1, layout.width, layout.height - 1),
+                    shown.colors.hover,
+                );
             }
             let centre = (
                 layout.width as f32 / 2.0,
                 (px(PILL_PAD) + px(PILL_PAD) + px(RING)) as f32 / 2.0,
             );
-            let text = if *grey { TEXT_DIM } else { TEXT };
+            let text = if *grey {
+                shown.colors.text_dim
+            } else {
+                shown.colors.text
+            };
             match minutes {
                 Some(minutes) => {
-                    let color = if *grey { TEXT_DIM } else { *color };
+                    let color = if *grey { None } else { *color };
+                    let color = color.unwrap_or(text);
                     ring(canvas, shown, centre, *minutes, color, text);
                 }
                 None => {
@@ -924,7 +947,13 @@ pub fn paint(content: &Content, shown: &Shown, pointer: &Pointer<Hit>, canvas: &
             };
             let format = DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
             let question = format!("Still on {name}?");
-            canvas.text(&question, title, shown.fonts.button, TEXT, format);
+            canvas.text(
+                &question,
+                title,
+                shown.fonts.button,
+                shown.colors.text,
+                format,
+            );
             for (hit, area) in &layout.targets {
                 let primary = *hit == Hit::Rail(RailHit::PeekYes);
                 let label = if primary { "Yes" } else { "Switch…" };
@@ -946,7 +975,7 @@ fn ring(
 ) {
     let unit = shown.dpi as f32 / 96.0;
     let (radius, line) = (11.0 * unit, 2.5 * unit);
-    canvas.arc(cx, cy, radius, line, 1.0, TRACK);
+    canvas.arc(cx, cy, radius, line, 1.0, shown.colors.track);
     let turn = (minutes % 60) as f32 / 60.0;
     if turn > 0.0 {
         canvas.arc(cx, cy, radius, line, turn, color);
@@ -975,10 +1004,10 @@ fn button(
     let (fill, text) = if primary {
         (AMBER, INK)
     } else {
-        (BUTTON, TEXT)
+        (shown.colors.hover, shown.colors.text)
     };
     let fill = if pointer.hover == Some(hit) {
-        blend(fill, 0xFFFFFF, 0.12)
+        blend(fill, shown.colors.lift, 0.12)
     } else {
         fill
     };
@@ -1016,7 +1045,11 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
     } else {
         0.25
     };
-    canvas.fill_rounded(grip, 1.5 * unit, blend(CARD, TEXT, light));
+    canvas.fill_rounded(
+        grip,
+        1.5 * unit,
+        blend(shown.colors.card, shown.colors.text, light),
+    );
 
     let title = if open.several_scopes {
         format!("{} ▾", open.title)
@@ -1024,7 +1057,11 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
         open.title.clone()
     };
     let over_title = open.several_scopes && hover == Some(Hit::Rail(RailHit::Header));
-    let color = if over_title { TEXT } else { TEXT_DIM };
+    let color = if over_title {
+        shown.colors.text
+    } else {
+        shown.colors.text_dim
+    };
     let pause = Hit::Rail(RailHit::Pause);
     let pause = layout.targets.iter().find(|(hit, _)| *hit == pause);
     let title_area = RECT {
@@ -1033,7 +1070,13 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
     };
     canvas.text(&title, title_area, fonts.small, color, left);
     let status = status(open);
-    canvas.text(&status, line(layout.title), fonts.small, TEXT_DIM, right);
+    canvas.text(
+        &status,
+        line(layout.title),
+        fonts.small,
+        shown.colors.text_dim,
+        right,
+    );
 
     let list = rect(
         0,
@@ -1048,7 +1091,13 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
             layout.width - px(PAD),
             list.top + px(ROW_H),
         );
-        canvas.text(open.note, line(area), fonts.small, TEXT_DIM, left);
+        canvas.text(
+            open.note,
+            line(area),
+            fonts.small,
+            shown.colors.text_dim,
+            left,
+        );
     }
     let rule = rect(px(PAD), list.bottom + px(4), layout.width - px(PAD), 0);
     canvas.fill_rect(
@@ -1056,7 +1105,7 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
             bottom: rule.top + px(1),
             ..rule
         },
-        BORDER,
+        shown.colors.border,
     );
     if open.count > open.slots {
         let track = list.bottom - list.top;
@@ -1068,7 +1117,11 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
             layout.width - px(1),
             top + length,
         );
-        canvas.fill_rounded(thumb, 1.5 * unit, blend(CARD, TEXT, 0.3));
+        canvas.fill_rounded(
+            thumb,
+            1.5 * unit,
+            blend(shown.colors.card, shown.colors.text, 0.3),
+        );
     }
 
     for &(target, area) in &layout.targets {
@@ -1085,9 +1138,9 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
                 let on_side = hover == Some(Hit::Rail(side));
                 let lit = over || (row.id.is_some() && on_side);
                 if row.active {
-                    canvas.fill_rounded(area, 6.0 * unit, ACTIVE);
+                    canvas.fill_rounded(area, 6.0 * unit, shown.colors.active);
                 } else if lit || open.selected == Some(open.first + i) {
-                    canvas.fill_rounded(area, 6.0 * unit, BUTTON);
+                    canvas.fill_rounded(area, 6.0 * unit, shown.colors.hover);
                 }
                 let middle = (area.top + area.bottom) as f32 / 2.0;
                 let centre = area.left as f32 + 14.0 * unit;
@@ -1098,9 +1151,15 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
                 };
                 if row.id.is_none() {
                     let plus = rect(area.left, area.top, area.left + px(28), text.bottom);
-                    canvas.text("+", plus, fonts.title, AMBER, DT_CENTER | DT_VCENTER);
+                    canvas.text(
+                        "+",
+                        plus,
+                        fonts.title,
+                        shown.colors.accent,
+                        DT_CENTER | DT_VCENTER,
+                    );
                     let label = format!("Create “{}”", row.name);
-                    canvas.text(&label, text, fonts.body, TEXT, left);
+                    canvas.text(&label, text, fonts.body, shown.colors.text, left);
                     continue;
                 }
                 canvas.fill_circle(centre, middle, 4.5 * unit, row.color);
@@ -1109,14 +1168,28 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
                 if let (true, Some((_, button))) = (lit || row.menu, aside) {
                     if on_side || row.menu {
                         let light = if on_side { 0.16 } else { 0.08 };
-                        canvas.fill_rounded(*button, 5.0 * unit, blend(BUTTON, 0xFFFFFF, light));
+                        canvas.fill_rounded(
+                            *button,
+                            5.0 * unit,
+                            blend(shown.colors.hover, shown.colors.lift, light),
+                        );
                     }
                     if row.menu {
                         let format = DT_CENTER | DT_VCENTER;
-                        canvas.text(open.remove_label, line(*button), fonts.small, TEXT, format);
+                        canvas.text(
+                            open.remove_label,
+                            line(*button),
+                            fonts.small,
+                            shown.colors.text,
+                            format,
+                        );
                     } else {
                         let cx = (button.left + button.right) as f32 / 2.0;
-                        let color = if on_side { TEXT } else { TEXT_DIM };
+                        let color = if on_side {
+                            shown.colors.text
+                        } else {
+                            shown.colors.text_dim
+                        };
                         for step in [-1.0, 0.0, 1.0] {
                             canvas.fill_circle(cx + step * 5.0 * unit, middle, 1.4 * unit, color);
                         }
@@ -1126,25 +1199,29 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
                     text.right = since(shown, canvas) - px(6);
                 } else if !row.time.is_empty() {
                     let (font, color) = if row.active {
-                        (fonts.ring, AMBER)
+                        (fonts.ring, shown.colors.accent)
                     } else {
-                        (fonts.small, TEXT_DIM)
+                        (fonts.small, shown.colors.text_dim)
                     };
                     canvas.text(&row.time, text, font, color, right);
                     let width = MemoryDc::new().map_or(0, |dc| text_width(*dc, font, &row.time));
                     text.right -= width + px(8);
                 }
                 let font = if row.active { fonts.button } else { fonts.body };
-                canvas.text(&row.name, text, font, TEXT, left);
+                canvas.text(&row.name, text, font, shown.colors.text, left);
             }
             RailHit::NoProject => {
                 if over {
-                    canvas.fill_rounded(area, 6.0 * unit, BUTTON);
+                    canvas.fill_rounded(area, 6.0 * unit, shown.colors.hover);
                 }
                 let middle = (area.top + area.bottom) as f32 / 2.0;
                 let centre = area.left as f32 + 14.0 * unit;
-                let inner = if over { BUTTON } else { CARD };
-                canvas.fill_circle(centre, middle, 4.5 * unit, TEXT_DIM);
+                let inner = if over {
+                    shown.colors.hover
+                } else {
+                    shown.colors.card
+                };
+                canvas.fill_circle(centre, middle, 4.5 * unit, shown.colors.text_dim);
                 canvas.fill_circle(centre, middle, 3.0 * unit, inner);
                 let mut text = RECT {
                     left: area.left + px(28),
@@ -1155,32 +1232,32 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
                     text.right = since(shown, canvas) - px(6);
                 }
                 let (font, color) = if open.no_project {
-                    (fonts.button, TEXT)
+                    (fonts.button, shown.colors.text)
                 } else {
-                    (fonts.body, TEXT_DIM)
+                    (fonts.body, shown.colors.text_dim)
                 };
                 canvas.text("No project", text, font, color, left);
             }
             RailHit::Pin => {
                 if over {
-                    canvas.fill_rounded(area, 6.0 * unit, BUTTON);
+                    canvas.fill_rounded(area, 6.0 * unit, shown.colors.hover);
                 }
                 let color = match (open.pinned, over) {
-                    (true, _) => AMBER,
-                    (false, true) => TEXT,
-                    (false, false) => TEXT_DIM,
+                    (true, _) => shown.colors.accent,
+                    (false, true) => shown.colors.text,
+                    (false, false) => shown.colors.text_dim,
                 };
                 let centre = (area.left + area.right) as f32 / 2.0;
                 pushpin(canvas, centre, area.top as f32 + 5.5 * unit, unit, color);
             }
             RailHit::Pause => {
                 if over {
-                    canvas.fill_rounded(area, 6.0 * unit, BUTTON);
+                    canvas.fill_rounded(area, 6.0 * unit, shown.colors.hover);
                 }
                 let color = match (open.tracking, over) {
                     (true, _) => GREEN,
-                    (false, true) => TEXT,
-                    (false, false) => TEXT_DIM,
+                    (false, true) => shown.colors.text,
+                    (false, false) => shown.colors.text_dim,
                 };
                 let (cx, cy) = ((area.left + area.right) / 2, (area.top + area.bottom) / 2);
                 if open.tracking {
@@ -1193,7 +1270,11 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
                 }
             }
             RailHit::UndoRemove => {
-                let color = if over { TEXT } else { AMBER };
+                let color = if over {
+                    shown.colors.text
+                } else {
+                    shown.colors.accent
+                };
                 canvas.text(
                     "Undo",
                     line(area),
@@ -1203,20 +1284,30 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
                 );
             }
             RailHit::Input => {
-                let border = if open.typing || over { AMBER } else { BORDER };
-                canvas.framed(area, 6.0 * unit, px(1), border, BUTTON);
+                let border = if open.typing || over {
+                    shown.colors.accent
+                } else {
+                    shown.colors.border
+                };
+                canvas.framed(area, 6.0 * unit, px(1), border, shown.colors.hover);
                 if !open.typing {
                     let text = RECT {
                         left: area.left + px(10),
                         ..line(area)
                     };
-                    canvas.text(open.placeholder, text, fonts.body, TEXT_DIM, left);
+                    canvas.text(
+                        open.placeholder,
+                        text,
+                        fonts.body,
+                        shown.colors.text_dim,
+                        left,
+                    );
                     if open.hotkey {
                         let text = RECT {
                             right: area.right - px(10),
                             ..text
                         };
-                        let dim = blend(BUTTON, TEXT_DIM, 0.7);
+                        let dim = blend(shown.colors.hover, shown.colors.text_dim, 0.7);
                         canvas.text("Ctrl+Alt+P", text, fonts.small, dim, right);
                     }
                 }
@@ -1231,25 +1322,49 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
         match (hit, &open.start) {
             (RailHit::StartTime, Some(start)) => {
                 if start.typing {
-                    canvas.framed(area, 5.0 * unit, px(1), AMBER, BUTTON);
+                    canvas.framed(
+                        area,
+                        5.0 * unit,
+                        px(1),
+                        shown.colors.accent,
+                        shown.colors.hover,
+                    );
                     continue;
                 }
                 if over {
-                    canvas.fill_rounded(area, 5.0 * unit, blend(ACTIVE, 0xFFFFFF, 0.12));
+                    canvas.fill_rounded(
+                        area,
+                        5.0 * unit,
+                        blend(shown.colors.active, shown.colors.lift, 0.12),
+                    );
                 }
                 let format = DT_CENTER | DT_VCENTER;
-                canvas.text(&start.label, line(area), fonts.ring, AMBER, format);
+                canvas.text(
+                    &start.label,
+                    line(area),
+                    fonts.ring,
+                    shown.colors.accent,
+                    format,
+                );
             }
             (RailHit::StartEarlier | RailHit::StartLater, Some(start)) => {
                 let plus = hit == RailHit::StartLater;
                 let works = if plus { start.later } else { start.earlier };
-                let fill = blend(ACTIVE, 0xFFFFFF, if over && works { 0.2 } else { 0.1 });
+                let fill = blend(
+                    shown.colors.active,
+                    shown.colors.lift,
+                    if over && works { 0.2 } else { 0.1 },
+                );
                 let fill = if works {
                     fill
                 } else {
-                    blend(ACTIVE, fill, 0.4)
+                    blend(shown.colors.active, fill, 0.4)
                 };
-                let color = if works { TEXT } else { blend(fill, TEXT, 0.35) };
+                let color = if works {
+                    shown.colors.text
+                } else {
+                    blend(fill, shown.colors.text, 0.35)
+                };
                 canvas.fill_rounded(area, 5.0 * unit, fill);
                 let (cx, cy) = (
                     (area.left + area.right) as f32 / 2.0,
@@ -1271,7 +1386,13 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
         Some(Strip { name, .. }) => format!("Finished {name}"),
         None => return,
     };
-    canvas.text(&label, line(layout.body), fonts.small, TEXT_DIM, left);
+    canvas.text(
+        &label,
+        line(layout.body),
+        fonts.small,
+        shown.colors.text_dim,
+        left,
+    );
 }
 
 /// Write "since" before the start time. Returns where it begins.
@@ -1289,7 +1410,13 @@ fn since(shown: &Shown, canvas: &mut Canvas) -> i32 {
         right,
         time.bottom - shown.px(1),
     );
-    canvas.text("since", area, font, TEXT_DIM, DT_RIGHT | DT_VCENTER);
+    canvas.text(
+        "since",
+        area,
+        font,
+        shown.colors.text_dim,
+        DT_RIGHT | DT_VCENTER,
+    );
     area.left
 }
 
@@ -1412,33 +1539,33 @@ mod tests {
         };
         assert_eq!(
             rail.content(),
-            pill(Some(130), 0x4F8FE8, Some("Acme"), false)
+            pill(Some(130), Some(0x4F8FE8), Some("Acme"), false)
         );
         rail.tracking = false;
         assert_eq!(
             rail.content(),
-            pill(Some(130), 0x4F8FE8, Some("Acme"), true)
+            pill(Some(130), Some(0x4F8FE8), Some("Acme"), true)
         );
 
         // Without a project it is all of today's time.
         let mut idle = rail.view.clone().unwrap();
         idle.active = None;
         rail.prefs.name = ShowName::Switching;
-        assert_eq!(rail.content(), pill(Some(130), 0x4F8FE8, None, true));
+        assert_eq!(rail.content(), pill(Some(130), Some(0x4F8FE8), None, true));
         rail.set_view(Some(idle.clone()));
-        assert_eq!(rail.content(), pill(Some(200), TEXT, Some("Today"), true));
+        assert_eq!(rail.content(), pill(Some(200), None, Some("Today"), true));
         rail.age(NAME_TIME, None, false);
-        assert_eq!(rail.content(), pill(Some(200), TEXT, None, true));
+        assert_eq!(rail.content(), pill(Some(200), None, None, true));
         // The same project again is not a switch.
         rail.set_view(Some(idle));
-        assert_eq!(rail.content(), pill(Some(200), TEXT, None, true));
+        assert_eq!(rail.content(), pill(Some(200), None, None, true));
 
         rail.prefs = RailPrefs {
             ring: false,
             name: ShowName::Never,
             ..Default::default()
         };
-        assert_eq!(rail.content(), pill(None, TEXT, None, true));
+        assert_eq!(rail.content(), pill(None, None, None, true));
     }
 
     #[test]
@@ -1466,7 +1593,26 @@ mod tests {
 
     #[test]
     fn a_start_time_steps_to_round_times_and_can_be_typed() {
-        let mut start = Start::new(None, None, at(14, 43));
+        let start = |at, twelve| Start {
+            twelve,
+            ..Start::new(None, None, at)
+        };
+        let mut late = start(at(0, 10), false);
+        late.enter("23:50");
+        assert_eq!((late.back, late.label()), (20, "23:50".into()));
+        let mut noon = start(at(12, 10), true);
+        for (typed, label) in [
+            ("11:50", "11:50 AM"),
+            ("12:05", "12:05 PM"),
+            ("12:01 pm", "12:01 PM"),
+            ("11:55 am", "11:55 AM"),
+            ("1155 PM", "12:10 PM"),
+        ] {
+            noon.enter(typed);
+            assert_eq!(noon.label(), label, "{typed}");
+        }
+
+        let mut start = start(at(14, 43), false);
         let mut seen = Vec::new();
         for earlier in [true, true, false, false, false] {
             start.step(earlier);
@@ -1490,9 +1636,6 @@ mod tests {
             start.enter(typed);
             assert_eq!(start.label(), label, "{typed}");
         }
-        let mut late = Start::new(None, None, at(0, 10));
-        late.enter("23:50");
-        assert_eq!((late.back, late.label()), (20, "23:50".into()));
     }
 
     #[test]

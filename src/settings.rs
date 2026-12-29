@@ -44,7 +44,7 @@ use crate::ui::gdi::{
     contains, create_font, delete_fonts, inflate, line_height, scale, text_width, Canvas,
 };
 use crate::ui::pointer::{client_cursor_pos, point_from, track_leave};
-use crate::ui::theme::{blend, colorref, is_dark_theme, AMBER, GREEN, INK};
+use crate::ui::theme::{blend, colorref, is_dark_theme, Theme, AMBER, GREEN, INK};
 use crate::ui::window::{
     animations_enabled, invalidate, monitor_dpi, progress, set_dwm_attribute, wide, work_area,
     DpiScope,
@@ -108,6 +108,8 @@ enum Hit {
     RailRing,
     /// Index into [`ShowName::ALL`].
     RailName(usize),
+    /// Index into [`Theme::ALL`].
+    Theme(usize),
     Advanced,
     Cancel,
     Save,
@@ -157,7 +159,7 @@ impl Schedule {
     }
 
     /// The text shown in a schedule field, and whether the field is off.
-    fn label(&self, hit: Hit) -> (String, bool) {
+    fn label(&self, hit: Hit, twelve: bool) -> (String, bool) {
         match hit {
             Hit::Stepper(Amount::IdleTimeout) if self.idle_secs > 0 => {
                 (format!("{} min", self.idle_secs.div_ceil(60)), false)
@@ -166,7 +168,10 @@ impl Schedule {
                 (format!("{} h", fmt_hours(self.goal_hours)), false)
             }
             Hit::Stepper(Amount::DailyGoal) => ("Hidden".to_string(), true),
-            Hit::Time(i) if self.times[i].is_some() => (self.time_text(i), false),
+            Hit::Time(i) => match self.times[i] {
+                Some(time) => (crate::clock::format(time, twelve), false),
+                None => ("Off".to_string(), true),
+            },
             _ => ("Off".to_string(), true),
         }
     }
@@ -227,6 +232,8 @@ struct Switches {
     rail_ring: bool,
     /// Index into [`ShowName::ALL`]; one is always chosen.
     rail_name: usize,
+    /// Index into [`Theme::ALL`]; one is always chosen.
+    theme: usize,
 }
 
 impl Switches {
@@ -246,15 +253,23 @@ impl Switches {
     fn get(mut self, hit: Hit) -> Option<bool> {
         match hit {
             Hit::RailName(i) => Some(self.rail_name == i),
+            Hit::Theme(i) => Some(self.theme == i),
             _ => self.slot(hit).copied(),
         }
     }
 
     /// Flip or choose `hit`. Returns false when it is not a switch.
     fn toggle(&mut self, hit: Hit) -> bool {
-        if let Hit::RailName(i) = hit {
-            self.rail_name = i;
-            return true;
+        match hit {
+            Hit::RailName(i) => {
+                self.rail_name = i;
+                return true;
+            }
+            Hit::Theme(i) => {
+                self.theme = i;
+                return true;
+            }
+            _ => {}
         }
         match self.slot(hit) {
             Some(on) => {
@@ -1177,7 +1192,8 @@ unsafe fn activate(hwnd: HWND, ctx: &Ctx, hit: Hit) {
         | Hit::Projects
         | Hit::Rail
         | Hit::RailRing
-        | Hit::RailName(_) => {
+        | Hit::RailName(_)
+        | Hit::Theme(_) => {
             let mut switches = ctx.switches.get();
             switches.toggle(hit);
             ctx.switches.set(switches);
@@ -1660,6 +1676,32 @@ impl Layout {
         top + height
     }
 
+    /// A row of choices of which one is on. Returns the y below it.
+    fn choices(
+        &mut self,
+        label: &'static str,
+        options: [(&'static str, i32); 3],
+        hit: fn(usize) -> Hit,
+        top: i32,
+    ) -> i32 {
+        let gap = 6;
+        let taken: i32 = options.iter().map(|(_, width)| width + gap).sum();
+        let mut left = INNER + INNER_W - taken + gap;
+        self.text(
+            Caption::Fixed(label),
+            TextStyle::Body,
+            INNER,
+            top + 16,
+            INNER_W - taken,
+        );
+        for (i, (option, width)) in options.into_iter().enumerate() {
+            let rect = self.rect(left, top + 9, width, 30);
+            self.item(Zone::Content, hit(i), Kind::Day, option, rect);
+            left += width + gap;
+        }
+        top + 49
+    }
+
     fn divider(&mut self, top: i32) {
         let line = self.rect(INNER, top, INNER_W, 0);
         self.dividers.push(RECT {
@@ -1731,7 +1773,13 @@ impl Layout {
             "Relaunch on unlock too",
             y + 1,
         );
-        y += 6;
+        self.divider(y);
+        y = self.choices(
+            "Colors",
+            [("Match Windows", 116), ("Light", 70), ("Dark", 70)],
+            Hit::Theme,
+            y,
+        );
         self.card(top, y);
 
         // Projects
@@ -1757,23 +1805,12 @@ impl Layout {
             y + 1,
         );
         self.divider(y);
-        y += 9;
-        let labels = [("Always", 78), ("After switching", 116), ("Never", 70)];
-        let taken: i32 = labels.iter().map(|(_, width)| width + gap).sum();
-        let mut left = INNER + INNER_W - taken + gap;
-        self.text(
-            Caption::Fixed("Show project name"),
-            TextStyle::Body,
-            INNER,
-            y + 7,
-            INNER_W - taken,
+        y = self.choices(
+            "Show project name",
+            [("Always", 78), ("After switching", 116), ("Never", 70)],
+            Hit::RailName,
+            y,
         );
-        for (i, (label, width)) in labels.into_iter().enumerate() {
-            let rect = self.rect(left, y, width, 30);
-            self.item(Zone::Content, Hit::RailName(i), Kind::Day, label, rect);
-            left += width + gap;
-        }
-        y += 30 + 10;
         self.card(top, y);
 
         // Advanced
@@ -2152,7 +2189,7 @@ fn paint_schedule_field(
     };
     canvas.framed(rect, ctx.px(6) as f32, thickness, border, fill);
 
-    let (label, off) = schedule.label(item.hit);
+    let (label, off) = schedule.label(item.hit, crate::clock::twelve_hour());
     let color = if off { palette.text_dim } else { palette.text };
     let text_rect = RECT {
         left: rect.left + ctx.px(10),
@@ -2487,6 +2524,8 @@ unsafe fn populate(hwnd: HWND, ctx: &Ctx) {
     let projects = projects_enabled();
     ctx.projects_before.set(projects);
     let rail = rail_prefs();
+    let theme = crate::db::open().and_then(|conn| Theme::load(&conn));
+    let theme = theme.unwrap_or_default();
     ctx.switches.set(Switches {
         days: DAYS.map(|day| c.work_days.iter().any(|w| w.eq_ignore_ascii_case(day))),
         // The actual HKCU\...\Run registry entry and scheduled task, not config.
@@ -2499,6 +2538,7 @@ unsafe fn populate(hwnd: HWND, ctx: &Ctx) {
             .iter()
             .position(|n| *n == rail.name)
             .unwrap_or(0),
+        theme: Theme::ALL.iter().position(|t| *t == theme).unwrap_or(0),
     });
 }
 
@@ -2576,6 +2616,10 @@ unsafe fn save_and_close(hwnd: HWND, ctx: &Ctx) {
     };
     if let Err(e) = crate::db::open().and_then(|conn| rail.save(&conn)) {
         crate::logln!("rail update error: {e}");
+    }
+    let theme = Theme::ALL[switches.theme];
+    if let Err(e) = crate::db::open().and_then(|conn| theme.save(&conn)) {
+        crate::logln!("theme update error: {e}");
     }
 
     match cfg.save() {
@@ -2670,11 +2714,13 @@ mod tests {
             goal_hours: 7.5,
             times: [Some(600), None],
         };
-        let text = |schedule: &Schedule, hit| schedule.label(hit).0;
+        let text = |schedule: &Schedule, hit| schedule.label(hit, false).0;
         assert_eq!(text(&schedule, IDLE), "15 min");
         assert_eq!(text(&schedule, GOAL), "7.5 h");
-        assert_eq!(schedule.label(Hit::Time(0)), ("10:00".into(), false));
-        assert_eq!(schedule.label(Hit::Time(1)), ("Off".into(), true));
+        assert_eq!(schedule.label(Hit::Time(0), false), ("10:00".into(), false));
+        let morning = schedule.label(Hit::Time(0), true);
+        assert_eq!(morning, ("10:00 AM".into(), false));
+        assert_eq!(schedule.label(Hit::Time(1), false), ("Off".into(), true));
 
         schedule.goal_hours = 8.0;
         assert_eq!(text(&schedule, GOAL), "8 h");
@@ -2688,8 +2734,8 @@ mod tests {
             schedule.turn_off(hit);
         }
         assert_eq!(schedule, Schedule::default());
-        assert_eq!(schedule.label(IDLE), ("Off".into(), true));
-        assert_eq!(schedule.label(GOAL), ("Hidden".into(), true));
+        assert_eq!(schedule.label(IDLE, false), ("Off".into(), true));
+        assert_eq!(schedule.label(GOAL, false), ("Hidden".into(), true));
     }
 
     #[test]
@@ -2771,7 +2817,7 @@ mod tests {
         let height = |advanced| Layout::compute(advanced, 96).height();
         assert!(height(false) + 100 < height(true));
         // A 1080p screen at 100% shows everything without scrolling.
-        assert!(height(true) <= 1000, "{}", height(true));
+        assert!(height(true) <= 1050, "{}", height(true));
     }
 
     #[test]

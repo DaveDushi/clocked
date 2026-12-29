@@ -32,7 +32,7 @@ use crate::flyout::{FlyoutAction, FlyoutSnapshot};
 use crate::projects::{self, Choice, Removed, Switched};
 use crate::tray::{TrayIcons, TrayState};
 use crate::ui::task_dialog;
-use crate::ui::theme::{parse_hex, AMBER};
+use crate::ui::theme::{parse_hex, Theme, AMBER};
 use crate::ui::window::{screen_reader_active, wide};
 
 const CLASS_NAME: PCWSTR = w!("ClockedHiddenWindow");
@@ -140,7 +140,7 @@ impl AppState {
         let subtitle = match state {
             TrayState::Tracking => {
                 if let Some(started) = self.core.session_started_local() {
-                    format!("Tracking since {}", started.format("%H:%M"))
+                    format!("Tracking since {}", crate::clock::time(started))
                 } else {
                     "Tracking".to_string()
                 }
@@ -589,6 +589,14 @@ unsafe fn apply_effects(ptr: *mut AppState, effects: Vec<Effect>) {
     (*ptr).update_tooltip();
 }
 
+/// Use the colours chosen in Settings.
+fn apply_theme(conn: &rusqlite::Connection) {
+    match Theme::load(conn) {
+        Ok(theme) => theme.apply(),
+        Err(e) => crate::logln!("theme error: {e}"),
+    }
+}
+
 /// Open a URL in the default browser. Used to launch the Worker dashboard,
 /// whose month picker defaults to the current month — i.e. this month's
 /// timesheet.
@@ -839,6 +847,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_SETTINGS_SAVED => {
             (*ptr).core.reload();
+            apply_theme(&(*ptr).core.conn);
+            crate::edge::refresh_theme();
             crate::edge::set_rail_prefs((*ptr).rail_prefs());
             (*ptr).do_sync();
             (*ptr).update_tooltip();
@@ -1017,8 +1027,10 @@ pub fn run() -> windows::core::Result<()> {
         let taskbar_created = RegisterWindowMessageW(w!("TaskbarCreated"));
         let icons = TrayIcons::new();
         let nid = crate::tray::build(hwnd, WM_TRAY, icons.for_state(TrayState::Idle));
+        let core = crate::desktop::DesktopState::new();
+        apply_theme(&core.conn);
         let ptr = Box::into_raw(Box::new(AppState {
-            core: crate::desktop::DesktopState::new(),
+            core,
             hwnd,
             nid,
             icons,

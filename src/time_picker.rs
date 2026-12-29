@@ -1,5 +1,5 @@
-//! Clock-face time picker: a popup with a 24-hour dial, owned by the window
-//! that opens it.
+//! Clock-face time picker, owned by the window that opens it. The dial has 24
+//! hours, or 12 and a choice of AM or PM, like the taskbar clock.
 //!
 //! The answer is posted to the owner as `reply_msg`, with the caller's `field`
 //! in WPARAM and the time in LPARAM (see `picked_time`). Cancelling or clicking
@@ -33,7 +33,8 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
+    VK_A, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_P, VK_RETURN, VK_RIGHT, VK_SHIFT,
+    VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -66,6 +67,7 @@ pub fn open(
     dark: bool,
 ) {
     close();
+    let twelve = crate::clock::twelve_hour();
     let _dpi_scope = DpiScope::enter();
     unsafe {
         let Ok(module) = GetModuleHandleW(None) else {
@@ -102,8 +104,9 @@ pub fn open(
             title,
             dark,
             native_border: apply_chrome(hwnd, dark),
+            twelve,
             fonts: RefCell::new(Fonts::new(96)),
-            layout: Cell::new(Layout::compute(96)),
+            layout: Cell::new(Layout::compute(96, twelve)),
             time: Cell::new(initial % DAY as u32),
             mode: Cell::new(Mode::Hours),
             swing: Cell::new(None),
@@ -297,6 +300,8 @@ fn stepped(time: u32, mode: Mode, step: i32, up: bool) -> u32 {
 enum Hit {
     /// Half of the digital readout, which selects what the dial sets.
     Readout(Mode),
+    /// AM, or PM (true).
+    Half(bool),
     Dial,
     Off,
     Cancel,
@@ -312,6 +317,8 @@ struct Layout {
     hours: RECT,
     colon: RECT,
     minutes: RECT,
+    /// AM and PM, on a twelve-hour dial.
+    halves: Option<[RECT; 2]>,
     dial_centre: (f32, f32),
     off: RECT,
     cancel: RECT,
@@ -319,11 +326,12 @@ struct Layout {
 }
 
 impl Layout {
-    fn compute(dpi: i32) -> Self {
+    fn compute(dpi: i32, twelve: bool) -> Self {
         const WIDTH: i32 = 268;
         const PAD: i32 = 16;
         const READOUT: (i32, i32) = (68, 50);
         const COLON_W: i32 = 20;
+        const HALF_W: i32 = 42;
         let rect = |left, top, width, height| RECT {
             left: scale(left, dpi),
             top: scale(top, dpi),
@@ -331,7 +339,9 @@ impl Layout {
             bottom: scale(top + height, dpi),
         };
         let readout_y = 38;
-        let hours_x = (WIDTH - COLON_W) / 2 - READOUT.0;
+        let halves_w = if twelve { 8 + HALF_W } else { 0 };
+        let hours_x = (WIDTH - COLON_W - halves_w) / 2 - READOUT.0;
+        let halves_x = hours_x + 2 * READOUT.0 + COLON_W + 8;
         let colon_x = hours_x + READOUT.0;
         let dial_y = readout_y + READOUT.1 + 14 + DIAL_R as i32;
         let footer_y = dial_y + DIAL_R as i32 + 14;
@@ -344,6 +354,8 @@ impl Layout {
             hours: rect(hours_x, readout_y, READOUT.0, READOUT.1),
             colon: rect(colon_x, readout_y, COLON_W, READOUT.1),
             minutes: rect(colon_x + COLON_W, readout_y, READOUT.0, READOUT.1),
+            halves: twelve
+                .then(|| [0, 26].map(|below| rect(halves_x, readout_y + below, HALF_W, 24))),
             dial_centre: (WIDTH as f32 / 2.0 * unit, dial_y as f32 * unit),
             off: rect(PAD, footer_y, 52, 32),
             cancel: rect(WIDTH - PAD - 64 - 8 - 76, footer_y, 76, 32),
@@ -351,14 +363,18 @@ impl Layout {
         }
     }
 
-    fn buttons(&self) -> [(Hit, RECT); 5] {
-        [
+    fn buttons(&self) -> Vec<(Hit, RECT)> {
+        let mut buttons = vec![
             (Hit::Readout(Mode::Hours), self.hours),
             (Hit::Readout(Mode::Minutes), self.minutes),
             (Hit::Off, self.off),
             (Hit::Cancel, self.cancel),
             (Hit::Ok, self.ok),
-        ]
+        ];
+        if let Some([am, pm]) = self.halves {
+            buttons.extend([(Hit::Half(false), am), (Hit::Half(true), pm)]);
+        }
+        buttons
     }
 
     /// Logical offset of a point from the centre of the dial.
@@ -416,6 +432,8 @@ struct Picker {
     dark: bool,
     /// Windows 11 draws the border and rounds the corners; Windows 10 does neither.
     native_border: bool,
+    /// Twelve hours on the dial.
+    twelve: bool,
     fonts: RefCell<Fonts>,
     layout: Cell<Layout>,
 
@@ -441,8 +459,23 @@ impl Picker {
         })
     }
 
+    /// The time whose number the hand points at. A twelve-hour dial only has the
+    /// outer ring, which holds 1 to 12.
+    fn on_dial(&self, time: u32) -> u32 {
+        if self.twelve {
+            crate::clock::hour_of_12(time / 60) * 60 + time % 60
+        } else {
+            time
+        }
+    }
+
+    fn set_half(&self, pm: bool) {
+        let half = DAY as u32 / 2;
+        self.time.set(self.time.get() % half + pm as u32 * half);
+    }
+
     fn hand(&self) -> Hand {
-        let target = Hand::at(self.time.get(), self.mode.get());
+        let target = Hand::at(self.on_dial(self.time.get()), self.mode.get());
         match self.swing.get() {
             Some((_, from)) => from.towards(target, self.swing_progress()),
             None => target,
@@ -454,6 +487,10 @@ impl Picker {
         let (dx, dy) = self.layout.get().centre_offset(pt);
         let time = self.time.get();
         let picked = match self.mode.get() {
+            Mode::Hours if self.twelve => {
+                let half = time / 60 / 12 * 12;
+                hour_at(dx, dy).map(|hour| (hour % 12 + half) * 60 + time % 60)
+            }
             Mode::Hours => hour_at(dx, dy).map(|hour| hour * 60 + time % 60),
             Mode::Minutes => {
                 minute_at(dx, dy, if fine { 1 } else { 5 }).map(|minute| time / 60 * 60 + minute)
@@ -487,7 +524,7 @@ unsafe fn place(hwnd: HWND, picker: &Picker) {
     if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() || dpi == 0 {
         dpi = 96;
     }
-    let layout = Layout::compute(dpi as i32);
+    let layout = Layout::compute(dpi as i32, picker.twelve);
     picker.fonts.replace(Fonts::new(layout.dpi));
     picker.layout.set(layout);
     let (x, y) = popup_origin(
@@ -618,10 +655,14 @@ unsafe fn set_mode(hwnd: HWND, picker: &Picker, mode: Mode) {
     invalidate(hwnd);
 }
 
-/// Carry out a click on a button. All but the readout free `picker`.
+/// Carry out a click on a button. Off, Cancel and OK free `picker`.
 unsafe fn activate(hwnd: HWND, picker: &Picker, hit: Hit) {
     match hit {
         Hit::Readout(mode) => set_mode(hwnd, picker, mode),
+        Hit::Half(pm) => {
+            picker.set_half(pm);
+            invalidate(hwnd);
+        }
         Hit::Dial => {}
         Hit::Off => finish(picker, None),
         Hit::Cancel => close(),
@@ -646,6 +687,9 @@ unsafe fn on_key(hwnd: HWND, picker: &Picker, key: u16, auto_repeat: bool) {
         k if k == VK_LEFT.0 => step(hwnd, picker, 1, false),
         // The key that opened the picker may still be held down.
         _ if auto_repeat => {}
+        k if picker.twelve && (k == VK_A.0 || k == VK_P.0) => {
+            activate(hwnd, picker, Hit::Half(k == VK_P.0))
+        }
         k if k == VK_TAB.0 => set_mode(hwnd, picker, picker.mode.get().other()),
         k if k == VK_RETURN.0 => activate(hwnd, picker, Hit::Ok),
         k if k == VK_ESCAPE.0 => activate(hwnd, picker, Hit::Cancel),
@@ -1093,12 +1137,18 @@ fn paint(picker: &Picker, canvas: &mut Canvas) {
         match hit {
             Hit::Readout(mode) => {
                 let value = match mode {
-                    Mode::Hours => time / 60,
-                    Mode::Minutes => time % 60,
+                    Mode::Hours if picker.twelve => crate::clock::hour_of_12(time / 60).to_string(),
+                    Mode::Hours => format!("{:02}", time / 60),
+                    Mode::Minutes => format!("{:02}", time % 60),
                 };
                 let active = picker.mode.get() == mode;
                 let colors = if active { palette.active } else { plain };
-                button(&format!("{value:02}"), fonts.readout, colors, 3);
+                button(&value, fonts.readout, colors, 3);
+            }
+            Hit::Half(pm) => {
+                let active = (time >= DAY as u32 / 2) == pm;
+                let colors = if active { palette.active } else { plain };
+                button(if pm { "PM" } else { "AM" }, fonts.strong, colors, 1);
             }
             Hit::Off => {
                 let subtle = (palette.surface, palette.text_dim);
@@ -1140,6 +1190,9 @@ fn paint_dial(
         for (mode, alpha) in rings.into_iter().filter(|(_, alpha)| *alpha > 0.0) {
             for mark in marks(mode) {
                 let place = Hand::at(mark, mode);
+                if picker.twelve && place.reach == INNER_RING {
+                    continue;
+                }
                 let (font, color) = if place.reach == INNER_RING {
                     (fonts.small, palette.text_dim)
                 } else {
@@ -1331,8 +1384,11 @@ mod tests {
 
     #[test]
     fn everything_fits_and_is_hit_at_its_centre() {
-        for dpi in [96, 120, 144, 192] {
-            let layout = Layout::compute(dpi);
+        for (dpi, twelve) in [96, 120, 144, 192]
+            .into_iter()
+            .flat_map(|dpi| [(dpi, false), (dpi, true)])
+        {
+            let layout = Layout::compute(dpi, twelve);
             for (hit, r) in layout.buttons() {
                 assert!(r.left >= 0 && r.right <= layout.width && r.bottom < layout.height);
                 let centre = POINT {

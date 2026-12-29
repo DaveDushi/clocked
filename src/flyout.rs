@@ -34,7 +34,7 @@ use crate::ui::gdi::{
     contains, create_font, delete_fonts, font_ascent, scale, text_width, Canvas, MemoryDc,
 };
 use crate::ui::pointer::{client_cursor_pos, point_from, track_leave, Pointer};
-use crate::ui::theme::{blend, colorref, is_dark_theme, AMBER, GREEN, INK};
+use crate::ui::theme::{blend, colorref, is_dark_theme, Palette, AMBER, GREEN, INK};
 use crate::ui::window::{invalidate, monitor_dpi, set_dwm_attribute, work_area, DpiScope};
 
 const CLASS: PCWSTR = w!("ClockedFlyoutWindow");
@@ -530,39 +530,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 // ---------------------------------------------------------------------------
 // Theme
 // ---------------------------------------------------------------------------
-
-struct Palette {
-    card: u32,
-    border: u32,
-    text: u32,
-    text_dim: u32,
-    divider: u32,
-    hover: u32,
-}
-
-impl Palette {
-    fn new(dark: bool) -> Self {
-        if dark {
-            Self {
-                card: 0x1E2028,
-                border: 0x313440,
-                text: 0xF3F4F6,
-                text_dim: 0x9BA1B0,
-                divider: 0x2E313D,
-                hover: 0x2B2E3A,
-            }
-        } else {
-            Self {
-                card: 0xFCFBF9,
-                border: 0xE4E2DC,
-                text: 0x18181B,
-                text_dim: 0x646873,
-                divider: 0xE8E6E0,
-                hover: 0xEFECE6,
-            }
-        }
-    }
-}
 
 struct PillStyle {
     label: &'static str,

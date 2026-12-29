@@ -7,6 +7,7 @@ mod log;
 // Portable core — compiles on every platform.
 mod account;
 mod autostart;
+mod clock;
 mod config;
 mod db;
 mod desktop;

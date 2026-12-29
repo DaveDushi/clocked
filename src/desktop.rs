@@ -79,13 +79,15 @@ pub struct PromptText {
 
 impl Prompt {
     pub fn text(&self) -> PromptText {
-        let clock = |at: DateTime<Utc>| at.with_timezone(&Local).format("%H:%M").to_string();
+        let clock = |at: DateTime<Utc>| crate::clock::time(at.with_timezone(&Local));
         match self.kind {
             PromptKind::Reclaim { gap } => PromptText {
                 title: format!(
-                    "Were you working {} to {}?",
-                    clock(gap.start),
-                    clock(gap.end)
+                    "Were you working {}?",
+                    crate::clock::range(
+                        gap.start.with_timezone(&Local),
+                        gap.end.with_timezone(&Local)
+                    )
                 ),
                 options: vec![
                     (PromptAnswer::Count, "Count it".into()),
@@ -239,7 +241,7 @@ impl DesktopState {
         match crate::db::open_session_start(&self.conn) {
             Ok(Some(start)) => format!(
                 "Tracking · since {}",
-                start.with_timezone(&Local).format("%H:%M")
+                crate::clock::time(start.with_timezone(&Local))
             ),
             _ => "Not tracking".to_string(),
         }
@@ -1161,7 +1163,7 @@ mod tests {
                 away: None,
             },
         };
-        let clock = asked_at.with_timezone(&Local).format("%H:%M");
+        let clock = crate::clock::time(asked_at.with_timezone(&Local));
         assert_eq!(since.text().options[0].1, format!("Yes, since {clock}"));
     }
 

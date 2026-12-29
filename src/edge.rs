@@ -56,7 +56,7 @@ use crate::ui::gdi::{
     wrapped_text_height, Canvas, MemoryDc,
 };
 use crate::ui::pointer::{client_cursor_pos, cursor_pos, point_from, track_leave, Pointer};
-use crate::ui::theme::{blend, colorref, INK};
+use crate::ui::theme::{blend, colorref, is_dark_theme, Palette, AMBER, INK};
 use crate::ui::window::{
     animations_enabled, ease, invalidate, monitor_dpi, progress, set_dwm_attribute, work_area,
     DpiScope,
@@ -94,14 +94,6 @@ const TOAST_TIME: Duration = Duration::from_secs(6);
 /// A message that could not be shown for this long is no longer news.
 const TOAST_MAX_WAIT: Duration = Duration::from_secs(60);
 const TOAST_MAX_CHARS: usize = 240;
-
-// Colours are 0xRRGGBB.
-const CARD: u32 = 0x141418;
-const BORDER: u32 = 0x32333D;
-const TEXT: u32 = 0xF3F4F6;
-const TEXT_DIM: u32 = 0xA6ABB8;
-const BUTTON: u32 = 0x26272F;
-const AMBER: u32 = 0xF2A950;
 
 // Logical (96 DPI) metrics.
 const WIDTH: i32 = 360;
@@ -561,6 +553,7 @@ struct Shown {
     content: Content,
     layout: Layout,
     fonts: Fonts,
+    colors: Palette,
     work: RECT,
     dpi: i32,
     /// Top edge; centred when `None`.
@@ -664,7 +657,7 @@ impl Shown {
         };
         let (width, height) = (placed.right - placed.left, placed.bottom - placed.top);
         let mut canvas = Canvas::new(width, height)?;
-        canvas.clear(CARD);
+        canvas.clear(self.colors.card);
         let (old, new) = morph.alphas();
         canvas.overlay(&mut morph.old, old);
         canvas.overlay(&mut look, new);
@@ -674,7 +667,7 @@ impl Shown {
                 bottom: height,
                 ..Default::default()
             };
-            canvas.stroke_rounded(all, 0.0, 1.0, BORDER);
+            canvas.stroke_rounded(all, 0.0, 1.0, self.colors.border);
         }
         Some(canvas)
     }
@@ -709,6 +702,7 @@ struct Edge {
     rail_msg: u32,
     /// Windows 11 draws the border and rounds the corners; Windows 10 does neither.
     native_border: bool,
+    dark: bool,
     board: Board,
     shown: Option<Shown>,
     pointer: Pointer<Hit>,
@@ -768,8 +762,9 @@ pub fn create(main_hwnd: HWND, answer_msg: u32, rail_msg: u32) -> bool {
         }
     }
     set_dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
-    set_dwm_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1i32);
-    let native_border = set_dwm_attribute(hwnd, DWMWA_BORDER_COLOR, colorref(BORDER));
+    let dark = is_dark_theme();
+    let colors = Palette::new(dark);
+    let native_border = apply_chrome(hwnd, dark);
     let edit = create_edit(hwnd);
     EDGE.with(|cell| {
         cell.replace(Some(Edge {
@@ -778,18 +773,58 @@ pub fn create(main_hwnd: HWND, answer_msg: u32, rail_msg: u32) -> bool {
             answer_msg,
             rail_msg,
             native_border,
+            dark,
             board: Board::default(),
             shown: None,
             pointer: Pointer::default(),
             escape_registered: false,
             last_tick: Instant::now(),
             edit,
-            edit_brush: unsafe { CreateSolidBrush(colorref(BUTTON)) },
+            edit_brush: unsafe { CreateSolidBrush(colorref(colors.hover)) },
             typed_from: None,
             drag: None,
         }))
     });
     true
+}
+
+/// Tell Windows which colours the frame has. Returns whether it draws the border.
+fn apply_chrome(hwnd: HWND, dark: bool) -> bool {
+    set_dwm_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as i32);
+    let border = colorref(Palette::new(dark).border);
+    set_dwm_attribute(hwnd, DWMWA_BORDER_COLOR, border)
+}
+
+/// Take over a change between light and dark.
+pub fn refresh_theme() {
+    let dark = is_dark_theme();
+    let changed = with_edge(|e| {
+        if std::mem::replace(&mut e.dark, dark) == dark {
+            return None;
+        }
+        let colors = Palette::new(dark);
+        if let Some(shown) = &mut e.shown {
+            shown.colors = colors;
+            // Its old look has the other colours.
+            shown.morph = None;
+        }
+        let brush = unsafe { CreateSolidBrush(colorref(colors.hover)) };
+        let old = std::mem::replace(&mut e.edit_brush, brush);
+        Some((e.hwnd, e.edit, old))
+    });
+    let Some((hwnd, edit, old)) = changed.flatten() else {
+        return;
+    };
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(old.0));
+    }
+    apply_chrome(hwnd, dark);
+    let _dpi_scope = DpiScope::enter();
+    present();
+    invalidate(hwnd);
+    if !edit.is_invalid() {
+        invalidate(edit);
+    }
 }
 
 /// Show `prompt`, or take the current one down.
@@ -1014,6 +1049,7 @@ fn present() {
                     content,
                     layout,
                     fonts,
+                    colors: Palette::new(e.dark),
                     work,
                     dpi,
                     top: None,
@@ -1720,9 +1756,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_CTLCOLOREDIT => {
             let hdc = HDC(wp.0 as *mut core::ffi::c_void);
-            SetTextColor(hdc, colorref(TEXT));
-            SetBkColor(hdc, colorref(BUTTON));
-            LRESULT(with_edge(|e| e.edit_brush.0 as isize).unwrap_or(0))
+            let state = with_edge(|e| (Palette::new(e.dark), e.edit_brush));
+            let Some((colors, brush)) = state else {
+                return LRESULT(0);
+            };
+            SetTextColor(hdc, colorref(colors.text));
+            SetBkColor(hdc, colorref(colors.hover));
+            LRESULT(brush.0 as isize)
         }
         WM_MOUSEWHEEL => {
             let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as i32 / WHEEL_DELTA as i32;
@@ -1853,6 +1893,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             present();
             LRESULT(0)
         }
+        WM_SETTINGCHANGE if wp.0 != SPI_SETWORKAREA.0 as usize => {
+            refresh_theme();
+            LRESULT(0)
+        }
         // The taskbar moved or changed size.
         WM_SETTINGCHANGE if wp.0 == SPI_SETWORKAREA.0 as usize => {
             with_edge(|e| e.shown = None);
@@ -1898,10 +1942,10 @@ fn paint(shown: &Shown, pointer: &Pointer<Hit>, native_border: bool, canvas: &mu
         ..Default::default()
     };
     if native_border {
-        canvas.clear(CARD);
+        canvas.clear(shown.colors.card);
     } else {
-        canvas.clear(BORDER);
-        canvas.fill_rect(inflate(all, -1), CARD);
+        canvas.clear(shown.colors.border);
+        canvas.fill_rect(inflate(all, -1), shown.colors.card);
     }
 
     if let Some(content) = &shown.content.rail {
@@ -1909,9 +1953,9 @@ fn paint(shown: &Shown, pointer: &Pointer<Hit>, native_border: bool, canvas: &mu
     }
     if let Card::Tab(_) = shown.card {
         let color = if pointer.hover == Some(Hit::Tab) {
-            blend(AMBER, 0xFFFFFF, 0.25)
+            blend(shown.colors.accent, shown.colors.lift, 0.25)
         } else {
-            AMBER
+            shown.colors.accent
         };
         let mark = RECT {
             bottom: all.bottom - shown.px(2),
@@ -1926,13 +1970,18 @@ fn paint(shown: &Shown, pointer: &Pointer<Hit>, native_border: bool, canvas: &mu
     let icon = crate::tray::render_icon_bgra(size as usize, None);
     canvas.draw_bgra(logo.left, logo.top, size, &icon);
     let title_color = if shown.card == Card::IdleWarning {
-        AMBER
+        shown.colors.accent
     } else {
-        TEXT
+        shown.colors.text
     };
     let content = &shown.content;
     canvas.wrapped_text(&content.title, layout.title, shown.fonts.title, title_color);
-    canvas.wrapped_text(&content.body, layout.body, shown.fonts.body, TEXT_DIM);
+    canvas.wrapped_text(
+        &content.body,
+        layout.body,
+        shown.fonts.body,
+        shown.colors.text_dim,
+    );
 
     let primary = content.options.first().map(|(answer, _)| *answer);
     for (hit, rect) in &layout.targets {
@@ -1944,11 +1993,11 @@ fn paint(shown: &Shown, pointer: &Pointer<Hit>, native_border: bool, canvas: &mu
                 let (fill, text) = if primary == Some(*answer) {
                     (AMBER, INK)
                 } else {
-                    (BUTTON, TEXT)
+                    (shown.colors.hover, shown.colors.text)
                 };
                 let fill = match (lit, pressed) {
                     (true, true) => blend(fill, 0x000000, 0.12),
-                    (true, false) => blend(fill, 0xFFFFFF, 0.12),
+                    (true, false) => blend(fill, shown.colors.lift, 0.12),
                     _ => fill,
                 };
                 canvas.fill_rounded(*rect, shown.px(7) as f32, fill);
@@ -1963,9 +2012,13 @@ fn paint(shown: &Shown, pointer: &Pointer<Hit>, native_border: bool, canvas: &mu
             }
             Hit::Corner(corner) => {
                 if lit {
-                    canvas.fill_rounded(*rect, shown.px(6) as f32, BUTTON);
+                    canvas.fill_rounded(*rect, shown.px(6) as f32, shown.colors.hover);
                 }
-                let color = if over { TEXT } else { TEXT_DIM };
+                let color = if over {
+                    shown.colors.text
+                } else {
+                    shown.colors.text_dim
+                };
                 paint_corner(canvas, *corner, *rect, shown.dpi, color);
             }
             Hit::Tab | Hit::Rail(_) => {}
