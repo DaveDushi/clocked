@@ -261,6 +261,7 @@ dependencies = [
 name = "clocked"
 version = "0.1.25"
 dependencies = [
+ "block2",
  "cc",
  "chrono",
  "directories",

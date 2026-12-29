@@ -36,6 +36,8 @@ mod engine;
 #[cfg(any(windows, target_os = "macos"))]
 mod edge;
 #[cfg(any(windows, target_os = "macos"))]
+mod flyout_model;
+#[cfg(any(windows, target_os = "macos"))]
 mod icon;
 #[cfg(any(windows, target_os = "macos"))]
 mod palette;

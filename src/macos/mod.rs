@@ -9,7 +9,9 @@
 mod drawing;
 mod hotkey;
 mod panel;
+mod popup;
 mod runloop;
+mod settings;
 
 use crate::{
     db,
@@ -139,7 +141,6 @@ impl AppState {
                 };
                 self.board.rail.hotkey = self.shortcut.is_some();
             }
-            runloop::show_projects(&view);
             self.board.rail.set_view(enabled.then_some(view.clone()));
             self.shown_projects = Some(view);
         }
@@ -332,6 +333,7 @@ impl AppState {
         self.apply_effects(effects);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_sync_token(&mut self, token: String) {
         self.core.config.bearer_token = token;
         if let Err(e) = self.core.config.save() {
@@ -342,6 +344,7 @@ impl AppState {
         self.start_sync(false);
     }
 
+    #[allow(dead_code)]
     pub(crate) fn set_start_at_login(&mut self, enable: bool) -> bool {
         let result = if enable {
             crate::autostart::enable()
@@ -354,6 +357,7 @@ impl AppState {
         crate::autostart::is_enabled()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn start_at_login_enabled(&self) -> bool {
         crate::autostart::is_enabled()
     }

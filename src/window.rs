@@ -29,12 +29,12 @@ use crate::desktop::{idle_warning_text, Effect};
 use crate::edge::actions::{Actions, Change, META_RAIL_PINNED, META_RAIL_POSITION};
 use crate::edge::{RailAction, RailPrefs};
 use crate::events::{map_power, map_session, Action};
-use crate::flyout::{FlyoutAction, FlyoutSnapshot};
+use crate::flyout_model::{FlyoutAction, FlyoutSnapshot};
 use crate::icon::TrayState;
 use crate::projects;
 use crate::tray::TrayIcons;
 use crate::ui::task_dialog;
-use crate::ui::theme::{parse_hex, Theme, AMBER};
+use crate::ui::theme::Theme;
 use crate::ui::window::{screen_reader_active, wide};
 
 const CLASS_NAME: PCWSTR = w!("ClockedHiddenWindow");
@@ -122,38 +122,7 @@ impl std::ops::DerefMut for AppState {
 
 impl AppState {
     fn flyout_snapshot(&self) -> FlyoutSnapshot {
-        let now = Utc::now();
-        let config = &self.core.config;
-        let state = TrayState::of(&self.core);
-        let subtitle = match state {
-            TrayState::Tracking => {
-                if let Some(started) = self.core.session_started_local() {
-                    format!("Tracking since {}", crate::clock::time(started))
-                } else {
-                    "Tracking".to_string()
-                }
-            }
-            TrayState::Paused => "Paused · Not logging time".to_string(),
-            TrayState::Idle
-                if config.within_working_hours(now.with_timezone(&Local)) == Some(false) =>
-            {
-                "Idle · Outside working hours".to_string()
-            }
-            TrayState::Idle => "Not tracking".to_string(),
-        };
-        FlyoutSnapshot {
-            state,
-            today_secs: crate::db::today_total_secs(&self.core.conn, now).unwrap_or(0),
-            target_hours: config.target_hours,
-            subtitle,
-            configured: config.is_configured(),
-            has_timesheet_url: !config.effective_worker_url().trim().is_empty(),
-            syncing: self.syncing,
-            project: projects::view(&self.core.conn)
-                .ok()
-                .and_then(|view| view.active)
-                .map(|p| (p.name, parse_hex(&p.color).unwrap_or(AMBER))),
-        }
+        FlyoutSnapshot::new(&self.core, self.syncing)
     }
 
     /// Show the current projects on the rail. Also picks up what the command line

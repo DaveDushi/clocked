@@ -237,7 +237,7 @@ impl DesktopState {
         self.paused
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     pub fn session_started_local(&self) -> Option<DateTime<Local>> {
         crate::db::open_session_start(&self.conn)
             .ok()
