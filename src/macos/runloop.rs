@@ -361,10 +361,22 @@ mod imp {
                             edge.tick(app);
                         }
                     });
-                    app.menu.take()
-                })
-                .flatten();
-                if let Some(action) = popup {
+                    app.menu.is_some()
+                });
+                if popup == Some(true) {
+                    // Let the edge timer return before AppKit enters menu tracking.
+                    unsafe {
+                        let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
+                            0., self, sel!(openPopup:), None, false,
+                        );
+                        NSRunLoop::currentRunLoop().addTimer_forMode(&timer, NSRunLoopCommonModes);
+                    }
+                }
+            }
+
+            #[unsafe(method(openPopup:))]
+            fn open_popup(&self, _: &NSTimer) {
+                if let Some(action) = super::with_state(|app| app.menu.take()).flatten() {
                     popup_menu(action);
                 }
             }

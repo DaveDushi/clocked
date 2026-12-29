@@ -17,7 +17,7 @@ use objc2_app_kit::*;
 use objc2_foundation::{
     MainThreadMarker, NSDate, NSObjectProtocol, NSPoint, NSRect, NSString, NSTimer,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
 enum Event {
@@ -69,11 +69,12 @@ define_class!(
     #[unsafe(super(NSPanel))]
     #[thread_kind = MainThreadOnly]
     #[name = "ClockedPanel"]
+    #[ivars = Cell<bool>]
     struct Panel;
     impl Panel {
         #[unsafe(method(canBecomeKeyWindow))]
         fn can_key(&self) -> bool {
-            true
+            self.ivars().get()
         }
         #[unsafe(method(canBecomeMainWindow))]
         fn can_main(&self) -> bool {
@@ -134,13 +135,31 @@ define_class!(
     }
 );
 
-type SceneCell = RefCell<Option<Scene>>;
+impl Target {
+    fn button(mtm: MainThreadMarker, hit: Hit, area: NSRect) -> Retained<Self> {
+        let button: Retained<Self> = unsafe {
+            let this = Self::alloc(mtm).set_ivars(hit);
+            msg_send![super(this),initWithFrame:area]
+        };
+        button.setTransparent(true);
+        button.setBordered(false);
+        button.setRefusesFirstResponder(true);
+        button.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
+        button
+    }
+}
+
+#[derive(Default)]
+struct SurfaceState {
+    scene: RefCell<Option<Scene>>,
+    dragging: Cell<bool>,
+}
 
 define_class!(
     #[unsafe(super(NSView))]
     #[thread_kind = MainThreadOnly]
     #[name = "ClockedEdgeView"]
-    #[ivars = SceneCell]
+    #[ivars = SurfaceState]
     struct Surface;
     unsafe impl NSObjectProtocol for Surface {}
     unsafe impl NSControlTextEditingDelegate for Surface {
@@ -167,7 +186,8 @@ define_class!(
     unsafe impl NSTextFieldDelegate for Surface {}
     impl Surface {
         #[unsafe(method(mouseEntered:))]
-        fn entered(&self, _: &NSEvent) {
+        fn entered(&self, event: &NSEvent) {
+            self.cursorUpdate(event);
             wake(0.);
         }
         #[unsafe(method(mouseExited:))]
@@ -176,15 +196,24 @@ define_class!(
         }
         #[unsafe(method(mouseMoved:))]
         fn moved(&self, event: &NSEvent) {
-            let p = self.convertPoint_fromView(event.locationInWindow(), None);
-            if let Some(scene) = self.ivars().borrow().as_ref() {
-                if scene.hit(p) == Some(Hit::Rail(R::Grip)) {
-                    NSCursor::openHandCursor().set();
-                } else if p.y < 40. {
-                    NSCursor::arrowCursor().set();
-                }
-            }
+            self.cursorUpdate(event);
             wake(0.);
+        }
+        #[unsafe(method(cursorUpdate:))]
+        fn update_cursor(&self, event: &NSEvent) {
+            let p = self.convertPoint_fromView(event.locationInWindow(), None);
+            if let Some(scene) = self.ivars().scene.borrow().as_ref() {
+                let cursor = if self.ivars().dragging.get() {
+                    NSCursor::closedHandCursor()
+                } else if scene.hit(p) == Some(Hit::Rail(R::Grip)) {
+                    NSCursor::openHandCursor()
+                } else if scene.field.is_some_and(|area| contains(area,p)) {
+                    NSCursor::IBeamCursor()
+                } else {
+                    NSCursor::arrowCursor()
+                };
+                cursor.set();
+            }
         }
         #[unsafe(method(isFlipped))]
         fn flipped(&self) -> bool {
@@ -192,7 +221,7 @@ define_class!(
         }
         #[unsafe(method(drawRect:))]
         fn draw(&self, _: NSRect) {
-            if let Some(scene) = self.ivars().borrow().as_ref() {
+            if let Some(scene) = self.ivars().scene.borrow().as_ref() {
                 scene.draw(self.bounds());
             }
         }
@@ -211,6 +240,102 @@ define_class!(
     }
 );
 
+fn new_panel(mtm: MainThreadMarker) -> (Retained<Panel>, Retained<Surface>) {
+    let frame = rect(0., 0., 38., 42.);
+    let panel: Retained<Panel> = unsafe {
+        let this = Panel::alloc(mtm).set_ivars(Cell::new(false));
+        msg_send![
+            super(this),
+            initWithContentRect: frame,
+            styleMask: NSWindowStyleMask::NonactivatingPanel,
+            backing: NSBackingStoreType::Buffered,
+            defer: false
+        ]
+    };
+    panel.setFloatingPanel(true);
+    panel.setAnimationBehavior(NSWindowAnimationBehavior::None);
+    panel.setBecomesKeyOnlyIfNeeded(true);
+    panel.setHidesOnDeactivate(false);
+    panel.setMovable(false);
+    panel.setOpaque(false);
+    panel.setBackgroundColor(Some(&NSColor::clearColor()));
+    panel.setHasShadow(true);
+    panel.setLevel(NSFloatingWindowLevel);
+    panel.setCollectionBehavior(
+        NSWindowCollectionBehavior::CanJoinAllSpaces
+            | NSWindowCollectionBehavior::FullScreenAuxiliary
+            | NSWindowCollectionBehavior::IgnoresCycle,
+    );
+    let surface: Retained<Surface> = unsafe {
+        let this = Surface::alloc(mtm).set_ivars(SurfaceState::default());
+        msg_send![super(this),initWithFrame:frame]
+    };
+    panel.setContentView(Some(&surface));
+    (panel, surface)
+}
+
+fn cards(board: &Board) -> (Option<Card>, Option<Card>) {
+    match board.current() {
+        tab @ Some(Card::Tab(_)) if board.rail.is_shown() => (Some(Card::Rail), tab),
+        main => (main, None),
+    }
+}
+
+fn beside(rail: NSRect, work: NSRect, size: objc2_foundation::NSSize) -> NSRect {
+    let x = work.max().x - size.width;
+    let above = rail.max().y + 6.;
+    let below = rail.min().y - size.height - 6.;
+    let (x, y) = if above + size.height <= work.max().y {
+        (x, above)
+    } else if below >= work.min().y {
+        (x, below)
+    } else {
+        (rail.min().x - size.width - 6., work.max().y - size.height)
+    };
+    rect(x, y, size.width, size.height)
+}
+
+struct Tucked {
+    panel: Retained<Panel>,
+    surface: Retained<Surface>,
+    dark: bool,
+}
+
+impl Tucked {
+    fn new(mtm: MainThreadMarker, card: Card, dark: bool) -> Self {
+        let (panel, surface) = new_panel(mtm);
+        let scene = Scene::new(card, &Content::default(), dark, None);
+        let (hit, area, label) = &scene.buttons[0];
+        let button = Target::button(mtm, *hit, *area);
+        button.setAccessibilityLabel(Some(&NSString::from_str(label)));
+        panel.setTitle(&NSString::from_str(label));
+        surface.addSubview(&button);
+        *surface.ivars().scene.borrow_mut() = Some(scene);
+        Self {
+            panel,
+            surface,
+            dark,
+        }
+    }
+
+    fn show(&mut self, rail: NSRect, work: NSRect, card: Card, dark: bool) {
+        if self.dark != dark {
+            self.dark = dark;
+            *self.surface.ivars().scene.borrow_mut() =
+                Some(Scene::new(card, &Content::default(), dark, None));
+            self.surface.setNeedsDisplay(true);
+        }
+        let size = self.surface.ivars().scene.borrow().as_ref().unwrap().size;
+        let frame = beside(rail, work, size);
+        if self.panel.frame() != frame {
+            self.panel.setFrame_display(frame, true);
+        }
+        if !self.panel.isVisible() {
+            self.panel.orderFrontRegardless();
+        }
+    }
+}
+
 struct Motion {
     from: NSRect,
     started: Instant,
@@ -220,6 +345,7 @@ struct Motion {
 pub struct Edge {
     panel: Retained<Panel>,
     surface: Retained<Surface>,
+    tucked: Option<Tucked>,
     field: Retained<NSTextField>,
     targets: Vec<Retained<Target>>,
     card: Option<Card>,
@@ -237,6 +363,7 @@ pub struct Edge {
     dwell: Option<Instant>,
     keyboard: Option<Instant>,
     editing: Option<bool>,
+    had_key: bool,
     query: String,
 }
 
@@ -246,38 +373,12 @@ fn delay(ms: u32) -> Duration {
 
 impl Edge {
     pub fn new(mtm: MainThreadMarker, anchor: Option<NSPoint>) -> Self {
-        let frame = rect(0., 0., 38., 42.);
-        let panel: Retained<Panel> = unsafe {
-            let this = Panel::alloc(mtm).set_ivars(());
-            msg_send![
-                super(this),
-                initWithContentRect: frame,
-                styleMask: NSWindowStyleMask::NonactivatingPanel,
-                backing: NSBackingStoreType::Buffered,
-                defer: false
-            ]
-        };
-        panel.setFloatingPanel(true);
-        panel.setBecomesKeyOnlyIfNeeded(true);
-        panel.setHidesOnDeactivate(false);
-        panel.setMovable(false);
-        panel.setOpaque(false);
-        panel.setBackgroundColor(Some(&NSColor::clearColor()));
-        panel.setHasShadow(true);
-        panel.setLevel(NSFloatingWindowLevel);
-        panel.setCollectionBehavior(
-            NSWindowCollectionBehavior::CanJoinAllSpaces
-                | NSWindowCollectionBehavior::FullScreenAuxiliary
-                | NSWindowCollectionBehavior::IgnoresCycle,
-        );
-        let surface: Retained<Surface> = unsafe {
-            let this = Surface::alloc(mtm).set_ivars(RefCell::default());
-            msg_send![super(this),initWithFrame:frame]
-        };
-        panel.setContentView(Some(&surface));
+        let (panel, surface) = new_panel(mtm);
+        // AppKit excludes CursorUpdate from ActiveAlways. Forward movement instead.
         let options = NSTrackingAreaOptions::ActiveAlways
             | NSTrackingAreaOptions::InVisibleRect
             | NSTrackingAreaOptions::MouseEnteredAndExited
+            | NSTrackingAreaOptions::EnabledDuringMouseDrag
             | NSTrackingAreaOptions::MouseMoved;
         let tracking = unsafe {
             NSTrackingArea::initWithRect_options_owner_userInfo(
@@ -306,6 +407,7 @@ impl Edge {
             panel,
             surface,
             field,
+            tucked: None,
             anchor,
             targets: vec![],
             card: None,
@@ -322,11 +424,19 @@ impl Edge {
             dwell: None,
             keyboard: None,
             editing: None,
+            had_key: false,
             query: String::new(),
         }
     }
 
     fn pointer(&self, at: NSPoint) -> (bool, Option<Hit>) {
+        if self
+            .tucked
+            .as_ref()
+            .is_some_and(|tab| contains(tab.panel.frame(), at))
+        {
+            return (false, Some(Hit::Tab));
+        }
         if self.card.is_none() || !contains(self.panel.frame(), at) {
             return (false, None);
         }
@@ -336,6 +446,7 @@ impl Edge {
         let hit = self
             .surface
             .ivars()
+            .scene
             .borrow()
             .as_ref()
             .and_then(|s| s.hit(pt));
@@ -351,7 +462,7 @@ impl Edge {
     }
 
     fn position(&mut self, card: Card, open: bool) -> Option<NSRect> {
-        let size = self.surface.ivars().borrow().as_ref()?.size;
+        let size = self.surface.ivars().scene.borrow().as_ref()?.size;
         let anchor = self.anchor.filter(|_| card == Card::Rail);
         let work = self.screen(anchor)?;
         let middle = anchor.map_or(work.mid().y, |a| a.y);
@@ -383,41 +494,48 @@ impl Edge {
         self.panel.setTitle(&NSString::from_str(&scene.title));
         self.surface
             .setAccessibilityLabel(Some(&NSString::from_str(&scene.title)));
-        for (i, (hit, r, label)) in scene.buttons.iter().enumerate() {
-            if self.targets.get(i).is_some_and(|t| t.ivars() != hit) {
-                for target in self.targets.drain(i..) {
-                    target.removeFromSuperview();
+        // Keep a held button attached when the start field becomes a label.
+        self.targets.retain(|b| {
+            let keep = scene.buttons.iter().any(|(hit, ..)| hit == b.ivars());
+            if !keep {
+                b.removeFromSuperview();
+            }
+            keep
+        });
+        let mut above: Option<Retained<Target>> = None;
+        for (hit, area, label) in scene.buttons.iter().rev() {
+            let button = match self.targets.iter().find(|b| b.ivars() == hit) {
+                Some(b) => b.clone(),
+                None => {
+                    let b = Target::button(self.panel.mtm(), *hit, *area);
+                    self.surface.addSubview_positioned_relativeTo(
+                        &b,
+                        NSWindowOrderingMode::Below,
+                        Some(match &above {
+                            Some(previous) => previous,
+                            None => &self.field,
+                        }),
+                    );
+                    self.targets.push(b.clone());
+                    b
                 }
-            }
-            if i == self.targets.len() {
-                let button: Retained<Target> = unsafe {
-                    let this = Target::alloc(self.panel.mtm()).set_ivars(*hit);
-                    msg_send![super(this),initWithFrame:*r]
-                };
-                button.setTransparent(true);
-                button.setBordered(false);
-                button.setRefusesFirstResponder(true);
-                self.surface.addSubview_positioned_relativeTo(
-                    &button,
-                    NSWindowOrderingMode::Below,
-                    Some(&self.field),
-                );
-                self.targets.push(button);
-            }
-            let b = &self.targets[i];
-            b.setFrame(*r);
-            b.setAccessibilityLabel(Some(&NSString::from_str(label)));
-            b.setAccessibilityRole(Some(unsafe { NSAccessibilityButtonRole }));
-        }
-        for target in self.targets.drain(scene.buttons.len()..) {
-            target.removeFromSuperview();
+            };
+            button.setFrame(*area);
+            button.setAccessibilityLabel(Some(&NSString::from_str(label)));
+            above = Some(button);
         }
         self.panel.invalidateCursorRectsForView(&self.surface);
     }
 
     fn edit(&mut self, board: &mut Board) {
         let rail = &mut board.rail;
-        let frame = self.surface.ivars().borrow().as_ref().and_then(|s| s.field);
+        let frame = self
+            .surface
+            .ivars()
+            .scene
+            .borrow()
+            .as_ref()
+            .and_then(|s| s.field);
         if let Some(frame) = frame.filter(|_| rail.typing && self.card == Some(Card::Rail)) {
             self.field.setFrame(frame);
             let start = rail.typing_start;
@@ -448,16 +566,23 @@ impl Edge {
             self.field
                 .setPlaceholderString(Some(&NSString::from_str(label)));
             self.field.setHidden(false);
+            self.panel.ivars().set(true);
             self.panel.makeKeyWindow();
+            self.had_key = self.panel.isKeyWindow();
             self.panel.makeFirstResponder(Some(&self.field));
             unsafe {
                 self.field.selectText(None);
             }
         } else if self.editing.take().is_some() {
+            self.panel.ivars().set(false);
+            self.had_key = false;
             self.panel.makeFirstResponder(None);
             self.field.setHidden(true);
             if self.panel.isKeyWindow() {
-                self.panel.resignKeyWindow();
+                self.panel.orderOut(None);
+                if self.card.is_some() {
+                    self.panel.orderFrontRegardless();
+                }
             }
             rail.stop_typing();
             if rail.prefs.hidden && self.card != Some(Card::Rail) {
@@ -468,7 +593,13 @@ impl Edge {
 
     fn show(&mut self, app: &mut AppState, now: Instant, hover: Option<Hit>) {
         let board = &mut app.board;
-        let Some(card) = board.current() else {
+        let (main, tab) = cards(board);
+        if tab.is_none() {
+            if let Some(old) = self.tucked.take() {
+                old.panel.orderOut(None);
+            }
+        }
+        let Some(card) = main else {
             if self.card.take().is_some() {
                 self.panel.orderOut(None);
                 self.edit(board);
@@ -524,7 +655,7 @@ impl Edge {
                 .setTextColor(Some(&color(crate::palette::Palette::new(dark).text)));
             self.hover = hover;
             self.content = content;
-            *self.surface.ivars().borrow_mut() = Some(scene);
+            *self.surface.ivars().scene.borrow_mut() = Some(scene);
             self.surface.setNeedsDisplay(true);
             let duration = if changed {
                 edge::SLIDE_TIME
@@ -538,10 +669,8 @@ impl Edge {
             if changed {
                 self.changed = now;
                 self.dwell = None;
-                self.repeat = None;
-                self.drag = None;
             }
-            let new_size = self.surface.ivars().borrow().as_ref().unwrap().size;
+            let new_size = self.surface.ivars().scene.borrow().as_ref().unwrap().size;
             if changed || (old.size != new_size && self.motion.is_none()) {
                 self.motion = (!NSWorkspace::sharedWorkspace()
                     .accessibilityDisplayShouldReduceMotion()
@@ -589,6 +718,14 @@ impl Edge {
         }
         if changed {
             self.panel.orderFrontRegardless();
+        }
+        if let Some(card) = tab {
+            let Some(work) = self.screen(self.anchor) else {
+                return;
+            };
+            self.tucked
+                .get_or_insert_with(|| Tucked::new(self.panel.mtm(), card, dark))
+                .show(target, work, card, dark);
         }
         self.edit(board);
     }
@@ -681,7 +818,7 @@ impl Edge {
                 if hidden {
                     app.board.rail.expand();
                 }
-                if app.board.current() == Some(Card::Rail) {
+                if cards(&app.board).0 == Some(Card::Rail) {
                     self.perform(app, Hit::Rail(R::Input));
                 } else if hidden {
                     app.board.rail.collapse();
@@ -690,15 +827,16 @@ impl Edge {
             Event::Key(key) => self.key(app, key),
             Event::Press(hit) => self.perform(app, hit),
             Event::Down(at) => {
-                if self.motion.is_some()
-                    || self.card != Some(Card::Rail)
-                        && now.duration_since(self.changed) < edge::CLICK_GUARD
-                {
-                    return;
-                }
                 let Some(hit) = self.pointer(at).1 else {
                     return;
                 };
+                if !(hit == Hit::Tab && self.tucked.is_some())
+                    && (self.motion.is_some()
+                        || self.card != Some(Card::Rail)
+                            && now.duration_since(self.changed) < edge::CLICK_GUARD)
+                {
+                    return;
+                }
                 self.press = Some((hit, at));
                 if matches!(hit, Hit::Rail(R::StartEarlier | R::StartLater)) {
                     self.finish(app, true);
@@ -729,27 +867,10 @@ impl Edge {
                     work.max().x - 1.,
                     top - frame.size.height / 2.,
                 ));
+                self.surface.ivars().dragging.set(true);
                 NSCursor::closedHandCursor().set();
             }
-            Event::Up(at) => {
-                let press = self.press.take();
-                if self.drag.take().is_some() {
-                    if self.pointer(at).1 == Some(Hit::Rail(R::Grip)) {
-                        NSCursor::openHandCursor().set();
-                    } else {
-                        NSCursor::arrowCursor().set();
-                    }
-                    if let Some(a) = self.anchor {
-                        app.rail_action(RailAction::Moved(a.x as i32, a.y as i32));
-                    }
-                } else if self.repeat.take().is_some() {
-                    self.finish(app, false);
-                } else if let Some((hit, _)) = press {
-                    if self.pointer(at).1 == Some(hit) {
-                        self.perform(app, hit);
-                    }
-                }
-            }
+            Event::Up(at) => self.release(app, Some(at)),
             Event::Scroll(rows)
                 if self.card == Some(Card::Rail) && !app.board.rail.typing_start =>
             {
@@ -757,6 +878,28 @@ impl Edge {
             }
             Event::Menu if self.card == Some(Card::Rail) => app.rail_action(RailAction::Menu),
             _ => {}
+        }
+    }
+
+    fn release(&mut self, app: &mut AppState, at: Option<NSPoint>) {
+        let press = self.press.take();
+        if self.drag.take().is_some() {
+            self.surface.ivars().dragging.set(false);
+            if self.pointer(at.unwrap_or_else(NSEvent::mouseLocation)).1 == Some(Hit::Rail(R::Grip))
+            {
+                NSCursor::openHandCursor().set();
+            } else {
+                NSCursor::arrowCursor().set();
+            }
+            if let Some(a) = self.anchor {
+                app.rail_action(RailAction::Moved(a.x as i32, a.y as i32));
+            }
+        } else if self.repeat.take().is_some() {
+            self.finish(app, false);
+        } else if let (Some((hit, _)), Some(at)) = (press, at) {
+            if self.pointer(at).1 == Some(hit) {
+                self.perform(app, hit);
+            }
         }
     }
 
@@ -779,8 +922,17 @@ impl Edge {
         for event in EVENTS.take() {
             self.event(app, event, now);
         }
-        if self.editing.is_some() && app.board.rail.typing && !self.panel.isKeyWindow() {
-            self.finish(app, true);
+        if (self.press.is_some() || self.drag.is_some() || self.repeat.is_some())
+            && (NSEvent::pressedMouseButtons() & 1 == 0 || self.card != cards(&app.board).0)
+        {
+            self.release(app, None);
+        }
+        if self.editing.is_some() && app.board.rail.typing {
+            if self.panel.isKeyWindow() {
+                self.had_key = true;
+            } else if self.had_key {
+                self.finish(app, true);
+            }
         }
         let (inside, hover) = self.pointer(NSEvent::mouseLocation());
         if !inside {
@@ -831,6 +983,59 @@ impl Edge {
             wake(1. / 60.);
         } else if self.dwell.is_some() || self.repeat.is_some() || self.editing.is_some() {
             wake(0.025);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::{Prompt, PromptKind};
+    use objc2_foundation::NSSize;
+
+    #[test]
+    fn tucked_question_coexists_with_a_visible_or_shortcut_opened_rail() {
+        let mut board = Board::default();
+        board.set_prompt(Some(Prompt {
+            id: 4,
+            kind: PromptKind::AfterHours {
+                asked_at: chrono::Utc::now(),
+                away: None,
+            },
+        }));
+        board.tucked = true;
+        let tab = Some(Card::Tab(4));
+        assert_eq!(cards(&board), (tab, None));
+        board.rail.set_view(Some(crate::projects::View {
+            enabled: true,
+            ..Default::default()
+        }));
+        assert_eq!(cards(&board), (Some(Card::Rail), tab));
+        board.rail.prefs.hidden = true;
+        assert_eq!(cards(&board), (tab, None));
+        board.rail.expand();
+        assert_eq!(cards(&board), (Some(Card::Rail), tab));
+        board.tucked = false;
+        assert_eq!(cards(&board), (Some(Card::Prompt(4)), None));
+    }
+
+    #[test]
+    fn question_tab_clears_the_rail_at_both_screen_edges() {
+        let work = rect(-1200., 40., 1200., 720.);
+        let size = NSSize::new(32., 52.);
+        for rail in [
+            rect(-38., 40., 38., 90.),
+            rect(-284., 460., 284., 300.),
+            rect(-284., 40., 284., 720.),
+        ] {
+            let tab = beside(rail, work, size);
+            assert!(tab.min().y >= work.min().y && tab.max().y <= work.max().y);
+            assert!(tab.min().x >= work.min().x && tab.max().x <= work.max().x);
+            assert!(
+                tab.max().x < rail.min().x
+                    || tab.max().y < rail.min().y
+                    || tab.min().y > rail.max().y
+            );
         }
     }
 }
