@@ -22,7 +22,6 @@ use objc2_foundation::{MainThreadMarker, NSPoint, NSRect, NSString};
 use std::{
     cell::{Cell, RefCell},
     ptr::NonNull,
-    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -103,7 +102,11 @@ pub(super) fn toggle(button: &NSStatusBarButton) {
     let frame = position(icon, work);
     let panel = floating_panel(button.mtm(), frame, true);
     panel.setTitle(&NSString::from_str("clocked"));
-    let Some(mut popup) = runloop::with_state(|app| Popup::new(&panel, button, icon, app)) else {
+    let Some(mut popup) = runloop::with_state(|app| {
+        crate::projects::request_refresh();
+        app.start_sync(false);
+        Popup::new(&panel, button, icon, app)
+    }) else {
         return;
     };
     panel.orderFrontRegardless();
@@ -154,6 +157,14 @@ fn local_event(e: &NSEvent) -> bool {
         outside(NSEvent::mouseLocation());
     }
     false
+}
+
+pub(super) fn refresh(app: &AppState) {
+    OPEN.with_borrow_mut(|slot| {
+        if let Some(p) = slot {
+            p.update(app);
+        }
+    });
 }
 
 pub(super) fn tick(app: &AppState) {
@@ -276,7 +287,7 @@ impl Popup {
     }
 
     fn update(&mut self, app: &AppState) {
-        let snapshot = Snapshot::new(&app.core, app.syncing.load(Ordering::Acquire));
+        let snapshot = Snapshot::new(&app.core, app.sync.running);
         let dark = dark_mode(&self.panel, &app.theme);
         self.updated = Instant::now();
         if self

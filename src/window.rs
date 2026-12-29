@@ -56,6 +56,7 @@ const WM_FLYOUT_ACTION: u32 = WM_APP + 9;
 /// WPARAM: `Box<RailAction>`.
 const WM_RAIL_ACTION: u32 = WM_APP + 10;
 const WM_TEAM_SWITCHED: u32 = WM_APP + 11;
+const WM_LIVE: u32 = WM_APP + 12;
 
 /// Ctrl+Alt+P: pick a project from the keyboard.
 const HOTKEY_PROJECTS: i32 = 1;
@@ -94,9 +95,7 @@ struct AppState {
     nid: NOTIFYICONDATAW,
     icons: TrayIcons,
     taskbar_created: u32,
-    syncing: bool,
-    /// Something changed during a sync, which may have missed it.
-    sync_again: bool,
+    sync: crate::sync::Queue,
     projects_in_use: bool,
     /// What the rail's strip can still correct or undo.
     actions: Actions,
@@ -123,7 +122,7 @@ impl std::ops::DerefMut for AppState {
 
 impl AppState {
     fn flyout_snapshot(&self) -> FlyoutSnapshot {
-        FlyoutSnapshot::new(&self.core, self.syncing)
+        FlyoutSnapshot::new(&self.core, self.sync.running)
     }
 
     /// Show the current projects on the rail. Also picks up what the command line
@@ -317,21 +316,21 @@ impl AppState {
             }
             return;
         }
-        if self.syncing {
+        if !self.sync.begin() {
             if manual {
                 self.notify("clocked", "Sync already in progress…");
             }
-            self.sync_again = true;
             return;
         }
-        self.syncing = true;
         crate::flyout::update_if_visible(self.flyout_snapshot());
-        crate::sync::spawn(
-            self.hwnd.0 as isize,
-            WM_SYNC_DONE,
-            self.core.config.clone(),
-            manual,
-        );
+        let hwnd = self.hwnd.0 as isize;
+        crate::sync::spawn(self.core.config.clone(), manual, move |result| unsafe {
+            let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+            let ptr = Box::into_raw(Box::new(result));
+            if PostMessageW(Some(hwnd), WM_SYNC_DONE, WPARAM(ptr as usize), LPARAM(0)).is_err() {
+                drop(Box::from_raw(ptr));
+            }
+        });
     }
 
     fn clock_out_blocking(&mut self, reason: &str) {
@@ -653,7 +652,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
     match msg {
         WM_POWERBROADCAST => {
             let effects = match map_power(wparam.0 as u32) {
-                Action::ClockIn(r) => (*ptr).core.open_event(r),
+                Action::ClockIn(r) => (*ptr).core.wake(r),
                 Action::Close("suspend") => (*ptr).core.prepare_for_suspend(),
                 Action::Close(r) => (*ptr).core.close_event(r),
                 Action::Ignore => Vec::new(),
@@ -663,7 +662,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_WTSSESSION_CHANGE => {
             let effects = match map_session(wparam.0 as u32) {
-                Action::ClockIn(r) => (*ptr).core.open_event(r),
+                Action::ClockIn(r) => (*ptr).core.wake(r),
                 Action::Close(r) => (*ptr).core.close_event(r),
                 Action::Ignore => Vec::new(),
             };
@@ -761,7 +760,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                     (*ptr).refresh_projects();
                 }
-                TIMER_SYNC => (*ptr).do_sync(),
+                TIMER_SYNC => {
+                    crate::sync::periodic_refresh();
+                    (*ptr).do_sync();
+                }
                 TIMER_UPDATE_CHECK => (*ptr).check_for_updates(false),
                 _ => {}
             }
@@ -769,12 +771,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_TRAY => {
             match (lparam.0 as u32) & 0xFFFF {
-                WM_LBUTTONUP => crate::flyout::toggle(
-                    hwnd,
-                    WM_FLYOUT_ACTION,
-                    crate::tray::icon_rect(hwnd),
-                    (*ptr).flyout_snapshot(),
-                ),
+                WM_LBUTTONUP => {
+                    if crate::flyout::toggle(
+                        hwnd,
+                        WM_FLYOUT_ACTION,
+                        crate::tray::icon_rect(hwnd),
+                        (*ptr).flyout_snapshot(),
+                    ) {
+                        projects::request_refresh();
+                        (*ptr).do_sync();
+                    }
+                }
                 WM_MBUTTONUP => {
                     let effects = (*ptr).core.toggle_pause();
                     apply_effects(ptr, effects);
@@ -823,9 +830,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
+        WM_LIVE => {
+            (*ptr).do_sync();
+            LRESULT(0)
+        }
         WM_SYNC_DONE => {
             let app = &mut *ptr;
-            app.syncing = false;
+            let again = app.sync.finish();
             let raw = wparam.0 as *mut crate::sync::SyncResult;
             if !raw.is_null() {
                 let result = *Box::from_raw(raw);
@@ -833,7 +844,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     app.notify("clocked", &result.notify_body());
                 }
             }
-            if std::mem::take(&mut app.sync_again) {
+            if again {
                 app.do_sync();
             }
             app.update_tooltip();
@@ -916,8 +927,7 @@ pub fn run() -> windows::core::Result<()> {
             nid,
             icons,
             taskbar_created,
-            syncing: false,
-            sync_again: false,
+            sync: Default::default(),
             projects_in_use: false,
             actions: Actions::default(),
             edge: crate::edge::create(hwnd, WM_PROMPT_ANSWER, WM_RAIL_ACTION),
@@ -936,6 +946,11 @@ pub fn run() -> windows::core::Result<()> {
         crate::edge::restore_rail(position, pinned, (*ptr).rail_prefs());
 
         // Apply the initial tracking state before adding the icon to the tray.
+        let address = hwnd.0 as isize;
+        crate::live::start(&(*ptr).core.config, move || {
+            let hwnd = HWND(address as *mut core::ffi::c_void);
+            let _ = PostMessageW(Some(hwnd), WM_LIVE, WPARAM(0), LPARAM(0));
+        });
         let effects = (*ptr).core.startup(true);
         apply_effects(ptr, effects);
 

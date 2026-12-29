@@ -113,7 +113,7 @@ impl Form {
 
     fn account(&self, app: &AppState, initial: bool) {
         let c = &app.core.config;
-        self.connected.set(c.is_configured());
+        self.connected.set(crate::live::signed_in(c));
         self.server
             .setStringValue(&NSString::from_str(c.effective_worker_url()));
         self.token.setStringValue(&NSString::new());
@@ -146,6 +146,10 @@ impl Form {
     }
 
     fn show_identity(&self, app: &AppState) {
+        if !self.connected.get() {
+            self.identity.setStringValue(&NSString::new());
+            return;
+        }
         let info = account::cached(&app.core.conn, &app.core.config).unwrap_or_default();
         let identity = [info.display_primary(), info.display_secondary()]
             .into_iter()
@@ -397,13 +401,19 @@ impl Window {
 
 pub(super) fn refresh_account(signed_in: Option<bool>) {
     let refreshed = IDENTITY_READY.swap(false, Ordering::Acquire);
-    if !refreshed && signed_in.is_none() {
-        return;
-    }
     let Some(w) = WINDOW.with_borrow(Clone::clone) else {
         return;
     };
     let f = w.ivars();
+    let connected = with_state(|app| crate::live::signed_in(&app.core.config));
+    if signed_in != Some(true) && connected.is_some_and(|now| now != f.connected.get()) {
+        f.connected.set(!f.connected.get());
+        with_state(|app| f.show_identity(app));
+        w.layout_page(None);
+    }
+    if !refreshed && signed_in.is_none() {
+        return;
+    }
     if signed_in.is_some() {
         f.signing_in.set(false);
     }

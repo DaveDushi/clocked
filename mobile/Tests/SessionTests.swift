@@ -2,7 +2,7 @@ import Foundation
 
 @main
 struct SessionTests {
-    static func main() throws {
+    static func main() async throws {
         let response = """
         {"sessions":[
           {"id":"old","startMs":1000,"endMs":2500,"needsReview":false},
@@ -33,5 +33,7 @@ struct SessionTests {
         print("Phone session tests passed")
         try ProjectTests.run()
         try HoursTests.run()
+        try await LiveTests.run()
+        try await SyncTests.run()
     }
 }

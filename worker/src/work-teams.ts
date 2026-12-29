@@ -2,6 +2,7 @@
 import { unionMinutes } from "./session-intervals.js";
 import { wallToUtc } from "./time.js";
 import type { Env } from "./types";
+import { silent, type Announce } from "./live.js";
 
 export async function workState(env: Env, userId: string) {
   const teams = (await env.DB.prepare(
@@ -15,7 +16,8 @@ function error(message: string, status = 400) {
   return Response.json({error:message},{status});
 }
 
-export async function handleWork(req: Request, env: Env, userId: string, desktop = false) {
+export async function handleWork(req: Request, env: Env, userId: string, desktop = false, announce: Announce = silent) {
+  const changed = () => announce([userId],["projects","sessions","policy"],{urgent:true});
   const {teams,active,changes} = await workState(env,userId);
   if (req.method === "GET") return Response.json({teams,active});
   if (req.method !== "POST" || !req.headers.get("content-type")?.includes("application/json")) return error("Expected JSON");
@@ -29,7 +31,10 @@ export async function handleWork(req: Request, env: Env, userId: string, desktop
     if (body.expected !== undefined && body.expected !== active) {
       return error("The active team changed on another device. Refresh and try again.",409);
     }
-    if (body.to !== active) await save.bind(userId,now,to).run();
+    if (body.to !== active) {
+      await save.bind(userId,now,to).run();
+      changed();
+    }
     return Response.json({active:body.to});
   }
   if (desktop || !["preview","apply"].includes(String(body.action))) return error("Unknown action");
@@ -76,5 +81,6 @@ export async function handleWork(req: Request, env: Env, userId: string, desktop
     writes.push(env.DB.prepare("UPDATE former_worker SET left_ms=? WHERE user_id=? AND org=?").bind(at,userId,source.id));
   }
   await env.DB.batch(writes);
+  changed();
   return Response.json({ok:true,minutes});
 }

@@ -102,12 +102,10 @@ pub fn fetch_and_cache(cfg: &Config) -> Option<AccountInfo> {
 
 pub fn fetch_with_conn(client: &Client, conn: &Connection, cfg: &Config) -> Option<AccountInfo> {
     let endpoint = cfg.effective_worker_url().trim_end_matches('/');
-    let response = client
+    let request = client
         .get(format!("{endpoint}/desktop/me"))
-        .timeout(Duration::from_secs(5))
-        .bearer_auth(&cfg.bearer_token)
-        .send()
-        .ok()?;
+        .timeout(Duration::from_secs(5));
+    let response = crate::live::send(cfg, request).ok()?;
     match response.status().as_u16() {
         401 | 403 => {
             save(conn, cfg, &AccountInfo::default());

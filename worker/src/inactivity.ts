@@ -1,4 +1,5 @@
 import type { Env } from "./types";
+import { silent, type Announce } from "./live.js";
 import { getActiveMembership, isManagerOf } from "./memberships.js";
 
 export type InactivityPolicy = { timeout_secs: number; warning_secs: number };
@@ -27,7 +28,7 @@ export async function effectiveInactivity(env: Env, userId: string): Promise<Ina
   return policy ? { timeout_secs: policy.timeout_secs, warning_secs: policy.warning_secs } : null;
 }
 
-export async function handleManagerInactivity(req: Request, env: Env, actorId: string): Promise<Response> {
+export async function handleManagerInactivity(req: Request, env: Env, actorId: string, announce: Announce = silent): Promise<Response> {
   const orgId = new URL(req.url).searchParams.get("organizationId") ?? "";
   if (!(await isManagerOf(env, actorId, orgId))) {
     return Response.json({ error: "forbidden" }, { status: 403 });
@@ -51,6 +52,7 @@ export async function handleManagerInactivity(req: Request, env: Env, actorId: s
         ON CONFLICT(organizationId) DO UPDATE SET timeout_secs = excluded.timeout_secs, warning_secs = excluded.warning_secs`)
         .bind(orgId, policy.timeout_secs, policy.warning_secs).run();
     }
+    announce({ team: orgId }, ["policy"]);
   }
   return Response.json({ policy: await teamPolicy(env, orgId) });
 }

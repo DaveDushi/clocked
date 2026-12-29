@@ -171,6 +171,14 @@ again.
 
 Local-only mode works with no config — it just won't sync or email.
 
+While signed in, Clocked listens for changes to projects and tracking settings.
+It checks projects every 15 minutes while connected and every minute if the live
+connection is unavailable. The live socket connects directly. On networks that
+require a system proxy, Clocked uses the one-minute HTTP check.
+
+Picking the highlighted project confirms it as your
+latest choice, even if another device switched projects while you were offline.
+
 ### Enable syncing
 
 Click the tray icon and choose **Sign in** (**Sign in…** on Linux).
@@ -249,6 +257,7 @@ npm run deploy
 The production Worker and D1 database are in **Edusi@easytomanage.com's Account**.
 The site is <https://clocked.easytomanage.com>. Deploy from `worker` with
 `npm run deploy`; the root `deploy.ps1` publishes desktop releases separately.
+Apply new D1 migrations with `npm run migrate:remote` before you deploy.
 
 To finish outbound email setup, onboard **clocked.easytomanage.com** under
 **Compute > Email Service > Email Sending** in edusi. The configured sender is
@@ -373,6 +382,34 @@ provisioning, and an existing individual account joining a team against an
 isolated local Worker and D1 database. Add `-- --serve` to inspect the fixture.
 It has no email credentials and does not send external email.
 
+### Live sync
+
+Changes made on one device or in the dashboard reach the account's other
+connected devices in about a second. Each app keeps one WebSocket open to the
+Worker, which holds an account's connections in a `LiveAccount` Durable Object.
+The Worker only says what changed. Devices then fetch it from the usual
+endpoints, so older app versions keep working and nothing depends on the
+connection.
+
+To roll it out, apply `0034_live_activity.sql` first, then deploy the Worker. The
+new code reads that table for every change it announces. The deploy creates the
+Durable Object class, so `wrangler rollback` cannot go back past it.
+
+iPhone Lock Screen updates also need an APNs key from the Apple Developer
+account. Create a key with **Apple Push Notifications service** enabled for both
+sandbox and production, then set:
+
+```sh
+npx wrangler secret put APNS_KEY       # the contents of the .p8 file
+npx wrangler secret put APNS_KEY_ID    # the key's 10-character ID
+npx wrangler secret put APNS_TEAM_ID   # the 10-character team ID
+```
+
+Until all three are set, Lock Screen updates are skipped and everything else works.
+
+Run `npm run verify:live` in `worker` to test live sync with real WebSocket
+clients against a temporary local Worker and database. It does not contact Apple.
+
 ### Manager-assigned working hours
 
 In the dashboard, open **Team > Working hours**. Choose **Team default**, set
@@ -387,11 +424,11 @@ starts: Friday 22:00 to 06:00 includes Saturday morning. These settings control
 the after-hours prompt; tracking does not stop automatically at shift end.
 
 Updated desktop apps fetch assignments on their first sync and refresh them every
-15 minutes. Use **Sync now** to fetch a change immediately. The next tracking
-decision or heartbeat applies it without a restart. Offline computers retain
-their last assignment. Personal config.toml hours remain intact and apply again
-after an assignment ends. If a person belongs to multiple teams, their earliest
-membership supplies working hours.
+15 minutes and when the server reports a change. Use **Sync now** to fetch a
+change immediately. The next tracking decision or heartbeat applies it without
+a restart. Offline computers retain their last assignment. Personal config.toml
+hours remain intact and apply again after an assignment ends. If a person belongs
+to multiple teams, their earliest membership supplies working hours.
 
 To roll out this feature, apply D1 migration `0019_working_hours.sql`, deploy the
 Worker, and distribute the updated desktop app. Existing desktop versions keep
@@ -428,6 +465,8 @@ against the `clocked` D1 database can run them.
 | GET    | `/api/hours?period=YYYY-MM` | Cookie  | this account's per-day hours (dashboard)         |
 | POST   | `/sessions`                 | Bearer  | ingest synced sessions for the token's account (upsert by id) |
 | POST   | `/activity`                 | Bearer  | app totals from older desktop versions |
+| GET    | `/desktop/live`, `/mobile/live` | Bearer | WebSocket that reports changes (see Live sync) |
+| POST, DELETE | `/mobile/activity`    | Bearer  | register or remove a Lock Screen activity's push token |
 | GET    | `/preview?period=YYYY-MM`   | Cookie  | this account's report body (no email)            |
 | POST   | `/send-test?period=YYYY-MM` | Cookie  | build **and email** this account's report now (bypasses gate) |
 

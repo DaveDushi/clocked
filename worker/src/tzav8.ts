@@ -2,6 +2,7 @@ import { dutyEnabled } from "./worker-permissions.js";
 import { getPrimaryMembership } from "./memberships.js";
 import { ownDocuments } from "./tzav8-documents.js";
 import type { Env } from "./types";
+import { silent, type Announce } from "./live.js";
 import { effectiveWorkingHours } from "./working-hours.js";
 
 export type DutyRange = { start: string; end: string; weekdays: string };
@@ -38,7 +39,7 @@ async function dutyWeekdays(env: Env, userId: string) {
   return schedule?.mode === "scheduled" ? schedule.days.join("") : "12345";
 }
 
-export async function handleDuty(req: Request, env: Env, userId: string) {
+export async function handleDuty(req: Request, env: Env, userId: string, announce: Announce = silent) {
   if (!await dutyEnabled(env, userId)) return Response.json({ error: "Tzav 8 is disabled." }, { status: 403 });
   if (req.method === "GET") {
     const ranges = await dutyDetails(env, userId);
@@ -51,14 +52,16 @@ export async function handleDuty(req: Request, env: Env, userId: string) {
   if (!validDate(start) || !validDate(end) || end < start) {
     return Response.json({ error: "Choose valid dates with the end on or after the start." }, { status: 400 });
   }
+  let result: D1Result;
   const membershipId = (await getPrimaryMembership(env, userId))?.id ?? null;
   if (req.method === "DELETE") {
-    await env.DB.prepare("DELETE FROM tzav8 WHERE user_id = ? AND start = ? AND end = ? AND membership_id IS ?").bind(userId, start, end, membershipId).run();
+    result = await env.DB.prepare("DELETE FROM tzav8 WHERE user_id = ? AND start = ? AND end = ? AND membership_id IS ?").bind(userId, start, end, membershipId).run();
   } else {
     // Preserve the workweek even if the employee's schedule changes later.
     const weekdays = await dutyWeekdays(env, userId);
-    await env.DB.prepare("INSERT INTO tzav8 (user_id, start, end, weekdays, membership_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
+    result = await env.DB.prepare("INSERT INTO tzav8 (user_id, start, end, weekdays, membership_id) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING")
       .bind(userId, start, end, weekdays, membershipId).run();
   }
+  if (result.meta.changes) announce([userId], ["sessions"], { push: false });
   return Response.json(await dutyDetails(env, userId));
 }

@@ -1,0 +1,44 @@
+{
+  "update": {
+    "aps": {
+      "timestamp": 1790849400,
+      "event": "update",
+      "stale-date": 1790874000,
+      "content-state": {
+        "current": {
+          "id": "bbbbbbbb-0000-4000-8000-000000000002",
+          "startMs": 1790849400000,
+          "endMs": null,
+          "shiftId": "aaaaaaaa-0000-4000-8000-000000000001",
+          "shiftStartMs": 1790845200000,
+          "workedMs": 3600000,
+          "needsReview": false
+        },
+        "projectName": "zebra",
+        "projectColor": "#445566",
+        "alternateProjectId": "p-design",
+        "alternateProjectName": "Design",
+        "scope": ""
+      }
+    }
+  },
+  "end": {
+    "aps": {
+      "timestamp": 1790851200,
+      "event": "end",
+      "dismissal-date": 1790851200,
+      "content-state": {
+        "current": {
+          "id": "bbbbbbbb-0000-4000-8000-000000000002",
+          "startMs": 1790849400000,
+          "endMs": 1790851200000,
+          "shiftId": "aaaaaaaa-0000-4000-8000-000000000001",
+          "shiftStartMs": 1790845200000,
+          "workedMs": 3600000,
+          "needsReview": false
+        },
+        "endedAt": 812544000
+      }
+    }
+  }
+}

@@ -24,6 +24,7 @@ struct ProjectCard: View {
                     Text("No project").foregroundStyle(.secondary)
                     Spacer()
                 } else {
+                    let fade: CGFloat = 32
                     ScrollView(.horizontal) {
                         HStack(spacing: 8) {
                             ForEach(chips) { project in
@@ -43,6 +44,15 @@ struct ProjectCard: View {
                         }
                     }
                     .scrollIndicators(.hidden)
+                    // The margin lets the last chip scroll clear of the fade.
+                    .contentMargins(.trailing, fade, for: .scrollContent)
+                    .mask {
+                        HStack(spacing: 0) {
+                            Rectangle()
+                            LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                                .frame(width: fade)
+                        }
+                    }
                     .id(scope.activeProjectId)
                 }
                 Button(chips.isEmpty && scope.canCreate ? "+ New" : "All", action: showAll)

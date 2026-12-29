@@ -34,7 +34,7 @@ const HTML = /* html */ `<!doctype html>
 <meta name="twitter:description" content="Automatic time tracking for Windows, macOS and Linux. It starts when you unlock your computer and stops when you lock it or step away. Free, open source, no screenshots." />
 <meta name="twitter:image" content="https://clocked.easytomanage.com/og.jpg" />
 <script type="application/ld+json">
-{"@context":"https://schema.org","@type":"SoftwareApplication","name":"clocked","applicationCategory":"BusinessApplication","operatingSystem":"Windows, macOS, Linux","description":"Automatic time tracking for Windows, macOS and Linux. It starts when you unlock your computer and stops when you lock it or step away. Free, open source, no screenshots.","url":"https://clocked.easytomanage.com/","downloadUrl":"https://clocked.easytomanage.com/download","softwareVersion":"0.1.28","license":"https://opensource.org/licenses/MIT","codeRepository":"https://github.com/DaveDushi/clocked","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"clocked","applicationCategory":"BusinessApplication","operatingSystem":"Windows, macOS, Linux","description":"Automatic time tracking for Windows, macOS and Linux. It starts when you unlock your computer and stops when you lock it or step away. Free, open source, no screenshots.","url":"https://clocked.easytomanage.com/","downloadUrl":"https://clocked.easytomanage.com/download","softwareVersion":"0.1.29","license":"https://opensource.org/licenses/MIT","codeRepository":"https://github.com/DaveDushi/clocked","offers":{"@type":"Offer","price":"0","priceCurrency":"USD"}}
 </script>
 <link rel="icon" type="image/png" href="/favicon.ico" />
 ${FONT_HEAD}

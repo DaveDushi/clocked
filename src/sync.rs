@@ -1,27 +1,78 @@
 //! Push unsynced sessions to the Cloudflare Worker.
 //!
-//! Runs on a dedicated OS thread with its own SQLite connection so the Win32
-//! message loop never blocks on the network. When done it posts `done_msg`
-//! back to the window so the tray status can refresh.
-
-use std::time::Duration;
-
-#[cfg(windows)]
-use core::ffi::c_void;
-#[cfg(windows)]
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-#[cfg(windows)]
-use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+//! The desktop queues work on the UI thread. Network and SQLite work run off it.
 
 use crate::config::Config;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-/// Network timeout for the routine background sync (used by the Windows `spawn`).
-#[cfg(windows)]
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Outcome of a sync run, posted back to the UI thread on Windows (and used for
-/// tray balloons when the user clicked **Sync now**).
-#[cfg_attr(target_os = "linux", allow(dead_code))]
+thread_local! {
+    static DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+pub fn remaining_time() -> Option<Duration> {
+    DEADLINE
+        .get()
+        .map(|end| end.saturating_duration_since(Instant::now()))
+}
+
+static POLICY: AtomicBool = AtomicBool::new(false);
+
+pub fn request_policy() {
+    POLICY.store(true, Ordering::Release);
+}
+
+#[derive(Default)]
+pub struct Queue {
+    pub running: bool,
+    again: bool,
+}
+
+impl Queue {
+    pub fn begin(&mut self) -> bool {
+        if self.running {
+            self.again = true;
+            return false;
+        }
+        self.running = true;
+        true
+    }
+
+    pub fn finish(&mut self) -> bool {
+        self.running = false;
+        std::mem::take(&mut self.again)
+    }
+}
+
+#[derive(Default)]
+struct Refresh {
+    policy: bool,
+    projects: bool,
+}
+
+impl Refresh {
+    fn take(manual: bool) -> Self {
+        Self {
+            policy: POLICY.swap(false, Ordering::AcqRel) || manual,
+            projects: crate::projects::take_refresh() || manual,
+        }
+    }
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        if self.policy {
+            request_policy();
+        }
+        if self.projects {
+            crate::projects::request_refresh();
+        }
+    }
+}
+
+/// Only a manual sync shows a notification.
 #[derive(Debug, Clone)]
 pub struct SyncResult {
     pub manual: bool,
@@ -30,7 +81,6 @@ pub struct SyncResult {
     pub error: Option<String>,
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 impl SyncResult {
     /// Short user-facing line for a tray balloon / notification.
     pub fn notify_body(&self) -> String {
@@ -55,7 +105,6 @@ impl SyncResult {
     }
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 fn truncate(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         s.to_string()
@@ -66,49 +115,13 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-/// Spawn a background sync. `hwnd_raw` is the window handle as `isize` (raw
-/// pointers aren't `Send`; we rebuild the `HWND` inside the thread). Windows-only:
-/// it signals the message loop on completion. macOS uses `run_blocking` on a
-/// worker thread with an `AtomicBool` guard instead.
-///
-/// `manual` is true when the user clicked **Sync now** — the UI shows a balloon
-/// even when nothing was pending (otherwise the menu item looks broken).
-#[cfg(windows)]
-pub fn spawn(hwnd_raw: isize, done_msg: u32, config: Config, manual: bool) {
-    // Posts `done_msg` with a `Box<SyncResult>` in WPARAM on drop — including if
-    // `run` panics — so the UI's `syncing` overlap guard is always released.
-    // Otherwise a single panic would strand the guard and silently disable every
-    // future background sync until the app restarts.
-    struct SignalDone {
-        hwnd_raw: isize,
-        done_msg: u32,
-        manual: bool,
-        result: Option<SyncResult>,
-    }
-    impl Drop for SignalDone {
-        fn drop(&mut self) {
-            let result = self.result.take().unwrap_or(SyncResult {
-                manual: self.manual,
-                ok: false,
-                items: 0,
-                error: Some("sync interrupted".into()),
-            });
-            unsafe {
-                let hwnd = HWND(self.hwnd_raw as *mut c_void);
-                let ptr = Box::into_raw(Box::new(result));
-                let _ = PostMessageW(Some(hwnd), self.done_msg, WPARAM(ptr as usize), LPARAM(0));
-            }
-        }
-    }
-
+pub fn spawn(config: Config, manual: bool, done: impl FnOnce(SyncResult) + Send + 'static) {
+    // Take the flags before spawning. Later hints belong to the queued run.
+    let refresh = Refresh::take(manual);
+    let from_open = crate::live::take_open_refresh();
     std::thread::spawn(move || {
-        let mut done = SignalDone {
-            hwnd_raw,
-            done_msg,
-            manual,
-            result: None,
-        };
-        done.result = Some(match run(&config, DEFAULT_TIMEOUT, manual) {
+        crate::live::mark_open_refresh(from_open);
+        let result = std::panic::catch_unwind(|| match run(&config, DEFAULT_TIMEOUT, refresh) {
             Ok(n) => {
                 if n > 0 {
                     crate::logln!("synced {n} item(s)");
@@ -131,7 +144,14 @@ pub fn spawn(hwnd_raw: isize, done_msg: u32, config: Config, manual: bool) {
                     error: Some(e.to_string()),
                 }
             }
+        })
+        .unwrap_or_else(|_| SyncResult {
+            manual,
+            ok: false,
+            items: 0,
+            error: Some("sync interrupted".into()),
         });
+        done(result);
     });
 }
 
@@ -142,7 +162,18 @@ pub fn run_blocking(
     timeout: Duration,
     force_policy: bool,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    run(cfg, timeout, force_policy)
+    // All requests in the final sync share one shutdown budget.
+    let previous = DEADLINE.replace(Some(Instant::now() + timeout));
+    let result = run(
+        cfg,
+        timeout,
+        Refresh {
+            policy: force_policy,
+            projects: force_policy,
+        },
+    );
+    DEADLINE.set(previous);
+    result
 }
 
 /// Exchange the desktop Bearer sync token for a one-time browser-login URL, so
@@ -158,12 +189,10 @@ pub fn desktop_login_url(cfg: &Config) -> Option<String> {
         .timeout(Duration::from_secs(5))
         .build()
         .ok()?;
-    let resp = client
+    let request = client
         .post(format!("{endpoint}/api/auth/desktop/link"))
-        .bearer_auth(&cfg.bearer_token)
-        .json(&serde_json::json!({})) // better-auth requires an application/json body
-        .send()
-        .ok()?;
+        .json(&serde_json::json!({})); // better-auth requires an application/json body
+    let resp = crate::live::send(cfg, request).ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -182,15 +211,35 @@ pub fn desktop_login_url(cfg: &Config) -> Option<String> {
 }
 
 pub const SYNC_INTERVAL: Duration = Duration::from_secs(60);
+
+// Timing the minute from the previous HTTP response can skip a timer tick.
+pub fn periodic_refresh() {
+    if !crate::live::connected() {
+        crate::projects::request_refresh();
+    }
+}
+
 const POLICY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 struct SyncState {
-    policy_refresh: Option<(String, std::time::Instant)>,
+    project_refresh: Option<(String, Instant)>,
+    policy_refresh: Option<(String, Instant)>,
 }
 
 impl SyncState {
-    fn policy_due(&self, account: &str, now: std::time::Instant) -> bool {
+    fn projects_due(&self, account: &str, now: Instant, connected: bool) -> bool {
+        let interval = if connected {
+            POLICY_INTERVAL
+        } else {
+            SYNC_INTERVAL
+        };
+        self.project_refresh
+            .as_ref()
+            .is_none_or(|(key, at)| key != account || now.duration_since(*at) >= interval)
+    }
+
+    fn policy_due(&self, account: &str, now: Instant) -> bool {
         self.policy_refresh.as_ref().is_none_or(|(previous, at)| {
             previous != account || now.duration_since(*at) >= POLICY_INTERVAL
         })
@@ -198,6 +247,7 @@ impl SyncState {
 }
 
 static SYNC_LOCK: std::sync::Mutex<SyncState> = std::sync::Mutex::new(SyncState {
+    project_refresh: None,
     policy_refresh: None,
 });
 
@@ -255,19 +305,23 @@ pub fn before_suspend(cfg: &Config) -> Result<usize, Box<dyn std::error::Error>>
     )
 }
 
+fn sync_client(timeout: Duration) -> reqwest::Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .build()
+}
+
 fn run(
     cfg: &Config,
     timeout: Duration,
-    force_policy: bool,
+    mut refresh: Refresh,
 ) -> Result<usize, Box<dyn std::error::Error>> {
     let mut state = SYNC_LOCK
         .try_lock()
         .map_err(|_| "sync already in progress")?;
     let path = crate::paths::db_file().ok_or("no data dir")?;
     let conn = rusqlite::Connection::open(path)?;
-    let client = reqwest::blocking::Client::builder()
-        .timeout(timeout)
-        .build()?;
+    let client = sync_client(timeout)?;
     if !crate::owner::is_settled(&conn, cfg)? {
         // This sync may have been started just before another account signed in.
         let key = crate::working_hours::account_key;
@@ -293,14 +347,20 @@ fn run(
     let sessions = push_sessions(&client, &conn, cfg, endpoint);
     // Refresh settings independently of the frequent time uploads, including when uploads fail.
     let account = crate::working_hours::account_key(cfg);
-    let refresh_at = std::time::Instant::now();
-    let refresh = force_policy || state.policy_due(&account, refresh_at);
-    let projects = crate::projects::sync(&client, &conn, cfg, refresh);
-    let (policy, inactivity) = if refresh {
+    let refresh_at = Instant::now();
+    refresh.projects |= state.projects_due(&account, refresh_at, crate::live::connected());
+    let projects = crate::projects::sync(&client, &conn, cfg, refresh.projects);
+    if refresh.projects && projects.is_ok() {
+        state.project_refresh = Some((account.clone(), refresh_at));
+        refresh.projects = false;
+    }
+    refresh.policy |= state.policy_due(&account, refresh_at);
+    let (policy, inactivity) = if refresh.policy {
         let policy = crate::working_hours::pull(&client, &conn, cfg);
         let inactivity = crate::inactivity::pull(&client, &conn, cfg);
-        if policy.is_ok() && inactivity.is_ok() && projects.is_ok() {
+        if policy.is_ok() && inactivity.is_ok() {
             state.policy_refresh = Some((account, refresh_at));
+            refresh.policy = false;
         }
         (policy, inactivity)
     } else {
@@ -326,11 +386,10 @@ fn push_sessions(
     }
 
     let url = format!("{endpoint}/sessions");
-    let resp = client
+    let request = client
         .post(url)
-        .bearer_auth(&cfg.bearer_token)
-        .json(&serde_json::json!({ "sessions": pending }))
-        .send()?;
+        .json(&serde_json::json!({ "sessions": pending }));
+    let resp = crate::live::send(cfg, request)?;
 
     if !resp.status().is_success() {
         return Err(format!("worker returned HTTP {} on /sessions", resp.status()).into());
@@ -366,6 +425,71 @@ mod session_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn separate_syncs_open_fresh_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut connections = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0; 1024];
+                assert!(stream.read(&mut buf).unwrap() > 0);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                connections.push(stream);
+            }
+        });
+        for _ in 0..2 {
+            sync_client(Duration::from_secs(3))
+                .unwrap()
+                .get(&url)
+                .send()
+                .unwrap();
+        }
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn polling_follows_the_connection_and_account() {
+        let now = Instant::now();
+        let state = SyncState {
+            project_refresh: Some(("a".into(), now)),
+            ..Default::default()
+        };
+        assert!(!state.projects_due("a", now + Duration::from_secs(59), false));
+        assert!(state.projects_due("a", now + Duration::from_secs(60), false));
+        assert!(!state.projects_due("a", now + Duration::from_secs(899), true));
+        assert!(state.projects_due("a", now + Duration::from_secs(900), true));
+        assert!(state.projects_due("b", now, true));
+    }
+
+    #[test]
+    fn failed_policy_requests_survive_until_another_sync_without_spinning() {
+        let mut queue = Queue::default();
+        assert!(queue.begin());
+        request_policy();
+        assert!(!queue.begin());
+        assert!(queue.finish());
+        assert!(queue.begin());
+        let mut refresh = Refresh {
+            policy: POLICY.swap(false, Ordering::AcqRel),
+            projects: false,
+        };
+        assert!(refresh.policy);
+        drop(refresh);
+        assert!(!queue.finish());
+        refresh = Refresh {
+            policy: POLICY.swap(false, Ordering::AcqRel),
+            projects: false,
+        };
+        assert!(refresh.policy);
+        refresh.policy = false;
+        drop(refresh);
+        assert!(!POLICY.load(Ordering::Acquire));
+    }
 
     #[test]
     fn frequent_uploads_do_not_refresh_settings_until_due_or_account_changes() {

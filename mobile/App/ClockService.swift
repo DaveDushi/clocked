@@ -1,11 +1,9 @@
-import ActivityKit
 import Foundation
-import WidgetKit
 
 enum ClockError: LocalizedError {
     case project, duplicateProject
     case signIn, deviceLimit, signOut, hours
-    case unauthorized, keychain, conflict, unavailable, invalidEdit, busy, restricted, pending, paused, rateLimited
+    case unauthorized, keychain, conflict, unavailable, invalidEdit, restricted, pending, paused, rateLimited
 
     var errorDescription: String? {
         switch self {
@@ -20,7 +18,6 @@ enum ClockError: LocalizedError {
         case .conflict: "The session changed. Check the latest times in Clocked."
         case .unavailable: "Couldn’t confirm with Clocked. Refresh to check your session."
         case .invalidEdit: "Choose a clock-out after the start, within eight hours and no later than now."
-        case .busy: "Clocked is syncing. Try again in a moment."
         case .restricted: "Your team manager controls timesheet adjustments."
         case .pending: "Your Clocked account is waiting for approval."
         case .paused: "Resume tracking in your Clocked dashboard before clocking in."
@@ -31,29 +28,68 @@ enum ClockError: LocalizedError {
 
 private struct Change: Encodable {
     let action: String
-    let id: String
+    var id: String
     var endMs: Int64?
     var timezone: String?
 }
 
 actor ClockService {
-    static let shared = ClockService()
-    #if DEBUG && targetEnvironment(simulator)
+    typealias Send = @Sendable (URLRequest) async throws -> (Data, URLResponse)
+
+    #if !SESSION_TESTS
+    static let shared = ClockService(screen: PhoneLockScreen())
+    #endif
+    #if SESSION_TESTS || (DEBUG && targetEnvironment(simulator))
     static let serverURL = URL(string: "http://127.0.0.1:8788")!
     #else
     static let serverURL = URL(string: Bundle.main.object(forInfoDictionaryKey: "ClockedServer") as! String)!
     #endif
-    private let client = URLSession(configuration: .ephemeral)
+    private static let client = URLSession(configuration: .ephemeral)
+
+    private let screen: any LockScreen
+    private let send: Send
+    private let openSocket: @Sendable (URLRequest) -> any LiveSocket
+    private var tokens: ActivityTokens?
+    private var listener: Task<Void, Never>?
+    private var listeningID: UUID?
+    private var connection: LiveConnection?
+    private let refreshes = RefreshQueue()
+
+    // Held by an action from its request until the redraw, and by a refresh only while it publishes.
     private var changing = false
+    private var waiting: [CheckedContinuation<Void, Never>] = []
+    /// Goes up with every action. A refresh that was reading at the time starts over.
     private var revision = 0
+    private var fetching: Task<Latest, Never>?
+    /// The shift whose Live Activity was started here and may not have reached the server yet.
+    private var unregistered: String?
+
+    init(screen: any LockScreen, send: @escaping Send = { try await ClockService.client.data(for: $0) },
+         openSocket: @escaping @Sendable (URLRequest) -> any LiveSocket = { WebSocket($0) }) {
+        self.screen = screen
+        self.send = send
+        self.openSocket = openSocket
+    }
+
+    private func enter() async {
+        guard changing else {
+            changing = true
+            return
+        }
+        await withCheckedContinuation { waiting.append($0) }
+    }
+
+    /// Hands over directly, so nothing can slip in ahead of the next in line.
+    private func leave() {
+        if waiting.isEmpty { changing = false } else { waiting.removeFirst().resume() }
+    }
 
     #if DEBUG && targetEnvironment(simulator)
     func connect(token: String) async throws {
         let value = token.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty, !value.contains(where: { $0.isWhitespace || $0.isNewline })
         else { throw ClockError.unauthorized }
-        try await sync(token: value)
-        try? await refreshProjects()
+        try await signIn(token: value, email: nil)
     }
     #endif
 
@@ -66,7 +102,7 @@ actor ClockService {
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONEncoder().encode(["code": code, "verifier": verifier])
-        let (data, response) = try await client.data(for: request)
+        let (data, response) = try await send(request)
         switch (response as? HTTPURLResponse)?.statusCode {
         case 200, 201: break
         case 409: throw ClockError.deviceLimit
@@ -75,8 +111,7 @@ actor ClockService {
         }
         let account = try JSONDecoder().decode(Credentials.self, from: data)
         do {
-            try await sync(token: account.token, email: account.email)
-            try? await refreshProjects()
+            try await signIn(token: account.token, email: account.email)
         } catch {
             try? await revoke(account.token)
             throw error
@@ -87,40 +122,236 @@ actor ClockService {
         var request = URLRequest(url: Self.serverURL.appending(path: "mobile/disconnect"), timeoutInterval: 10)
         request.httpMethod = "POST"
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
-        let (_, response) = try await client.data(for: request)
+        let (_, response) = try await send(request)
         guard let status = (response as? HTTPURLResponse)?.statusCode,
               [200, 204, 401].contains(status) else { throw ClockError.signOut }
     }
 
-    func disconnect() async throws {
-        guard !changing else { throw ClockError.busy }
-        changing = true
-        defer { changing = false }
+    private func signIn(token: String, email: String?) async throws {
+        await enter()
+        defer { leave() }
         revision += 1
+        fetching?.cancel()
+        let latest = await fetchLatest(token: token, timeout: 10)
+        let list: SessionList
+        do { list = try latest.sessions.get() } catch { throw error as? ClockError ?? .unavailable }
+        let replacing = SessionStore.isConnected
+        try DeviceToken.save(token)
+        if replacing {
+            listener?.cancel()
+            unregistered = nil
+            await tokens?.reset()
+            tokens = nil
+            for activity in await screen.shown() { await end(activity, in: nil) }
+        }
+        try SessionStore.saveProjects(nil)
+        SessionStore.accountEmail = email
+        try await publish(list, try? latest.projects.get())
+    }
+
+    func disconnect() async throws {
+        await enter()
+        defer { leave() }
+        revision += 1
+        fetching?.cancel()
         if SessionStore.accountEmail != nil {
             do { try await revoke(DeviceToken.read()) }
             catch ClockError.unauthorized { /* Already signed out locally. */ }
             catch { throw ClockError.signOut }
         }
         try DeviceToken.remove()
-        try await publish(nil)
+        try await signedOut()
     }
 
-    func refresh() async throws {
-        guard SessionStore.isConnected, !changing else { return }
-        try await sync()
-        try? await refreshProjects()
+    /// Follows changes made on other devices until the calling task is cancelled.
+    func listen() async {
+        guard !Task.isCancelled else { return }
+        let id = UUID()
+        listeningID = id
+        listener?.cancel()
+        while listeningID == id, SessionStore.isConnected, !Task.isCancelled {
+            let live = LiveConnection(dial: { [openSocket] in
+                var request = URLRequest(url: ClockService.liveURL, timeoutInterval: WebSocket.timeout)
+                request.setValue("Bearer " + (try DeviceToken.read()), forHTTPHeaderField: "Authorization")
+                return openSocket(request)
+            }, changed: { hint in
+                await self.apply(hint)
+            })
+            connection = live
+            let task = Task { await live.run() }
+            listener = task
+            await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+            // A replacement sign-in cancels the old socket while the scene remains active.
+        }
+        if listeningID == id {
+            listener = nil
+            connection = nil
+        }
     }
 
-    private func projectRequest(_ path: String = "", method: String = "GET", body: Data? = nil) async throws -> Data {
-        var request = URLRequest(url: Self.serverURL.appending(path: "mobile/projects" + path), timeoutInterval: 10)
-        request.setValue("Bearer " + (try DeviceToken.read()), forHTTPHeaderField: "Authorization")
+    private static var liveURL: URL {
+        var parts = URLComponents(url: serverURL.appending(path: "mobile/live"), resolvingAgainstBaseURL: false)!
+        parts.scheme = parts.scheme == "http" ? "ws" : "wss"
+        return parts.url!
+    }
+
+    private func apply(_ hint: LiveHint) async -> Bool {
+        await MainActor.run {
+            NotificationCenter.default.post(name: .clockedTimesheetChanged, object: nil)
+        }
+        guard !hint.isDisjoint(with: [.projects, .sessions]) else { return true }
+        return (try? await refresh()) ?? false
+    }
+
+    /// iOS may suspend the app as soon as a Lock Screen button's intent returns, so a Live Activity
+    /// it started needs its push token on the server first.
+    func runIntent(_ action: @Sendable (ClockService) async throws -> Void) async throws {
+        try await action(self)
+        guard let shift = unregistered, let tokens else { return }
+        unregistered = nil
+        _ = await tokens.uploaded(shift, within: .seconds(3))
+    }
+
+    /// iOS wakes the app in the background when an activity gets a new push token.
+    func watchActivities() async {
+        await enter()
+        defer { leave() }
+        guard SessionStore.isConnected else { return }
+        await observeTokens()
+    }
+
+    private func observeTokens() async {
+        // Bind callbacks to the account that owns the activity, even across a Keychain change.
+        if tokens == nil, let credential = try? DeviceToken.read() {
+            tokens = ActivityTokens { [send] upload in
+                try await ClockService.register(upload, credential: credential, send: send)
+            }
+        }
+        if let tokens { await screen.watch(tokens) }
+    }
+
+    private static var pushEnvironment: String {
+        Bundle.main.object(forInfoDictionaryKey: "ClockedPushEnvironment") as? String == "production"
+            ? "production" : "sandbox"
+    }
+
+    private static func register(_ upload: ActivityTokens.Upload, credential: String, send: Send) async throws {
+        var request = URLRequest(url: serverURL.appending(path: "mobile/activity"), timeoutInterval: 10)
+        request.httpMethod = upload.token == nil ? "DELETE" : "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer " + credential, forHTTPHeaderField: "Authorization")
+        var body = ["shiftId": upload.shiftId]
+        if let token = upload.token {
+            body["token"] = token
+            body["environment"] = pushEnvironment
+        }
+        request.httpBody = try JSONEncoder().encode(body)
+        let (_, response) = try await send(request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        // A server without this row, or without push at all, has nothing left to delete.
+        guard (200..<300).contains(status) || (upload.token == nil && status == 404) else {
+            throw ClockError.unavailable
+        }
+    }
+
+    /// Returns whether both projects and sessions are now up to date. A request made during another
+    /// refresh runs once more after it.
+    @discardableResult
+    func refresh() async throws -> Bool {
+        guard SessionStore.isConnected else { return false }
+        return try await refreshes.run { try await self.performRefresh() }
+    }
+
+    /// Requests in flight when iOS suspends the app would only delay the refresh made on return.
+    func cancelRefresh() async {
+        fetching?.cancel()
+        await refreshes.cancel()
+    }
+
+    private func performRefresh() async throws -> Bool {
+        while !Task.isCancelled {
+            await enter()
+            let version = revision
+            let connected = SessionStore.isConnected
+            let token = Result { try DeviceToken.read() }
+            leave()
+            guard connected, !Task.isCancelled else { return false }
+
+            let fetch = Task { () -> Latest in
+                switch token {
+                case .success(let token): return await self.fetchLatest(token: token, timeout: 10)
+                case .failure(let error): return Latest(sessions: .failure(error), projects: .failure(error))
+                }
+            }
+            fetching = fetch
+            let latest = await fetch.value
+
+            await enter()
+            defer { leave() }
+            guard !Task.isCancelled else { return false }
+            // An action began meanwhile. These replies may be older than what it published.
+            guard version == revision else { continue }
+            guard !latest.superseded else { return false }
+            let list = try? latest.sessions.get()
+            let projects = try? latest.projects.get()
+            try await publish(list, projects)
+            if case .failure(let error) = latest.sessions { throw try await record(error) }
+            Task { [tokens] in await tokens?.retry() }
+            if projects != nil { await connection?.refreshed() }
+            return projects != nil
+        }
+        return false
+    }
+
+    private struct Latest: Sendable {
+        let sessions: Result<SessionList, Error>
+        let projects: Result<ProjectSnapshot, Error>
+        var superseded = false
+    }
+
+    private func fetchLatest(token: String, timeout: TimeInterval) async -> Latest {
+        let before = await screen.shown()
+        let latest = await fetchBoth(token: token, timeout: timeout)
+        let after = await screen.shown()
+        guard before != after, !Task.isCancelled else { return latest }
+        // The server redrew the activity meanwhile, so these replies may be older than what it shows.
+        let retry = await fetchBoth(token: token, timeout: timeout)
+        guard await screen.shown() == after else {
+            // A second push won the race. Keep its state and let the next refresh retry.
+            return Latest(sessions: .failure(ClockError.unavailable), projects: .failure(ClockError.unavailable),
+                          superseded: true)
+        }
+        return retry
+    }
+
+    private func fetchBoth(token: String, timeout: TimeInterval) async -> Latest {
+        async let sessions = fetchSessions(token: token, timeout: timeout)
+        async let projects = fetchProjects(token: token, timeout: timeout)
+        return await Latest(sessions: sessions, projects: projects)
+    }
+
+    private func fetchSessions(token: String, timeout: TimeInterval) async -> Result<SessionList, Error> {
+        do { return .success(try await request(token: token, change: nil, timeout: timeout)) }
+        catch { return .failure(error) }
+    }
+
+    private func fetchProjects(token: String, timeout: TimeInterval) async -> Result<ProjectSnapshot, Error> {
+        do {
+            let data = try await projectRequest(token: token, timeout: timeout)
+            return .success(try JSONDecoder().decode(ProjectSnapshot.self, from: data))
+        } catch { return .failure(error) }
+    }
+
+    private func projectRequest(_ path: String = "", method: String = "GET", body: Data? = nil,
+                                token: String, timeout: TimeInterval = 10) async throws -> Data {
+        var request = URLRequest(url: Self.serverURL.appending(path: "mobile/projects" + path), timeoutInterval: timeout)
+        request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         request.httpMethod = method
         if let body {
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = body
         }
-        let (data, response) = try await client.data(for: request)
+        let (data, response) = try await send(request)
         switch (response as? HTTPURLResponse)?.statusCode {
         case 200, 201: return data
         case 401: throw ClockError.unauthorized
@@ -130,62 +361,20 @@ actor ClockService {
         }
     }
 
-    func refreshProjects() async throws {
-        guard SessionStore.isConnected, !changing else { return }
-        let version = revision
-        let data = try await projectRequest()
-        guard version == revision, !changing else { return }
-        let snapshot = try JSONDecoder().decode(ProjectSnapshot.self, from: data)
-        guard snapshot != SessionStore.projects else { return }
-        changing = true
-        defer { changing = false }
-        try await publishProjects(snapshot)
-    }
-
     func switchProject(id: String?, scope: String? = nil, atMs: Int64? = nil) async throws {
-        let change = ProjectSwitch(projectId: id, scope: scope, atMs: atMs)
-        try await mutateProjects("/switch", scope: scope, body: JSONEncoder().encode(change))
+        let change = ProjectSwitch(projectId: id, scope: scope, atMs: atMs ?? Int64(Date().timeIntervalSince1970 * 1000))
+        try await act(.project(path: "/switch", method: "POST", body: JSONEncoder().encode(change), scope: scope))
     }
 
     func createProject(name: String, scope: String, activate: Bool) async throws {
         let body = try JSONSerialization.data(withJSONObject: ["name": name, "scope": scope, "activate": activate])
-        try await mutateProjects("", scope: scope, body: body)
+        try await act(.project(path: "", method: "POST", body: body, scope: scope))
     }
 
     func archiveProject(id: String) async throws {
         let scope = SessionStore.projects?.scopes.first { $0.projects.contains { $0.id == id } }?.scope
-        try await mutateProjects("/" + id, scope: scope, method: "PATCH",
-                                 body: JSONEncoder().encode(["archived": true]))
-    }
-
-    private func mutateProjects(_ path: String, scope: String?, method: String = "POST", body: Data) async throws {
-        struct Result: Decodable {
-            let project: ClockProject?
-            let activeProjectId: String?
-        }
-        guard !changing else { throw ClockError.busy }
-        changing = true
-        revision += 1
-        defer { changing = false }
-        let data = try await projectRequest(path, method: method, body: body)
-        let result = try JSONDecoder().decode(Result.self, from: data)
-        // The response is authoritative even when an older atMs loses to a newer change.
-        if var snapshot = SessionStore.projects {
-            snapshot.apply(scope: scope ?? snapshot.activeScope, project: result.project, activeId: result.activeProjectId)
-            try await publishProjects(snapshot)
-        } else {
-            let latest = try await projectRequest()
-            try await publishProjects(JSONDecoder().decode(ProjectSnapshot.self, from: latest))
-        }
-    }
-
-    private func publishProjects(_ snapshot: ProjectSnapshot) async throws {
-        try SessionStore.saveProjects(snapshot)
-        WidgetCenter.shared.reloadAllTimelines()
-        guard let session = SessionStore.active(at: .now) else { return }
-        for activity in Activity<ClockAttributes>.activities where activity.attributes.sessionID == (session.shiftId ?? session.id) {
-            await activity.update(ActivityContent(state: .running(session, scope: snapshot.current), staleDate: session.deadline))
-        }
+        try await act(.project(path: "/" + id, method: "PATCH",
+                               body: JSONEncoder().encode(["archived": true]), scope: scope))
     }
 
     /// The account's timesheet, computers included. Never cached on the phone.
@@ -195,14 +384,14 @@ actor ClockService {
                                 work.map { URLQueryItem(name: "work", value: $0) }].compactMap { $0 })
         var request = URLRequest(url: url, timeoutInterval: 15)
         request.setValue("Bearer " + (try DeviceToken.read()), forHTTPHeaderField: "Authorization")
-        guard let (data, response) = try? await client.data(for: request) else { throw ClockError.hours }
+        guard let (data, response) = try? await send(request) else { throw ClockError.hours }
         switch (response as? HTTPURLResponse)?.statusCode {
         case 200:
             guard let hours = try? JSONDecoder().decode(Hours.self, from: data) else { throw ClockError.hours }
             return hours
         case 401:
             // A session refresh signs this phone out when its token was revoked.
-            try? await refresh()
+            _ = try? await refresh()
             throw ClockError.unauthorized
         case 403: throw ClockError.pending
         case 429: throw ClockError.rateLimited
@@ -241,12 +430,12 @@ actor ClockService {
         request.httpBody = body
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("Bearer " + (try DeviceToken.read()), forHTTPHeaderField: "Authorization")
-        guard let (data, response) = try? await client.data(for: request) else { throw ClockError.unavailable }
+        guard let (data, response) = try? await send(request) else { throw ClockError.unavailable }
         let reply = try? JSONDecoder().decode(Reply.self, from: data)
         switch (response as? HTTPURLResponse)?.statusCode {
         case 200 where reply?.ok == true: return
         case 401:
-            try? await refresh()
+            _ = try? await refresh()
             throw ClockError.unauthorized
         case 400, 403:
             guard let error = reply?.error else { throw ClockError.unavailable }
@@ -258,8 +447,8 @@ actor ClockService {
     }
 
     func start() async throws {
-        try await sync(change: Change(action: "start", id: UUID().uuidString.lowercased(),
-                                      timezone: TimeZone.current.identifier))
+        try await act(.session(Change(action: "start", id: UUID().uuidString.lowercased(),
+                                      timezone: TimeZone.current.identifier)))
     }
 
     func stop(sessionID: String?) async throws {
@@ -267,11 +456,11 @@ actor ClockService {
             try await refresh()
             return
         }
-        try await sync(change: Change(action: "stop", id: id))
+        try await act(.session(Change(action: "stop", id: id)))
     }
 
     func setPaused(_ paused: Bool, sessionID: String) async throws {
-        try await sync(change: Change(action: paused ? "pause" : "resume", id: sessionID))
+        try await act(.session(Change(action: paused ? "pause" : "resume", id: sessionID)))
     }
 
     func toggle() async throws {
@@ -283,58 +472,99 @@ actor ClockService {
     }
 
     func edit(sessionID: String, end: Date) async throws {
-        try await sync(change: Change(action: "edit", id: sessionID,
-                                      endMs: Int64((end.timeIntervalSince1970 * 1000).rounded())))
+        try await act(.session(Change(action: "edit", id: sessionID,
+                                      endMs: Int64((end.timeIntervalSince1970 * 1000).rounded()))))
     }
 
-    // A foreground refresh may finish after a widget action. Only the latest
-    // request can publish, and two writes must never race each other.
-    private func sync(token newToken: String? = nil, email: String? = nil, change: Change? = nil) async throws {
-        guard !changing else { throw ClockError.busy }
-        changing = change != nil || newToken != nil
+    private enum Action {
+        case session(Change)
+        case project(path: String, method: String, body: Data, scope: String?)
+    }
+
+    private struct ProjectReply: Decodable {
+        let project: ClockProject?
+        let activeProjectId: String?
+    }
+
+    /// Sends one change, then draws what the server holds rather than what this phone last saw.
+    /// Once the change itself succeeded, a failed refetch does not undo it.
+    private func act(_ action: Action) async throws {
+        await enter()
+        defer { leave() }
         revision += 1
-        let version = revision
-        defer { if revision == version { changing = false } }
-        do {
-            let token = try newToken ?? DeviceToken.read()
-            let list = try await request(token: token, change: change)
-            guard version == revision else { return }
-            changing = true
-            if newToken != nil {
-                try DeviceToken.save(token)
-                try SessionStore.saveProjects(nil)
-                SessionStore.accountEmail = email
-            }
-            try await publish(list)
-        } catch {
-            guard version == revision else { return }
-            changing = true
-            if Task.isCancelled && change == nil && newToken == nil { return }
-            let failure = error as? ClockError ?? .unavailable
-            if newToken == nil {
-                if failure == .unauthorized {
-                    try DeviceToken.remove()
-                    try await publish(nil)
-                } else if failure == .conflict, let token = try? DeviceToken.read(),
-                          let latest = try? await request(token: token, change: nil) {
-                    try await publish(latest)
+        fetching?.cancel()
+        let token = Result { try DeviceToken.read() }
+        var list: SessionList?
+        var reply: ProjectReply?
+        var workspace: String?
+        switch action {
+        case .session(var change):
+            do {
+                change.id = currentID(of: change)
+                list = try await request(token: token.get(), change: change)
+            } catch {
+                if case ClockError.conflict = error, let token = try? token.get() {
+                    let latest = await fetchLatest(token: token, timeout: 5)
+                    try await publish(try? latest.sessions.get(), try? latest.projects.get())
                 }
-                SessionStore.setError(failure.localizedDescription)
-                reloadWidgets()
+                throw try await record(error)
             }
-            throw failure
+        case .project(let path, let method, let body, let scope):
+            let data = try await projectRequest(path, method: method, body: body, token: token.get())
+            reply = try JSONDecoder().decode(ProjectReply.self, from: data)
+            workspace = scope
         }
+        await connection?.refreshed()
+        let latest = await fetchLatest(token: try token.get(), timeout: 5)
+        guard !latest.superseded else { return }
+        try await publish((try? latest.sessions.get()) ?? list, try? latest.projects.get(),
+                          confirmed: reply, in: workspace)
+        Task { [tokens] in await tokens?.retry() }
     }
 
-    private func request(token: String, change: Change?) async throws -> SessionList {
-        var request = URLRequest(url: Self.serverURL.appending(path: "mobile/sessions"), timeoutInterval: 10)
+    /// Resuming gives the session a new id, so a button drawn before that still names the old one.
+    private func currentID(of change: Change) -> String {
+        guard change.action == "stop" || change.action == "pause" else { return change.id }
+        let sessions = SessionStore.sessions(at: .now)
+        guard let named = sessions.first(where: { $0.id == change.id }), named.end != nil,
+              let active = sessions.first(where: { $0.end == nil }),
+              (named.shiftId ?? named.id) == (active.shiftId ?? active.id) else { return change.id }
+        return active.id
+    }
+
+    private func record(_ error: Error) async throws -> ClockError {
+        let failure = error as? ClockError ?? .unavailable
+        if failure == .unauthorized {
+            try DeviceToken.remove()
+            try await signedOut()
+        }
+        SessionStore.setError(failure.localizedDescription)
+        await screen.reloadWidgets()
+        return failure
+    }
+
+    private func signedOut() async throws {
+        unregistered = nil
+        listeningID = nil
+        listener?.cancel()
+        connection = nil
+        listener = nil
+        await tokens?.reset()
+        tokens = nil
+        try SessionStore.save(nil)
+        await screen.reloadWidgets()
+        for activity in await screen.shown() { await end(activity, in: nil) }
+    }
+
+    private func request(token: String, change: Change?, timeout: TimeInterval = 10) async throws -> SessionList {
+        var request = URLRequest(url: Self.serverURL.appending(path: "mobile/sessions"), timeoutInterval: timeout)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         if let change {
             request.httpMethod = "POST"
             request.setValue("application/json", forHTTPHeaderField: "Content-Type")
             request.httpBody = try JSONEncoder().encode(change)
         }
-        let (data, response) = try await client.data(for: request)
+        let (data, response) = try await send(request)
         switch (response as? HTTPURLResponse)?.statusCode {
         case 200, 201: return try JSONDecoder().decode(SessionList.self, from: data)
         case 401: throw ClockError.unauthorized
@@ -347,38 +577,61 @@ actor ClockService {
         }
     }
 
-    private func reloadWidgets() {
-        WidgetCenter.shared.reloadAllTimelines()
-        ControlCenter.shared.reloadControls(ofKind: "ClockedControl")
-        ControlCenter.shared.reloadControls(ofKind: "BreakControl")
-    }
+    /// Saves and draws what a request returned. Nil means that part could not be loaded.
+    private func publish(_ list: SessionList?, _ projects: ProjectSnapshot?,
+                         confirmed: ProjectReply? = nil, in workspace: String? = nil) async throws {
+        if let projects {
+            if projects != SessionStore.projects { try SessionStore.saveProjects(projects) }
+        } else if let confirmed, var cached = SessionStore.projects {
+            // The response is authoritative even when an older atMs loses to a newer change.
+            cached.apply(scope: workspace ?? cached.activeScope, project: confirmed.project,
+                         activeId: confirmed.activeProjectId)
+            try SessionStore.saveProjects(cached)
+        }
+        if let list { try SessionStore.save(list) }
+        await screen.reloadWidgets()
 
-    private func publish(_ list: SessionList?) async throws {
-        try SessionStore.save(list)
-        reloadWidgets()
+        let cached = SessionStore.projects
         let active = SessionStore.active(at: Date())
         var running = false
-        for activity in Activity<ClockAttributes>.activities {
-            if let active, activity.attributes.sessionID == (active.shiftId ?? active.id), !running {
-                await activity.update(ActivityContent(state: .running(active, scope: SessionStore.projects?.current),
-                                                      staleDate: active.deadline))
-                running = true
+        for activity in await screen.shown() {
+            let isActive = active.map { ($0.shiftId ?? $0.id) == activity.sessionID } ?? false
+            if let list, !isActive || running {
+                await end(activity, in: list)
                 continue
             }
-            let previous = activity.content.state.current
-            let ended = list?.sessions.first { $0.id == (previous?.id ?? activity.attributes.sessionID) }?.end ?? Date()
-            await activity.end(ActivityContent(state: .init(endedAt: ended, current: previous), staleDate: nil),
-                               dismissalPolicy: .immediate)
+            let kept = activity.state.current ?? (isActive ? active : nil)
+            guard let session = list == nil ? kept : active else { continue }
+            running = true
+            var state = activity.state
+            if let projects {
+                state = .running(session, scope: projects.current)
+            } else if let confirmed, state.scope == nil || workspace == nil || state.scope == workspace {
+                let scope = state.scope ?? workspace ?? cached?.activeScope
+                state = state.switched(to: confirmed.activeProjectId, in: cached?.scopes.first { $0.scope == scope })
+            }
+            // Without fresh projects the activity keeps its own. A push can have made them newer than the cache.
+            state.current = session
+            await screen.update(activity.id, to: state, staleDate: session.deadline)
         }
-        guard let active, !running, ActivityAuthorizationInfo().areActivitiesEnabled else { return }
-        let attributes = ClockAttributes(sessionID: active.shiftId ?? active.id, start: active.shiftStart, deadline: active.deadline)
-        do {
-            _ = try Activity.request(attributes: attributes,
-                                     content: ActivityContent(state: .running(active, scope: SessionStore.projects?.current), staleDate: active.deadline),
-                                     pushType: nil)
-        } catch {
-            SessionStore.setError("Clocked in. Live Activity unavailable. Open Clocked to retry.")
-            reloadWidgets()
+        if let active, list != nil, !running {
+            let shift = active.shiftId ?? active.id
+            let attributes = ClockAttributes(sessionID: shift, start: active.shiftStart, deadline: active.deadline)
+            do {
+                if try await screen.start(attributes, state: .running(active, scope: projects?.current)) {
+                    unregistered = shift
+                }
+            } catch {
+                SessionStore.setError("Clocked in. Live Activity unavailable. Open Clocked to retry.")
+                await screen.reloadWidgets()
+            }
         }
+        await observeTokens()
+    }
+
+    private func end(_ activity: ShownActivity, in list: SessionList?) async {
+        let previous = activity.state.current
+        let ended = list?.sessions.first { $0.id == (previous?.id ?? activity.sessionID) }?.end ?? Date()
+        await screen.end(activity.id, with: .init(endedAt: ended, current: previous))
     }
 }

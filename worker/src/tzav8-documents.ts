@@ -1,5 +1,6 @@
 import { dutyEnabled, teamDutyEnabled } from "./worker-permissions.js";
 import type { Env } from "./types";
+import { silent, type Announce } from "./live.js";
 import { getPrimaryMembership, isManagerOf } from "./memberships.js";
 
 export type DutyDocument = {
@@ -41,7 +42,7 @@ export async function readDocument(env: Env, doc: DutyDocument) {
   return bytes;
 }
 
-export async function handleDocument(req: Request, env: Env, userId: string) {
+export async function handleDocument(req: Request, env: Env, userId: string, announce: Announce = silent) {
   const params = new URL(req.url).searchParams;
   const id = params.get("id") ?? "";
   if (req.method === "GET") {
@@ -58,7 +59,8 @@ export async function handleDocument(req: Request, env: Env, userId: string) {
   }
   if (!await dutyEnabled(env, userId)) return error("Tzav 8 is disabled.", 403);
   if (req.method === "DELETE") {
-    await env.DB.prepare("DELETE FROM tzav8_document WHERE id = ? AND user_id = ?").bind(id, userId).run();
+    const { meta } = await env.DB.prepare("DELETE FROM tzav8_document WHERE id = ? AND user_id = ?").bind(id, userId).run();
+    if (meta.changes) announce([userId], ["sessions"], { push: false });
     return Response.json({ ok: true });
   }
   if (req.method !== "POST") return error("Unsupported method.", 405);
@@ -91,5 +93,6 @@ export async function handleDocument(req: Request, env: Env, userId: string) {
     statements.push(env.DB.prepare("INSERT INTO tzav8_part VALUES (?, ?, ?)").bind(key, offset / chunk, btoa(binary)));
   }
   await env.DB.batch(statements);
+  announce([userId], ["sessions"], { push: false });
   return Response.json({ id: key }, { status: 201 });
 }

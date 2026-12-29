@@ -1,6 +1,6 @@
 [package]
 name = "clocked"
-version = "0.1.28"
+version = "0.1.29"
 edition = "2021"
 description = "Automatic time tracker driven by power/session events"
 license = "MIT"
@@ -24,6 +24,9 @@ chrono      = { version = "0.4", features = ["serde"] }
 toml        = "0.8"
 directories = "5"
 iana-time-zone = "0.1.65"
+
+[target.'cfg(any(windows, target_os = "linux"))'.dependencies]
+tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 
 # Windows OS glue: Win32 bindings + registry.
 [target.'cfg(windows)'.dependencies]
@@ -58,8 +61,10 @@ rusqlite    = { version = "0.32", features = ["bundled"] }
 # native-tls on macOS resolves to Security.framework (already linked for Keychain)
 # — avoids ring/OpenSSL and its C build, so no extra toolchain is needed.
 reqwest          = { version = "0.12", default-features = false, features = ["native-tls"] }
+tungstenite      = { version = "0.29", features = ["native-tls"] }
 objc2            = "0.6"
 block2           = "0.6"
+dispatch2        = "0.3"
 # objc2 crates gate each class behind a same-named feature (enabling a class pulls
 # its superclasses automatically). Enable exactly the classes the run loop uses.
 objc2-foundation = { version = "0.3", features = [

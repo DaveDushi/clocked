@@ -12,7 +12,6 @@ use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
@@ -41,6 +40,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         gtk::post(sleep_callback, app_address as *mut std::ffi::c_void)
     }));
     app.ui = Some(Ui::new(app_ptr));
+    crate::live::start(&app.core.config, move || {
+        gtk::post(live_callback, app_address as *mut _)
+    });
     let startup_effects = app.on_startup();
     app.refresh_ui();
     apply_effects(app_ptr, startup_effects);
@@ -56,7 +58,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 struct AppState {
     core: DesktopState,
-    syncing: Arc<AtomicBool>,
+    sync: crate::sync::Queue,
     ui: Option<Ui>,
     ticks: u64,
     last_locked: Option<bool>,
@@ -86,7 +88,7 @@ impl AppState {
     fn new() -> Self {
         Self {
             core: DesktopState::new(),
-            syncing: Arc::new(AtomicBool::new(false)),
+            sync: Default::default(),
             ui: None,
             ticks: 0,
             last_locked: session_locked(),
@@ -125,7 +127,7 @@ impl AppState {
                 if current {
                     effects.extend(self.core.close_event("lock"));
                 } else {
-                    effects.extend(self.core.open_event("unlock"));
+                    effects.extend(self.core.wake("unlock"));
                 }
             }
         }
@@ -147,6 +149,7 @@ impl AppState {
             .ticks
             .is_multiple_of(crate::sync::SYNC_INTERVAL.as_secs() / TICK_SECS as u64)
         {
+            crate::sync::periodic_refresh();
             effects.push(Effect::Sync);
         }
         if self.ticks.is_multiple_of(6 * 3600 / TICK_SECS as u64) {
@@ -165,7 +168,11 @@ impl AppState {
             slept.as_secs_f64()
         );
         if !still_locked {
-            effects.extend(self.core.open_event("resume"));
+            effects.extend(self.core.wake("resume"));
+        } else {
+            crate::live::resume();
+            projects::request_refresh();
+            effects.push(Effect::Sync);
         }
         effects
     }
@@ -181,42 +188,17 @@ impl AppState {
             }
             return;
         }
-        if self.syncing.swap(true, Ordering::SeqCst) {
+        if !self.sync.begin() {
             if manual {
                 notify("Sync already in progress…");
             }
             return;
         }
-        let config = self.config.clone();
-        let syncing = Arc::clone(&self.syncing);
-        std::thread::spawn(move || {
-            struct ClearOnDrop(Arc<AtomicBool>);
-            impl Drop for ClearOnDrop {
-                fn drop(&mut self) {
-                    self.0.store(false, Ordering::SeqCst);
-                }
-            }
-            let _clear = ClearOnDrop(Arc::clone(&syncing));
-            let result = crate::sync::run_blocking(&config, Duration::from_secs(30), manual);
-            match result {
-                Ok(n) => {
-                    if n > 0 {
-                        crate::logln!("synced {n} item(s)");
-                    }
-                    if manual {
-                        notify(if n > 0 {
-                            "Sync complete."
-                        } else {
-                            "Already up to date."
-                        });
-                    }
-                }
-                Err(e) => {
-                    crate::logln!("sync error: {e}");
-                    if manual {
-                        notify(&format!("Sync failed: {e}"));
-                    }
-                }
+        let address = self as *mut Self as usize;
+        crate::sync::spawn(self.config.clone(), manual, move |result| {
+            gtk::post(sync_done, address as *mut _);
+            if result.manual {
+                notify(&result.notify_body());
             }
         });
     }
@@ -418,6 +400,7 @@ impl Ui {
         let autostart = gtk::menu_item(menu, "Enable start at login", Some(on_autostart), data);
         gtk::separator(menu);
         gtk::menu_item(menu, "Quit", Some(on_quit), data);
+        gtk::on_map(menu, on_open, data);
         gtk::show_all(menu);
         gtk::set_visible(projects, false);
 
@@ -526,18 +509,49 @@ unsafe extern "C" fn sleep_callback(data: *mut std::ffi::c_void) -> i32 {
         let ptr = data.cast::<AppState>();
         let app = &mut *ptr;
         let mut effects = Vec::new();
+        let mut preparing = false;
         while let Some(Ok(request)) = app
             .sleep_requests
             .as_ref()
             .map(|receiver| receiver.try_recv())
         {
+            preparing = true;
             if std::time::Instant::now() < request.deadline && !app.shut_down {
                 effects.extend(app.core.prepare_for_suspend());
             }
             let _ = request.done.send(());
         }
+        if !preparing && !app.shut_down {
+            if let Some(slept) = app.sleep_clock.suspend_duration() {
+                let locked = session_locked().or(app.last_locked) == Some(true);
+                effects.extend(app.resume_after_suspend(slept, locked));
+            }
+        }
         apply_effects(ptr, effects);
     }));
+    0
+}
+
+unsafe extern "C" fn live_callback(data: *mut std::ffi::c_void) -> i32 {
+    let _ = std::panic::catch_unwind(|| {
+        let app = &mut *data.cast::<AppState>();
+        if !app.shut_down {
+            app.do_sync();
+        }
+    });
+    0
+}
+
+unsafe extern "C" fn sync_done(data: *mut std::ffi::c_void) -> i32 {
+    let _ = std::panic::catch_unwind(|| {
+        let app = &mut *data.cast::<AppState>();
+        if !app.shut_down {
+            if app.sync.finish() {
+                app.do_sync();
+            }
+            app.refresh_ui();
+        }
+    });
     0
 }
 
@@ -583,6 +597,11 @@ unsafe extern "C" fn pick_callback(data: *mut std::ffi::c_void) -> i32 {
 unsafe extern "C" fn free_pick(data: *mut std::ffi::c_void, _closure: *mut std::ffi::c_void) {
     drop(Box::from_raw(data.cast::<Pick>()));
 }
+
+callback!(on_open, |_app: &mut AppState| {
+    projects::request_refresh();
+    vec![Effect::Sync]
+});
 
 callback!(on_pause, |app: &mut AppState| {
     let effects = app.core.toggle_pause();

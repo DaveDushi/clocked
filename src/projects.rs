@@ -401,17 +401,15 @@ pub fn teams(conn: &Connection) -> rusqlite::Result<(String, Vec<(String, String
 /// Send hours to `team` from now on, then fetch its projects on the next sync.
 #[cfg(any(windows, target_os = "macos"))]
 pub fn switch_team(cfg: &Config, team: &str) -> Result<(), AnyError> {
-    Client::builder()
+    let request = Client::builder()
         .timeout(std::time::Duration::from_secs(8))
         .build()?
         .post(format!(
             "{}/desktop/work",
             cfg.effective_worker_url().trim_end_matches('/')
         ))
-        .bearer_auth(&cfg.bearer_token)
-        .json(&serde_json::json!({"action": "switch", "to": team}))
-        .send()?
-        .error_for_status()?;
+        .json(&serde_json::json!({"action": "switch", "to": team}));
+    crate::live::send(cfg, request)?.error_for_status()?;
     request_refresh();
     Ok(())
 }
@@ -493,8 +491,7 @@ pub fn set_enabled(conn: &Connection, enabled: bool) -> rusqlite::Result<()> {
     })
 }
 
-/// Work on `project` from now on, or on none. Returns `None` when that already
-/// is so, or the project is gone.
+/// Record every pick. Only a change of project offers a correction.
 pub fn switch(
     conn: &Connection,
     project: Option<&str>,
@@ -527,12 +524,14 @@ fn switch_in(
     let Some(scope) = snapshot.scope_mut(&name) else {
         return Ok(None);
     };
-    if scope.active_project_id == project {
-        return Ok(None);
-    }
     // A clock that was set back must not file this behind an earlier switch.
     let after_latest = latest(tx, &name)?.map_or(i64::MIN, |(at, _)| at + 1);
     let at_ms = now.timestamp_millis().max(after_latest);
+    // Another device may have switched since the last pull.
+    if scope.active_project_id == project {
+        put(tx, &name, project.as_deref(), at_ms)?;
+        return Ok(None);
+    }
     let before = recent_history(tx, &name, at_ms)?;
     put(tx, &name, project.as_deref(), at_ms)?;
     scope.active_project_id = project.clone();
@@ -815,9 +814,13 @@ pub fn request_refresh() {
     REFRESH.store(true, Ordering::SeqCst);
 }
 
+pub fn take_refresh() -> bool {
+    REFRESH.swap(false, Ordering::SeqCst)
+}
+
 struct Api<'a> {
     client: &'a Client,
-    token: &'a str,
+    cfg: &'a Config,
     base: String,
 }
 
@@ -839,7 +842,7 @@ impl Api<'_> {
         struct Refusal {
             error: String,
         }
-        let response = request.bearer_auth(self.token).send()?;
+        let response = crate::live::send(self.cfg, request)?;
         let status = response.status().as_u16();
         if matches!(status, 400 | 403 | 404 | 409) {
             let message = match response.json::<Refusal>() {
@@ -872,8 +875,7 @@ impl Api<'_> {
     }
 }
 
-/// Send what is pending, then fetch the list if `refresh`, if something was sent
-/// or if [`request_refresh`] asked. Returns how many things were sent.
+/// Fetch the list after sending changes or when a refresh is due.
 pub fn sync(
     client: &Client,
     conn: &Connection,
@@ -885,23 +887,20 @@ pub fn sync(
     }
     let api = Api {
         client,
-        token: &cfg.bearer_token,
+        cfg,
         base: format!(
             "{}/desktop/projects",
             cfg.effective_worker_url().trim_end_matches('/')
         ),
     };
     let sent = push(&api, conn);
-    let asked = REFRESH.swap(false, Ordering::SeqCst);
-    if refresh || asked || !matches!(sent, Ok(0)) {
+    if refresh || !matches!(sent, Ok(0)) {
         let pulled = api.list().and_then(|snapshot| match snapshot {
             Some(snapshot) => Ok(write(conn, |tx| merge(tx, snapshot, Utc::now()))?),
             None => Ok(()),
         });
         if let Err(e) = pulled {
-            if asked {
-                request_refresh();
-            }
+            request_refresh();
             return Err(sent.err().unwrap_or(e));
         }
     }
@@ -1366,7 +1365,7 @@ mod tests {
         // No network without a token.
         let client = Client::new();
         assert_eq!(sync(&client, &conn, &Config::default(), true).unwrap(), 0);
-        assert_eq!(pending(&conn), 4);
+        assert_eq!(pending(&conn), 5);
     }
 
     #[test]
@@ -1597,7 +1596,10 @@ mod tests {
         let conn = mem();
         assert_eq!(run_command(&conn, Some("Site")).unwrap(), "Working on Site");
         assert_eq!(run_command(&conn, Some("site")).unwrap(), "Working on Site");
+        assert_eq!(pending(&conn), 2);
         assert_eq!(run_command(&conn, None).unwrap(), "No project");
+        assert_eq!(run_command(&conn, None).unwrap(), "No project");
+        assert_eq!(pending(&conn), 4);
         assert_eq!(active(&conn), None);
         assert!(run_command(&conn, Some(" ")).is_err());
         for args in [
@@ -1664,6 +1666,133 @@ mod tests {
             asked
         });
         (config, thread)
+    }
+
+    #[test]
+    fn a_stale_repeat_beats_an_older_switch_delivered_late() {
+        let conn = mem();
+        let list = listing(json!([project("a", "A"), project("b", "B")]), Some("a"));
+        cache(&conn, list.clone());
+        assert!(switch(&conn, Some("a"), at(5)).unwrap().is_none());
+        assert_eq!(choose(&conn, "A", at(15)).unwrap(), Choice::AlreadyActive);
+        let (cfg, server) = worker(
+            2,
+            Box::new(move |line, body| {
+                if line == "get /desktop/projects" {
+                    return (200, list.clone());
+                }
+                assert_eq!(line, "post /desktop/projects/switch");
+                let changes = body["changes"].as_array().unwrap();
+                assert_eq!(changes.len(), 2);
+                assert_ne!(changes[0]["id"], changes[1]["id"]);
+                assert_eq!(changes[0]["atMs"], ms(5));
+                assert_eq!(changes[1]["atMs"], ms(15));
+                let late = json!({"atMs":ms(10), "projectId":"b"});
+                let latest = changes
+                    .iter()
+                    .chain([&late])
+                    .max_by_key(|row| row["atMs"].as_i64())
+                    .unwrap();
+                assert_eq!(latest["projectId"], "a");
+                (200, json!({"accepted":[changes[0]["id"],changes[1]["id"]]}))
+            }),
+        );
+        assert_eq!(sync(&Client::new(), &conn, &cfg, false).unwrap(), 2);
+        server.join().unwrap();
+        assert_eq!(active(&conn), some("A"));
+        assert_eq!(pending(&conn), 0);
+    }
+
+    #[test]
+    fn corrections_on_either_side_of_a_repeat_restore_their_own_history() {
+        let conn = mem();
+        choose_new(&conn, "A", 0);
+        let b = choose_new(&conn, "B", 30);
+        assert_eq!(choose(&conn, "B", at(40)).unwrap(), Choice::AlreadyActive);
+        set_since(&conn, &b, Some(10)).unwrap();
+        assert_eq!(
+            timeline(&conn, &[25, 35, 45]),
+            [some("B"), some("B"), some("B")]
+        );
+        set_since(&conn, &b, None).unwrap();
+        assert_eq!(
+            timeline(&conn, &[25, 35, 45]),
+            [some("A"), some("A"), some("B")]
+        );
+        let c = choose_new(&conn, "C", 50);
+        set_since(&conn, &c, Some(20)).unwrap();
+        assert_eq!(
+            timeline(&conn, &[35, 45, 55]),
+            [some("C"), some("C"), some("C")]
+        );
+        set_since(&conn, &c, None).unwrap();
+        assert_eq!(
+            timeline(&conn, &[35, 45, 55]),
+            [some("A"), some("B"), some("B")]
+        );
+    }
+
+    #[test]
+    fn a_hint_or_pick_during_a_slow_fetch_queues_one_more_fetch() {
+        use std::sync::mpsc;
+        use std::time::Duration as Wait;
+        for local in [false, true] {
+            let path = std::env::temp_dir().join(format!("clocked-{}.db", uuid::Uuid::new_v4()));
+            let conn = Connection::open(&path).unwrap();
+            crate::db::init_schema(&conn).unwrap();
+            let list = |id| listing(json!([project("a", "A"), project("b", "B")]), Some(id));
+            cache(&conn, list("a"));
+            let (begun, started) = mpsc::channel();
+            let (resume, paused) = mpsc::channel();
+            let mut first = true;
+            let (cfg, server) = worker(
+                if local { 3 } else { 2 },
+                Box::new(move |line, body| {
+                    if std::mem::take(&mut first) {
+                        begun.send(()).unwrap();
+                        paused.recv_timeout(Wait::from_secs(5)).unwrap();
+                        return (200, list("a"));
+                    }
+                    if line == "post /desktop/projects/switch" {
+                        assert_eq!(body["changes"][0]["projectId"], "b");
+                        return (200, json!({"accepted":[body["changes"][0]["id"]]}));
+                    }
+                    (200, list("b"))
+                }),
+            );
+            let mut queue = crate::sync::Queue::default();
+            assert!(queue.begin());
+            let config = cfg.clone();
+            let other = Connection::open(&path).unwrap();
+            let slow =
+                std::thread::spawn(move || sync(&Client::new(), &other, &config, true).unwrap());
+            started.recv_timeout(Wait::from_secs(5)).unwrap();
+            if local {
+                switch(&conn, Some("b"), at(10)).unwrap();
+            } else {
+                request_refresh();
+            }
+            assert!(!queue.begin());
+            assert!(!queue.begin());
+            resume.send(()).unwrap();
+            slow.join().unwrap();
+            assert!(queue.finish());
+            assert!(queue.begin());
+            sync(&Client::new(), &conn, &cfg, take_refresh()).unwrap();
+            assert!(!queue.finish());
+            assert_eq!(active(&conn), some("B"));
+            assert_eq!(pending(&conn), 0);
+            drop(conn);
+            std::fs::remove_file(path).unwrap();
+            let calls = server.join().unwrap();
+            assert_eq!(
+                calls
+                    .iter()
+                    .filter(|line| *line == "get /desktop/projects")
+                    .count(),
+                2
+            );
+        }
     }
 
     #[test]

@@ -18,6 +18,7 @@ mod inactivity;
 // LaunchAgent's KeepAlive (see `autostart`) covers it, so the module is Win-only.
 #[cfg(windows)]
 mod keepalive;
+mod live;
 mod media;
 mod owner;
 mod paths;

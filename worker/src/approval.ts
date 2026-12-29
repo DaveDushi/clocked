@@ -4,11 +4,16 @@
 import { sendAuthEmail } from "./email.js";
 import type { Env } from "./types";
 
+/** SQL that is true when the account in `userId` (a column or a parameter) is approved. */
+export function approvedSql(userId: string): string {
+  return `EXISTS (SELECT 1 FROM user_approval ap WHERE ap.userId = ${userId} AND ap.approvedAt <> '')`;
+}
+
 export async function isApproved(env: Env, userId: string): Promise<boolean> {
-  const row = await env.DB.prepare("SELECT approvedAt FROM user_approval WHERE userId = ?")
+  const row = await env.DB.prepare(`SELECT ${approvedSql("?")} AS approved`)
     .bind(userId)
-    .first<{ approvedAt: string | null }>();
-  return !!row?.approvedAt;
+    .first<{ approved: number }>();
+  return !!row?.approved;
 }
 
 /** Mark a user approved. Returns true if they were not approved before. */

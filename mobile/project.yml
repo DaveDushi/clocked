@@ -9,14 +9,16 @@ settings:
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
     SUPPORTS_XR_DESIGNED_FOR_IPHONE_IPAD: NO
     MARKETING_VERSION: "1.0"
-    CURRENT_PROJECT_VERSION: "5"
+    CURRENT_PROJECT_VERSION: "6"
     CLOCKED_ID: com.easytomanage.clocked
     DEVELOPMENT_TEAM: 7Y67BW3UKP
     CLOCKED_HOST: clocked.easytomanage.com
-    CODE_SIGN_ENTITLEMENTS: Clocked.entitlements
   configs:
     Debug:
       SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) DEBUG
+      APS_ENVIRONMENT: development
+    Release:
+      APS_ENVIRONMENT: production
 targets:
   Clocked:
     type: application
@@ -25,6 +27,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(CLOCKED_ID)
+        CODE_SIGN_ENTITLEMENTS: Clocked.entitlements
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
     info:
@@ -35,6 +38,7 @@ targets:
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ClockedGroup: group.$(CLOCKED_ID)
         ClockedServer: https://$(CLOCKED_HOST)
+        ClockedPushEnvironment: $(APS_ENVIRONMENT)
         NSSupportsLiveActivities: true
         ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
@@ -53,6 +57,7 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: $(CLOCKED_ID).widgets
+        CODE_SIGN_ENTITLEMENTS: Widgets.entitlements
         TARGETED_DEVICE_FAMILY: "1"
         SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) WIDGET_EXTENSION
         APPLICATION_EXTENSION_API_ONLY: YES

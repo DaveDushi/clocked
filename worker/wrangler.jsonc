@@ -2,7 +2,7 @@
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "clocked",
   "account_id": "11b42dee5d79818e2232c6a4c86d13e9",
-  "main": "src/index.ts",
+  "main": "src/entry.ts",
   "assets": { "directory": "./public" },
   "compatibility_date": "2026-07-01",
   // better-auth imports node:crypto / node:async_hooks at load, so enable Node compat.
@@ -24,6 +24,10 @@
       "migrations_dir": "migrations"
     }
   ],
+
+  // One object per account holds its live connections. See src/live-account.ts.
+  "durable_objects": { "bindings": [{ "name": "LIVE", "class_name": "LiveAccount" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["LiveAccount"] }],
 
   // Onboard clocked.easytomanage.com in edusi Email Sending before sending mail.
   "send_email": [{ "name": "EMAIL" }],
@@ -49,6 +53,10 @@
   // Optional Google OAuth:
   //   wrangler secret put GOOGLE_CLIENT_ID
   //   wrangler secret put GOOGLE_CLIENT_SECRET
+  // iPhone Lock Screen updates (off until all three are set):
+  //   wrangler secret put APNS_KEY             # contents of the .p8 key
+  //   wrangler secret put APNS_KEY_ID
+  //   wrangler secret put APNS_TEAM_ID
   // Legacy single-user bearer (off by default; only with ALLOW_LEGACY_BEARER_TOKEN=true):
   //   wrangler secret put BEARER_TOKEN
   // Marketing agent (optional X posting + manual run trigger):

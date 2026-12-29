@@ -4,6 +4,8 @@
  * one (or drop them), which breaks better-auth sign-out / session cookies.
  */
 export function withSecurityHeaders(res: Response, req?: Request): Response {
+  // Rebuilding an upgrade response would drop its socket.
+  if (res.status === 101 || res.webSocket) return res;
   const headers = new Headers();
 
   // Copy every header except Set-Cookie (handled separately).

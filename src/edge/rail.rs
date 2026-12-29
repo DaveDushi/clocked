@@ -42,7 +42,7 @@ pub enum RailAction {
     /// Finish or hide a project.
     Remove(String),
     Since(i64),
-    UndoSwitch,
+    UndoSwitch(Option<String>),
     UndoRemove,
     PickTeam,
     Pinned(bool),
@@ -384,7 +384,7 @@ impl Rail {
     /// Going straight back to the project before undoes the switch.
     fn switch(&self, project: Option<String>) -> RailAction {
         match self.start() {
-            Some(start) if start.previous == project => RailAction::UndoSwitch,
+            Some(start) if start.previous == project => RailAction::UndoSwitch(project),
             _ => RailAction::Switch(project),
         }
     }
@@ -653,8 +653,6 @@ impl Rail {
             RailHit::Row(i) => {
                 let row = row(self, i)?;
                 return Some(match &row.id {
-                    // Already on it.
-                    Some(_) if row.active => return None,
                     Some(id) => self.switch(Some(id.clone())),
                     None => Self::pick(&row),
                 });
@@ -952,8 +950,11 @@ mod tests {
         rail.step_start(true);
         assert_eq!(rail.start_action(), Some(RailAction::Since(8)));
         assert_eq!(rail.start_action(), None);
-        assert_eq!(rail.click(RailHit::Row(0)), None);
-        assert_eq!(rail.click(RailHit::Row(1)), Some(RailAction::UndoSwitch));
+        assert_eq!(rail.click(RailHit::Row(0)), switch_to("a"));
+        assert_eq!(
+            rail.click(RailHit::Row(1)),
+            Some(RailAction::UndoSwitch(Some("b".into())))
+        );
 
         for _ in 0..20 {
             rail.age(second, None, true);

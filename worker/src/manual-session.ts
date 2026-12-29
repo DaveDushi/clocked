@@ -1,3 +1,4 @@
+import { silent, type Announce } from "./live.js";
 import { sessionInScope, type SessionScope } from "./team-scope.js";
 import { buildTimesheet, timezoneForLocalDate, validTimezoneOr } from "./report.js";
 import { isValidCalendarDate, parsePeriodParam } from "./security.js";
@@ -65,7 +66,9 @@ export async function handleManualSession(
   actorId: string,
   timezone: string,
   scope: SessionScope,
+  announce: Announce = silent,
 ): Promise<Response> {
+  const changed = () => announce([userId], ["sessions"], { urgent: true });
   if (req.method === "GET") {
     const raw = url.searchParams.get("period");
     const period = raw ? parsePeriodParam(raw) : previousMonthPeriod(new Date(), timezone);
@@ -101,6 +104,7 @@ export async function handleManualSession(
     } catch {
       /* table may not exist until migration applied — delete still succeeded */
     }
+    changed();
     return json({ ok: true });
   }
 
@@ -119,6 +123,7 @@ export async function handleManualSession(
     )
       .bind(crypto.randomUUID(), bounds.start.toISOString(), bounds.end.toISOString(), dayTimezone, userId, actorId)
       .run();
+    changed();
     return json({ ok: true });
   }
 
@@ -152,6 +157,7 @@ export async function handleManualSession(
         userId, actorId, original.replaces_id ?? original.id,
       ),
     ]);
+    changed();
     return json({ ok: true, id: replacement });
   }
 

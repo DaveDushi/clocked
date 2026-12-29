@@ -1,4 +1,5 @@
 import type { Env } from "./types";
+import { silent, type Announce } from "./live.js";
 import { getActiveMembership, isManagerOf } from "./memberships.js";
 
 export type WorkingHours =
@@ -61,7 +62,7 @@ export async function effectiveWorkingHours(env: Env, userId: string): Promise<E
 }
 
 /** Called only after cookie authentication; authorization stays beside the writes. */
-export async function handleManagerWorkingHours(req: Request, env: Env, actorId: string): Promise<Response> {
+export async function handleManagerWorkingHours(req: Request, env: Env, actorId: string, announce: Announce = silent): Promise<Response> {
   const url = new URL(req.url);
   const orgId = url.searchParams.get("organizationId") ?? "";
   const targetId = url.searchParams.get("userId");
@@ -99,6 +100,7 @@ export async function handleManagerWorkingHours(req: Request, env: Env, actorId:
         ON CONFLICT(organizationId) DO UPDATE SET schedule = excluded.schedule`)
         .bind(orgId, JSON.stringify(schedule)).run();
     }
+    announce(targetId === null ? { team: orgId } : [targetId], ["policy"]);
   }
   const row = member
     ? await env.DB.prepare("SELECT schedule FROM member_working_hours WHERE membershipId = ?").bind(member.id).first<{ schedule: string }>()
