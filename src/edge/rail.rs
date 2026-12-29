@@ -653,8 +653,6 @@ impl Rail {
             RailHit::Row(i) => {
                 let row = row(self, i)?;
                 return Some(match &row.id {
-                    // Already on it.
-                    Some(_) if row.active => return None,
                     Some(id) => self.switch(Some(id.clone())),
                     None => Self::pick(&row),
                 });
@@ -952,7 +950,7 @@ mod tests {
         rail.step_start(true);
         assert_eq!(rail.start_action(), Some(RailAction::Since(8)));
         assert_eq!(rail.start_action(), None);
-        assert_eq!(rail.click(RailHit::Row(0)), None);
+        assert_eq!(rail.click(RailHit::Row(0)), switch_to("a"));
         assert_eq!(rail.click(RailHit::Row(1)), Some(RailAction::UndoSwitch));
 
         for _ in 0..20 {

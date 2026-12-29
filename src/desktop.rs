@@ -378,6 +378,16 @@ impl DesktopState {
         engine::decide_open(self.within_working_hours(now), self.after_hours_answer)
     }
 
+    pub fn wake(&mut self, reason: &'static str) -> Vec<Effect> {
+        crate::live::resume();
+        crate::projects::request_refresh();
+        let mut effects = self.open_event(reason);
+        if !effects.contains(&Effect::Sync) {
+            effects.push(Effect::Sync);
+        }
+        effects
+    }
+
     pub fn open_event(&mut self, reason: &'static str) -> Vec<Effect> {
         if self.paused {
             self.paused = false;
@@ -729,6 +739,7 @@ impl DesktopState {
 
     pub fn reload(&mut self) {
         self.config = Config::load();
+        crate::live::configure(&self.config);
     }
 
     /// Store the account a browser sign-in connected, keeping other settings.

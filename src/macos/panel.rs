@@ -41,7 +41,7 @@ pub fn set_timer(timer: Retained<NSTimer>) {
     wake(0.);
 }
 
-fn wake(seconds: f64) {
+pub(super) fn wake(seconds: f64) {
     TIMER.with_borrow(|slot| {
         if let Some(timer) = slot {
             timer.setFireDate(&NSDate::dateWithTimeIntervalSinceNow(seconds));

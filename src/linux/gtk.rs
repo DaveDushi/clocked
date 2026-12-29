@@ -227,6 +227,19 @@ pub fn separator(menu: Widget) {
     }
 }
 
+pub fn on_map(widget: Widget, callback: Callback, data: *mut c_void) {
+    unsafe {
+        g_signal_connect_data(
+            widget,
+            c"map".as_ptr(),
+            callback as *const () as *const c_void,
+            data,
+            ptr::null(),
+            0,
+        );
+    }
+}
+
 pub fn show_all(widget: Widget) {
     unsafe { gtk_widget_show_all(widget) }
 }

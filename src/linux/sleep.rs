@@ -52,6 +52,7 @@ fn monitor(sender: Sender<Request>, wake_ui: impl Fn()) -> Result<(), Box<dyn st
             // Releasing the fd lets logind finish sleeping, including when offline.
             drop(inhibitor.take());
         } else {
+            wake_ui();
             inhibitor = Some(inhibit(&proxy)?);
         }
     }

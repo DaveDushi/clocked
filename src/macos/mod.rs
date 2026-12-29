@@ -24,8 +24,6 @@ use crate::{
 };
 use objc2_foundation::NSPoint;
 
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 use std::time::Duration;
 
 /// Blocking-sync budget on quit/power-off, mirroring the Windows shutdown path.
@@ -37,7 +35,7 @@ const SHUTDOWN_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 /// close analog of the Windows `AppState` so the two can converge on `engine`.
 pub struct AppState {
     core: crate::desktop::DesktopState,
-    syncing: Arc<AtomicBool>,
+    sync: crate::sync::Queue,
     board: Board,
     actions: Actions,
     shortcut: Option<hotkey::Hotkey>,
@@ -75,7 +73,7 @@ impl AppState {
             actions: Actions::default(),
             shortcut: None,
             menu: None,
-            syncing: Arc::new(AtomicBool::new(false)),
+            sync: Default::default(),
             shown_projects: None,
         }
     }
@@ -108,16 +106,17 @@ impl AppState {
             }
             return;
         }
-        if self.syncing.swap(true, Ordering::SeqCst) {
+        if !self.sync.begin() {
             if manual {
                 runloop::notify("clocked", "Sync already in progress…");
             }
             return;
         }
-        runloop::spawn_sync(self.core.config.clone(), Arc::clone(&self.syncing), manual);
+        crate::sync::spawn(self.core.config.clone(), manual, runloop::sync_done);
     }
 
     pub(crate) fn on_startup(&mut self) {
+        crate::live::start(&self.core.config, runloop::live_hint);
         let effects = self.core.startup(true);
         self.apply_effects(effects);
         self.check_for_updates();
@@ -241,7 +240,7 @@ impl AppState {
     }
 
     pub(crate) fn open_cmd(&mut self, reason: &'static str) {
-        let effects = self.core.open_event(reason);
+        let effects = self.core.wake(reason);
         self.apply_effects(effects);
     }
 

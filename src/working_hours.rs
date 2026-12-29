@@ -110,10 +110,8 @@ pub fn pull(
         return Ok(0);
     }
     let endpoint = cfg.effective_worker_url().trim_end_matches('/');
-    let response = client
-        .get(format!("{endpoint}/desktop/working-hours"))
-        .bearer_auth(&cfg.bearer_token)
-        .send()?;
+    let request = client.get(format!("{endpoint}/desktop/working-hours"));
+    let response = crate::live::send(cfg, request)?;
     match response.status().as_u16() {
         404 => return Ok(0), // Older self-hosted Workers do not have this endpoint.
         401 | 403 => {
