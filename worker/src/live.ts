@@ -1,3 +1,4 @@
+import { approvedSql } from "./approval.js";
 import type { Env } from "./types";
 
 // Tells an account's connected devices that something changed. A hint carries no
@@ -47,7 +48,7 @@ export function announce(
       : ["SELECT userId FROM member WHERE organizationId = ?", who.team];
     const users = (await env.DB.prepare(`SELECT DISTINCT t.userId AS id,
         EXISTS (SELECT 1 FROM live_activity a WHERE a.user_id = t.userId) AS activity
-      FROM api_token t WHERE t.userId IN (${filter})`).bind(value).all<{ id: string; activity: number }>()).results;
+      FROM api_token t WHERE t.userId IN (${filter}) AND ${approvedSql("t.userId")}`).bind(value).all<{ id: string; activity: number }>()).results;
     const visible = push && (what.includes("projects") || what.includes("sessions"));
     for (let i = 0; i < users.length; i += BATCH) {
       const sent = await Promise.allSettled(users.slice(i, i + BATCH).flatMap(({ id, activity }) => [

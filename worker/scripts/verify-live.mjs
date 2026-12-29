@@ -49,8 +49,9 @@ const salt = randomBytes(16);
 const hash = `pbkdf2$100000$${salt.toString("base64")}$${pbkdf2Sync(password, salt, 100000, 32, "sha256").toString("base64")}`;
 const devices = {};
 const sql = [];
-for (const [user, names] of Object.entries({ boss: ["desk"], ann: ["laptop", "phone"], waiting: ["pending"] })) {
-  sql.push(`INSERT INTO user(id,name,email,emailVerified,createdAt,updatedAt) VALUES('${user}','${user}','${user}@example.test',1,1,1);
+for (const [user, names] of Object.entries({ boss: ["desk"], ann: ["laptop", "phone"], waiting: ["pending"], operator: ["console"] })) {
+  const email = user === "operator" ? "ddusi@easytomanage.com" : user + "@example.test"; // the operator is recognised by address
+  sql.push(`INSERT INTO user(id,name,email,emailVerified,createdAt,updatedAt) VALUES('${user}','${user}','${email}',1,1,1);
     INSERT INTO account(id,accountId,providerId,userId,password,createdAt,updatedAt) VALUES('${user}','${user}','credential','${user}','${hash}',1,1);`);
   if (user !== "waiting") sql.push(`INSERT INTO user_approval(userId,approvedAt) VALUES('${user}',datetime('now'));`);
   for (const name of names) {
@@ -137,6 +138,12 @@ async function send(name, path, body, method = "POST") {
   assert.equal(response.status, 200, await response.clone().text());
   return response.json();
 }
+async function signIn(email) {
+  const response = await fetch(base + "/api/auth/sign-in/email", { method: "POST", headers: { origin: base, "content-type": "application/json" },
+    body: JSON.stringify({ email, password }) });
+  assert.equal(response.status, 200);
+  return response.headers.getSetCookie().map((value) => value.split(";")[0]).join("; ");
+}
 async function pushed(count) {
   for (let i = 0; i < 100 && pushes.length < count; i++) await delay(20);
   assert.equal(pushes.length, count);
@@ -188,7 +195,7 @@ try {
   await send("phone", "/mobile/projects/switch", { scope: "", projectId: "research" });
   assert.equal(await phone.next(), hint("projects"));
   await laptop.next(); await laptop.next();
-  await delay(200);
+  await delay(1200); // a second push within a second waits for the next one
   assert.equal(pushes.length, 2, "the phone that switched redraws itself");
 
   // A manager's change reaches the whole team, and nobody was told about ann's own changes.
@@ -200,10 +207,19 @@ try {
   await send("laptop", "/mobile/sessions", { action: "stop", id: shiftId });
   assert.equal(await phone.next(), hint("sessions"));
   assert.equal(await laptop.next(), hint("sessions"));
-  for (let i = 0; i < 50 && pushes.at(-1).aps.event !== "end"; i++) await delay(20);
+  for (let i = 0; i < 100 && pushes.at(-1).aps.event !== "end"; i++) await delay(20);
   assert.equal(pushes.at(-1).aps.event, "end");
   const stamps = pushes.map((push) => push.aps.timestamp);
   assert.ok(stamps.every((stamp, i) => !i || stamp > stamps[i - 1]), "timestamps increase");
+
+  // A new team is announced once, after it has become a team.
+  const operator = await connect("console", "/desktop/live");
+  const created = await fetch(base + "/api/team/create", { method: "POST", body: JSON.stringify({ name: "Crew" }),
+    headers: { cookie: await signIn("ddusi@easytomanage.com"), origin: base, "content-type": "application/json" } });
+  assert.equal(created.status, 200, await created.clone().text());
+  assert.equal(await operator.next(), hint("projects", "policy"));
+  await delay(300);
+  assert.deepEqual(operator.messages, []);
 
   // Two sockets may share a token. Clients send nothing but ping.
   const second = await connect("laptop", "/desktop/live");
@@ -216,10 +232,7 @@ try {
   const deskClose = await watchClose("desk", "/desktop/live");
 
   // Revoking one device closes only its sockets.
-  const signIn = await fetch(base + "/api/auth/sign-in/email", { method: "POST", headers: { origin: base, "content-type": "application/json" },
-    body: JSON.stringify({ email: "ann@example.test", password }) });
-  assert.equal(signIn.status, 200);
-  const cookie = signIn.headers.getSetCookie().map((value) => value.split(";")[0]).join("; ");
+  const cookie = await signIn("ann@example.test");
   const revoked = await fetch(base + "/api/tokens/" + devices.laptop.id, { method: "DELETE", headers: { cookie, origin: base } });
   assert.equal(revoked.status, 200);
   assert.equal(await laptopClose(), 4001);

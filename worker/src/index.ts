@@ -50,6 +50,7 @@ import { dutyEnabled, getWorkerEditPermission, canMutateSessions, getSelfEditPer
 import { buildTeamOverview, parseSelection, sendTeamTimesheets } from "./team-overview";
 import { getEffectiveDelivery, getTeamDelivery, handleDeliverySettings } from "./delivery";
 import {
+  forgetActivities,
   getOrCreateToken,
   listTokens,
   MAX_DEVICE_TOKENS,
@@ -557,8 +558,7 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
     if (body.confirm !== "DELETE") {
       return json({ error: 'send { "confirm": "DELETE" } to proceed' }, 400);
     }
-    await deleteUserClockedData(env, user.id);
-    closeLive(env, ctx, user.id, null);
+    await deleteUserClockedData(env, user.id, ctx);
     return json({ ok: true });
   }
 
@@ -825,7 +825,10 @@ async function handleDataExport(env: Env, user: SessionUser): Promise<Response> 
 }
 
 /** Wipe product data for a user (sessions, activity, tokens, settings). */
-async function deleteUserClockedData(env: Env, userId: string): Promise<void> {
+async function deleteUserClockedData(env: Env, userId: string, ctx?: Background): Promise<void> {
+  const tokens = await env.DB.prepare("DELETE FROM api_token WHERE userId = ?").bind(userId).run();
+  if (tokens.meta.changes) closeLive(env, ctx, userId, null);
+  await forgetActivities(env, userId, null);
   await env.DB.batch([
     env.DB.prepare("DELETE FROM project_change WHERE user_id=?").bind(userId),
     env.DB.prepare("DELETE FROM project_override WHERE user_id=?").bind(userId),
@@ -835,8 +838,6 @@ async function deleteUserClockedData(env: Env, userId: string): Promise<void> {
     env.DB.prepare("DELETE FROM tzav8 WHERE user_id = ?").bind(userId),
     env.DB.prepare(`DELETE FROM mobile_session WHERE user_id = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId),
-    env.DB.prepare(`DELETE FROM api_token WHERE userId = ?`).bind(userId),
-    env.DB.prepare(`DELETE FROM live_activity WHERE user_id = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM user_settings WHERE userId = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM settings WHERE instr(key, ?) = 1`).bind(`user:${userId}:sent:`),
     env.DB.prepare(`DELETE FROM session_deletions WHERE user_id = ?`).bind(userId),

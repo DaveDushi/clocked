@@ -1,3 +1,4 @@
+import { approvedSql } from "./approval.js";
 import { capMobileSessions, findShift, MOBILE_SESSION_CAP_MS, type MobileSession } from "./mobile-sessions.js";
 import { activeProjects } from "./projects.js";
 import type { Env } from "./types";
@@ -82,15 +83,19 @@ async function shownProjects(env: Env, userId: string): Promise<ContentState> {
 export class ActivityPusher {
   private lastTimestamp = 0;
   private running: Promise<void> | null = null;
-  private sendingExcept: string | null = null;
+  private sending: { except: string | null } | null = null;
   private next: { except: string | null; urgent: boolean } | null = null;
 
-  constructor(private readonly env: Env, private readonly now: () => number = Date.now) {}
+  constructor(
+    private readonly env: Env,
+    private readonly now: () => number = Date.now,
+    private readonly wait: (ms: number) => Promise<void> = (ms) => new Promise((done) => setTimeout(done, ms)),
+  ) {}
 
   push(userId: string, except: string | null, urgent: boolean): Promise<void> {
     // A send already under way may carry older state to `except`, so that phone
     // is only skipped again if the running send skips it too.
-    const others = [...(this.running ? [this.sendingExcept] : []), ...(this.next ? [this.next.except] : [])];
+    const others = [this.sending, this.next].flatMap((send) => send ? [send.except] : []);
     this.next = {
       except: others.every((other) => other === except) ? except : null,
       urgent: urgent || !!this.next?.urgent,
@@ -100,24 +105,36 @@ export class ActivityPusher {
 
   private async drain(userId: string): Promise<void> {
     while (this.next) {
+      // iOS drops an update that is not newer than the last one it applied, and
+      // timestamps are whole seconds. Requests made while waiting join this send.
+      const early = (this.lastTimestamp + 1) * 1000 - this.now();
+      if (early > 0) {
+        await this.wait(early);
+        continue;
+      }
       const { except, urgent } = this.next;
       this.next = null;
-      this.sendingExcept = except;
+      this.sending = { except };
       try {
         await this.send(userId, except, urgent);
       } catch (e) {
         console.error("activity push failed:", String((e as Error)?.message ?? e));
       }
+      this.sending = null;
     }
     this.running = null;
+  }
+
+  private async recipients(userId: string, except: string | null): Promise<ActivityRow[]> {
+    return (await this.env.DB.prepare(`SELECT a.device_id, a.shift_id, a.token, a.environment
+      FROM live_activity a JOIN api_token t ON t.id = a.device_id AND t.userId = a.user_id
+      WHERE a.user_id = ? AND a.device_id IS NOT ? AND ${approvedSql("a.user_id")}`).bind(userId, except).all<ActivityRow>()).results;
   }
 
   private async send(userId: string, except: string | null, urgent: boolean): Promise<void> {
     const { env } = this;
     if (!env.APNS_KEY || !env.APNS_KEY_ID || !env.APNS_TEAM_ID) return;
-    const rows = (await env.DB.prepare(`SELECT a.device_id, a.shift_id, a.token, a.environment
-      FROM live_activity a JOIN api_token t ON t.id = a.device_id AND t.userId = a.user_id
-      WHERE a.user_id = ? AND a.device_id IS NOT ?`).bind(userId, except).all<ActivityRow>()).results;
+    const rows = await this.recipients(userId, except);
     if (!rows.length) return;
     const now = this.now();
     await capMobileSessions(env, now, userId);
@@ -125,9 +142,12 @@ export class ActivityPusher {
     if (!signin) return;
     const projects = await shownProjects(env, userId);
     const states = await Promise.all(rows.map((row) => contentState(env, userId, row.shift_id, projects, now)));
-    // iOS drops an update that is not newer than the last one it applied.
-    const timestamp = this.lastTimestamp = Math.max(Math.floor(now / 1000), this.lastTimestamp + 1);
-    const results = await Promise.allSettled(rows.map((row, i) => this.deliver(row, states[i], timestamp, signin, urgent)));
+    // A device may have been revoked, or its token replaced, while the state was read.
+    const still = new Set((await this.recipients(userId, except)).map((row) => JSON.stringify(row)));
+    const sends = rows.map((row, i) => ({ row, state: states[i] })).filter(({ row }) => still.has(JSON.stringify(row)));
+    if (!sends.length) return;
+    const timestamp = this.lastTimestamp = Math.floor(now / 1000);
+    const results = await Promise.allSettled(sends.map(({ row, state }) => this.deliver(row, state, timestamp, signin, urgent)));
     for (const result of results) {
       if (result.status === "rejected") console.error("apns request failed:", String(result.reason?.name ?? "error"));
     }

@@ -72,7 +72,8 @@ export async function ensureTeamOrg(
       .replace(/^-+|-+$/g, "")
       .slice(0, 36) || "team";
   const slug = base + "-" + Math.random().toString(36).slice(2, 6);
-  const created = await makeAuth(env, ctx).api.createOrganization({
+  // Without LIVE the create hook stays quiet. The team is announced below, once promoted.
+  const created = await makeAuth({ ...env, LIVE: undefined }).api.createOrganization({
     body: { name: label, slug },
     headers: req.headers,
   });

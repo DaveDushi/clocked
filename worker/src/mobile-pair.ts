@@ -2,7 +2,7 @@ import { isApproved } from "./approval.js";
 import { closeLive, type Background } from "./live.js";
 import { clientIp, rateLimitAllowDurable } from "./rate-limit.js";
 import { timingSafeEqual } from "./security.js";
-import { generateToken, hashToken, MAX_DEVICE_TOKENS, normalizeDeviceName, tokenPrefix } from "./tokens.js";
+import { forgetActivities, generateToken, hashToken, MAX_DEVICE_TOKENS, normalizeDeviceName, tokenPrefix } from "./tokens.js";
 import type { Env } from "./types";
 
 // App sign-in: the browser confirms the account and gets a one-time code, and
@@ -119,7 +119,7 @@ export async function handleMobileDisconnect(req: Request, env: Env, ctx?: Backg
   ).bind(await hashToken(token), token).first<{ id: string; userId: string }>();
   if (revoked) {
     closeLive(env, ctx, revoked.userId, revoked.id);
-    await env.DB.prepare("DELETE FROM live_activity WHERE device_id = ?").bind(revoked.id).run();
+    await forgetActivities(env, revoked.userId, revoked.id);
   }
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
 }

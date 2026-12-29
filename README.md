@@ -249,6 +249,7 @@ npm run deploy
 The production Worker and D1 database are in **Edusi@easytomanage.com's Account**.
 The site is <https://clocked.easytomanage.com>. Deploy from `worker` with
 `npm run deploy`; the root `deploy.ps1` publishes desktop releases separately.
+Apply new D1 migrations with `npm run migrate:remote` before you deploy.
 
 To finish outbound email setup, onboard **clocked.easytomanage.com** under
 **Compute > Email Service > Email Sending** in edusi. The configured sender is
@@ -382,8 +383,9 @@ The Worker only says what changed. Devices then fetch it from the usual
 endpoints, so older app versions keep working and nothing depends on the
 connection.
 
-To roll it out, apply `0034_live_activity.sql` and deploy the Worker. That deploy
-creates the Durable Object class, so `wrangler rollback` cannot go back past it.
+To roll it out, apply `0034_live_activity.sql` first, then deploy the Worker. The
+new code reads that table for every change it announces. The deploy creates the
+Durable Object class, so `wrangler rollback` cannot go back past it.
 
 iPhone Lock Screen updates also need an APNs key from the Apple Developer
 account. Create a key with **Apple Push Notifications service** enabled for both

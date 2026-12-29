@@ -33,7 +33,9 @@ async function fixture(t, respond) {
   const act = async (action, id = SHIFT) => (await (await handleMobileSessions(new Request("https://x.test/mobile/sessions",
     { method: "POST", body: JSON.stringify({ action, id }) }), env, "ann", clock.now)).json()).sessions;
   const rows = () => sqlite.prepare("SELECT device_id, shift_id, token FROM live_activity ORDER BY device_id").all().map((r) => ({ ...r }));
-  return { env, sqlite, apns, phone, clock, register, act, rows, pusher: new ActivityPusher(env, () => clock.now) };
+  const waits = [];
+  const wait = async (ms) => { waits.push(ms); clock.now += ms; };
+  return { env, sqlite, apns, phone, clock, register, act, rows, waits, pusher: new ActivityPusher(env, () => clock.now, wait) };
 }
 
 test("one row follows a shift through pause, resume and switch, and the payloads match the app's fixture", async (t) => {
@@ -111,11 +113,61 @@ test("overlapping pushes run one at a time, in order, from fresh state", async (
   // The phone is not skipped: the send already under way carried state from before its change.
   assert.deepEqual(apns.pushes.map((p) => [p.body.aps["content-state"].projectName, p.headers["apns-priority"]]), [["Design", "5"], ["Third", "10"]]);
   const [a, b] = apns.pushes.map((p) => p.body.aps.timestamp);
-  assert.equal(b, a + 1, "later within one second is still newer");
+  assert.equal(b, a + 1, "later within one second waits to be newer");
+});
+
+test("a send never runs ahead of the clock, and requests made while it waits join it", async (t) => {
+  const { sqlite, apns, clock, register, act, waits, phone, env, pusher } = await fixture(t);
+  await act("start");
+  register();
+  clock.now += 400;
+  await pusher.push("ann", null, true);
+  assert.deepEqual(waits, [], "the first push goes out at once");
+  const waited = pusher.push("ann", phone.id, true);
+  sqlite.exec("UPDATE projects SET name='Later' WHERE id='p-design'");
+  await Promise.all([waited, pusher.push("ann", null, false)]);
+  assert.deepEqual(waits, [600]);
+  assert.deepEqual(apns.pushes.map((p) => p.body.aps.timestamp), [T0 / 1000, T0 / 1000 + 1]);
+  assert.equal(apns.pushes[1].body.aps["content-state"].projectName, "Later", "state is read after the wait");
+  assert.equal(apns.pushes[1].headers["apns-priority"], "10");
+  clock.now += 1000;
+  await pusher.push("ann", null, true);
+  assert.deepEqual(waits, [600], "nothing to wait for after a second of quiet");
+
+  // The wait happens between sends, so the phone that made both changes is still skipped.
+  const tablet = await mintToken(env, "ann", "Second iPhone");
+  register(tablet.id, SHIFT, "cd".repeat(40));
+  apns.pushes.length = 0;
+  await Promise.all([pusher.push("ann", phone.id, true), pusher.push("ann", phone.id, true)]);
+  assert.deepEqual(apns.pushes.map((p) => p.path.slice(-2)), ["cd"]);
+});
+
+test("a phone revoked, replaced or losing approval while the state is read gets nothing", async (t) => {
+  const { env, sqlite, apns, register, act, phone, clock } = await fixture(t);
+  await act("start");
+  const tablet = await mintToken(env, "ann", "Second iPhone");
+  const targets = async (change) => {
+    register();
+    register(tablet.id, SHIFT, "cd".repeat(40));
+    let reads = 0;
+    const DB = { ...env.DB, prepare(sql) {
+      if (sql.includes("FROM live_activity a") && ++reads === 2) sqlite.exec(change);
+      return env.DB.prepare(sql);
+    } };
+    clock.now += 1000;
+    await new ActivityPusher({ ...env, DB }, () => clock.now).push("ann", null, true);
+    assert.equal(reads, 2);
+    return apns.pushes.splice(0).map((p) => p.path.slice(-2)).sort();
+  };
+  assert.deepEqual(await targets("SELECT 1"), ["ab", "cd"]);
+  assert.deepEqual(await targets(`UPDATE live_activity SET token='${"ef".repeat(40)}' WHERE device_id='${phone.id}'`), ["cd"]);
+  assert.deepEqual(await targets(`UPDATE live_activity SET environment='production' WHERE device_id='${phone.id}'`), ["cd"]);
+  assert.deepEqual(await targets(`DELETE FROM api_token WHERE id='${phone.id}'`), ["cd"]);
+  assert.deepEqual(await targets("UPDATE user_approval SET approvedAt=NULL WHERE userId='ann'"), []);
 });
 
 test("the phone that made a change is skipped until another device's change is merged in", async (t) => {
-  const { env, apns, register, act, pusher, phone } = await fixture(t);
+  const { env, apns, register, act, pusher, phone, clock } = await fixture(t);
   const tablet = await mintToken(env, "ann", "Second iPhone");
   await act("start");
   register();
@@ -123,8 +175,10 @@ test("the phone that made a change is skipped until another device's change is m
   const targets = () => apns.pushes.splice(0).map((p) => p.path.slice(-2)).sort();
   await pusher.push("ann", phone.id, true);
   assert.deepEqual(targets(), ["cd"]);
+  clock.now += 1000;
   await Promise.all([pusher.push("ann", phone.id, true), pusher.push("ann", phone.id, true)]);
   assert.deepEqual(targets(), ["cd", "cd"]);
+  clock.now += 1000;
   await Promise.all([pusher.push("ann", phone.id, true), pusher.push("ann", tablet.id, true)]);
   assert.deepEqual(targets(), ["ab", "cd", "cd"]);
 });

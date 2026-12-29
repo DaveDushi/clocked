@@ -1,6 +1,6 @@
 -- Push tokens for running Lock Screen activities, one per phone and shift.
--- device_id has no foreign key: upgrading a legacy token deletes and reinserts
--- its row under the same id. Senders join api_token, so a revoked phone gets nothing.
+-- Rows may outlive their device, since cleanup after a revoke is best effort.
+-- Senders join api_token, so a revoked phone gets nothing.
 CREATE TABLE live_activity (
   device_id   TEXT NOT NULL,
   shift_id    TEXT NOT NULL,

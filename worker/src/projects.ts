@@ -100,10 +100,9 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
     const accepted: string[] = [], writes: D1PreparedStatement[] = [];
     // A retry may arrive after a project was archived. Acknowledge a
     // previously saved switch without writing it again or reviving the label.
-    const saved = await db.prepare("SELECT id,organization_id,project_id FROM project_change WHERE user_id=? AND id IN (SELECT value FROM json_each(?))")
-      .bind(userId,JSON.stringify(items.map(item => item?.id).filter(validId)))
-      .all<{id:string;organization_id:string|null;project_id:string|null}>();
-    const seen = new Map(saved.results.map(row => [row.id,row]));
+    const savedSwitches = async (ids: string[]) => new Map((await db.prepare("SELECT id,user_id,organization_id,project_id FROM project_change WHERE id IN (SELECT value FROM json_each(?))")
+      .bind(JSON.stringify(ids)).all<{id:string;user_id:string;organization_id:string|null;project_id:string|null}>()).results.map(row => [row.id,row]));
+    const seen = await savedSwitches(items.map(item => item?.id).filter(validId));
     const available = new Map<string,Set<string>>();
     let last = active;
     for (const item of items) {
@@ -113,21 +112,26 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
       if (!validId(id) || !timestamp(atMs)) return error("Invalid switch");
       const previous = seen.get(id);
       if (previous) {
-        if (previous.project_id !== projectId || (previous.organization_id ?? "") !== scope) return error("Conflicting switch id",409);
+        if (previous.user_id !== userId || previous.project_id !== projectId || (previous.organization_id ?? "") !== scope) return error("Conflicting switch id",409);
       } else {
         if (projectId !== null) {
           if (!available.has(scope)) available.set(scope,new Set((await list(scope)).filter(p => p.archivedAt === null).map(p => p.id)));
           if (!available.get(scope)!.has(projectId)) return error("Invalid switch");
         }
         writes.push(change(id,scope,projectId,atMs));
-        seen.set(id,{id,organization_id:scope || null,project_id:projectId});
+        seen.set(id,{id,user_id:userId,organization_id:scope || null,project_id:projectId});
       }
       accepted.push(id);
       last = scope;
     }
     if (writes.length) {
-      await db.batch(writes);
-      announce([userId],["projects"],{urgent:true});
+      const wrote = (await db.batch(writes)).map(result => result.meta.changes > 0);
+      if (wrote.includes(true)) announce([userId],["projects"],{urgent:true});
+      if (wrote.includes(false)) {
+        // Someone saved one of these ids since the check above. Our own retry is fine.
+        const stored = await savedSwitches(accepted);
+        if (accepted.some(id => stored.get(id)?.user_id !== userId)) return error("Conflicting switch id",409);
+      }
     }
     return Response.json({ ok:true, accepted, activeProjectId:await current(last) });
   }

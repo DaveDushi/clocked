@@ -31,8 +31,8 @@ async function fixture(t) {
   for (const id of ["boss", "ann", "solo"]) tokens[id] = await mintToken(env, id, id + " device");
   const cookies = {};
   let ip = 0;
-  const send = async (path, { method = "GET", body, headers = {} } = {}) => {
-    const text = body === undefined ? undefined : JSON.stringify(body);
+  const send = async (path, { method = "GET", body, raw, headers = {} } = {}) => {
+    const text = body === undefined ? raw : JSON.stringify(body);
     const response = await worker.fetch(new Request(base + path, { method, body: text,
       headers: { origin: base, "content-type": "application/json", "x-forwarded-for": `192.0.2.${++ip % 250}`, ...headers } }), env, ctx);
     await ctx.settle();
@@ -55,11 +55,11 @@ async function fixture(t) {
     assert.equal(response.status, status, await response.clone().text());
     return live.take().filter((c) => c.what).map((c) => `${c.user}:${c.what}`).sort();
   };
-  return { env, sqlite, live, ctx, tokens, send, web, app, hints };
+  return { env, sqlite, live, ctx, tokens, cookies, send, web, app, hints };
 }
 
 test("every announced change reaches exactly the accounts it affects", async (t) => {
-  const { sqlite, web, app, hints } = await fixture(t);
+  const { sqlite, live, cookies, send, web, app, hints } = await fixture(t);
   const team = ["ann:projects", "boss:projects"];
   const policy = ["ann:policy", "boss:policy"];
   const org = "?organizationId=team";
@@ -100,6 +100,18 @@ test("every announced change reaches exactly the accounts it affects", async (t)
   const duty = { start: "2026-09-01", end: "2026-09-02" };
   assert.deepEqual(await hints(web("ann", "/api/tzav8", duty)), ["ann:sessions"]);
   assert.deepEqual(await hints(web("ann", "/api/tzav8", duty)), [], "saving the same dates writes nothing");
+  const file = "/api/tzav8/document?start=2026-09-01&end=2026-09-02&kind=callup&name=order";
+  const pdf = "%PDF-1.4 test";
+  const upload = (content) => send(file, { method: "POST", raw: content, headers: { cookie: cookies.ann, "content-length": String(content.length) } });
+  live.take();
+  const uploaded = await upload(pdf);
+  assert.equal(uploaded.status, 201);
+  assert.deepEqual(live.take(), [{ user: "ann", what: ["sessions"] }]);
+  assert.deepEqual(await hints(upload("not a document"), 400), []);
+  const document = "/api/tzav8/document?id=" + (await uploaded.json()).id;
+  assert.deepEqual(await hints(web("boss", document, undefined, "DELETE")), [], "someone else's document");
+  assert.deepEqual(await hints(web("ann", document, undefined, "DELETE")), ["ann:sessions"]);
+  assert.deepEqual(await hints(web("ann", document, undefined, "DELETE")), [], "already deleted");
   assert.deepEqual(await hints(web("ann", "/api/tzav8", duty, "DELETE")), ["ann:sessions"]);
   const delivery = { recipients: ["r@x.test"], sendTimezone: "Europe/Berlin" };
   assert.deepEqual(await hints(web("boss", "/api/team/settings" + org, delivery)), ["ann:sessions", "boss:sessions"]);
@@ -169,7 +181,8 @@ test("the operator creating a team is announced once it is a team", async (t) =>
   const sent = await hints(worker.fetch(new Request(base + "/api/team/create", { method: "POST",
     headers: { origin: base, cookie, "content-type": "application/json" }, body: JSON.stringify({ name: "Crew" }) }), env, ctx)
     .then(async (r) => { await ctx.settle(); return r; }));
-  assert.ok(sent.length >= 1 && sent.every((hint) => hint === "solo:projects,policy"));
+  assert.deepEqual(sent, ["solo:projects,policy"]);
+  assert.equal(sqlite.prepare("SELECT json_extract(metadata, '$.plan') AS plan FROM organization WHERE name='Crew'").get().plan, "team");
 });
 
 test("revoking, rotating, disconnecting and deleting close sockets and forget push tokens", async (t) => {
@@ -197,9 +210,49 @@ test("revoking, rotating, disconnecting and deleting close sockets and forget pu
   assert.deepEqual(closes(), [{ user: "boss", close: null }]);
   assert.deepEqual(devices(), []);
   activity("any", "boss");
+  sqlite.exec("CREATE TEMP TRIGGER broken BEFORE DELETE ON live_activity BEGIN SELECT RAISE(ABORT, 'unavailable'); END");
+  const errors = t.mock.method(console, "error", () => {});
   assert.equal((await web("boss", "/api/account/delete", { confirm: "DELETE" })).status, 200);
   assert.deepEqual(closes(), [{ user: "boss", close: null }]);
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM api_token WHERE userId='boss'").get().n, 0, "signed out even when cleanup fails");
+  assert.equal(errors.mock.callCount(), 1);
+  assert.deepEqual(devices(), ["any"]);
+  sqlite.exec("DROP TRIGGER broken");
+  assert.equal((await web("boss", "/api/account/delete", { confirm: "DELETE" })).status, 200);
   assert.deepEqual(devices(), []);
+  assert.deepEqual(closes(), [], "no devices left, so the object is not called");
+});
+
+test("an account without approval gets no hints, even by way of its team", async (t) => {
+  const { sqlite, live, ctx, env, web, hints } = await fixture(t);
+  const rename = (name) => web("boss", "/api/auth/organization/update", { organizationId: "team", data: { name } });
+  for (const withdraw of ["UPDATE user_approval SET approvedAt=NULL WHERE userId='ann'", "DELETE FROM user_approval WHERE userId='ann'"]) {
+    sqlite.exec(withdraw);
+    assert.deepEqual(await hints(rename(withdraw.slice(0, 6))), ["boss:projects,policy"]);
+    announce(env, ctx, ["ann"], ["projects"]);
+    await ctx.settle();
+    assert.deepEqual(live.take(), []);
+  }
+});
+
+test("a switch id belongs to the account that used it first", async (t) => {
+  const { env, sqlite, app, hints } = await fixture(t);
+  const change = (id) => ({ id, scope: "", projectId: null });
+  const path = "/desktop/projects/switch";
+  assert.deepEqual(await hints(app("ann", path, change("shared-id"))), ["ann:projects"]);
+  assert.deepEqual(await hints(app("ann", path, change("shared-id"))), []);
+  assert.deepEqual(await hints(app("solo", path, { changes: [change("solo-id"), change("shared-id")] }), 409), []);
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM project_change WHERE user_id='solo'").get().n, 0);
+
+  // The id is taken after it was checked, by this account's own retry or by another account.
+  const { DB } = env;
+  for (const [user, id, status] of [["solo", "race-own", 200], ["ann", "race-other", 409]]) {
+    env.DB = { ...DB, batch(statements) {
+      sqlite.prepare("INSERT INTO project_change(id,user_id,at_ms,created_at) VALUES(?,?,1,1)").run(id, user);
+      return DB.batch(statements);
+    } };
+    assert.deepEqual(await hints(app("solo", path, change(id)), status), []);
+  }
 });
 
 test("live routes check the upgrade, the token and approval, and pass on only the device", async (t) => {
@@ -227,7 +280,8 @@ test("announce batches accounts and survives a failing one", async (t) => {
   t.after(() => sqlite.close());
   const ids = Array.from({ length: 45 }, (_, i) => "u" + i);
   for (const id of ids) sqlite.exec(`INSERT INTO user(id,name,email,emailVerified,createdAt,updatedAt) VALUES('${id}','','${id}@x.test',1,1,1);
-    INSERT INTO api_token(token,userId,createdAt,id) VALUES('${id}-a','${id}','2026','${id}-a'),('${id}-b','${id}','2026','${id}-b')`);
+    INSERT INTO api_token(token,userId,createdAt,id) VALUES('${id}-a','${id}','2026','${id}-a'),('${id}-b','${id}','2026','${id}-b');
+    INSERT INTO user_approval(userId,approvedAt) VALUES('${id}','2026')`);
   let active = 0, peak = 0;
   const told = [], errors = [];
   t.mock.method(console, "error", (...args) => errors.push(args.join(" ")));
