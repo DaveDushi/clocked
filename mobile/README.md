@@ -2,6 +2,8 @@
 
 Clocked records only sessions you start. Start and stop require a connection. The server supplies both timestamps and uses the phone’s time zone at clock-in. The timer keeps displaying elapsed time while offline. After a failed tap, pull to refresh to confirm what reached the server.
 
+The **Timesheet** tab shows the same month as the web dashboard, including time recorded on your computers: totals, each day's sessions and breaks, overtime, and Tzav 8 and vacation days. Someone in more than one team can filter by team. It is read-only and needs a connection. Corrections to computer sessions, team management and sending timesheets stay on the web.
+
 ## Test with a Mac and Simulator
 
 Use Xcode 16 or newer with an iOS 18 or newer iPhone runtime, Node 24 and XcodeGen. From the repository root, run
@@ -22,10 +24,11 @@ Tap **Sign in to Clocked**, use the simulator email and password printed in Term
 3. Add the small Home Screen widget and a rectangular or circular Lock Screen widget. Start from one and stop from the other. Check that a second start leaves the original start time intact.
 4. Add Clocked in Control Center. On a supported iPhone, assign **Toggle Clock** under Settings → Action Button → Shortcut. Test both with Clocked in the background. Test a locked phone and check the expanded Dynamic Island button on hardware.
 5. Disconnect the network before clocking out. Check that the app shows the error and keeps the last confirmed session. Reconnect, refresh, and clock out if still active.
+6. Open **Timesheet**. Check that the month total matches the web dashboard, open a day, and step back a month.
 
 ## Run on an iPhone
 
-Physical devices use the HTTPS host in `project.yml`. Use a staging Worker for device tests. Apply [migration 0030](../worker/migrations/0030_mobile_sessions.sql) and [migration 0031](../worker/migrations/0031_mobile_breaks.sql) before deploying the updated Worker. Set `CLOCKED_HOST` to the host without a scheme, and choose a unique `CLOCKED_ID` if necessary. Regenerate with `cd mobile && xcodegen generate`. Select your signing team for both targets and provision the same App Group, `group.<CLOCKED_ID>`, for both. Enable Live Activities for Clocked.
+Physical devices use the HTTPS host in `project.yml`. Use a staging Worker for device tests. Apply [migration 0030](../worker/migrations/0030_mobile_sessions.sql) and [migration 0031](../worker/migrations/0031_mobile_breaks.sql) before deploying the updated Worker. Deploy the Worker before shipping the app, because the Timesheet tab needs `/mobile/hours`. Set `CLOCKED_HOST` to the host without a scheme, and choose a unique `CLOCKED_ID` if necessary. Regenerate with `cd mobile && xcodegen generate`. Select your signing team for both targets and provision the same App Group, `group.<CLOCKED_ID>`, for both. Enable Live Activities for Clocked.
 
 Tap **Sign in to Clocked** and use your existing account in the browser. Check the email shown before choosing **Connect iPhone**. Clocked returns to the app with a single-use code that expires in two minutes. The app exchanges it with its private PKCE verifier and saves the resulting device credential in Keychain. Widgets use a shared session cache.
 

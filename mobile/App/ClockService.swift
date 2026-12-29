@@ -3,7 +3,7 @@ import Foundation
 import WidgetKit
 
 enum ClockError: LocalizedError {
-    case signIn, deviceLimit, signOut
+    case signIn, deviceLimit, signOut, hours
     case unauthorized, keychain, conflict, unavailable, invalidEdit, busy, restricted, pending, paused, rateLimited
 
     var errorDescription: String? {
@@ -11,6 +11,7 @@ enum ClockError: LocalizedError {
         case .signIn: "Sign-in expired or was interrupted. Please sign in again."
         case .deviceLimit: "Remove an unused device in Clocked web settings, then sign in again."
         case .signOut: "Couldn’t revoke this device. Check your connection and try again."
+        case .hours: "Couldn’t load your timesheet. Check your connection and try again."
         case .unauthorized: "This device is no longer connected. Sign in again."
         case .keychain: "Unlock your iPhone to access the device token."
         case .conflict: "The session changed. Check the latest times in Clocked."
@@ -103,6 +104,28 @@ actor ClockService {
     func refresh() async throws {
         guard SessionStore.isConnected, !changing else { return }
         try await sync()
+    }
+
+    /// The account's timesheet, computers included. Never cached on the phone.
+    func hours(period: String?, work: String?) async throws -> Hours {
+        var url = Self.serverURL.appending(path: "mobile/hours")
+        url.append(queryItems: [period.map { URLQueryItem(name: "period", value: $0) },
+                                work.map { URLQueryItem(name: "work", value: $0) }].compactMap { $0 })
+        var request = URLRequest(url: url, timeoutInterval: 15)
+        request.setValue("Bearer " + (try DeviceToken.read()), forHTTPHeaderField: "Authorization")
+        guard let (data, response) = try? await client.data(for: request) else { throw ClockError.hours }
+        switch (response as? HTTPURLResponse)?.statusCode {
+        case 200:
+            guard let hours = try? JSONDecoder().decode(Hours.self, from: data) else { throw ClockError.hours }
+            return hours
+        case 401:
+            // A session refresh signs this phone out when its token was revoked.
+            try? await refresh()
+            throw ClockError.unauthorized
+        case 403: throw ClockError.pending
+        case 429: throw ClockError.rateLimited
+        default: throw ClockError.hours
+        }
     }
 
     func start() async throws {

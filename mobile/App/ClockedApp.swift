@@ -34,27 +34,15 @@ private struct ClockScreen: View {
     private var active: PhoneSession? { sessions.first { $0.end == nil } }
 
     var body: some View {
-        NavigationStack {
-            Group {
-                if connected {
-                    ScrollView {
-                        VStack(spacing: 30) {
-                            header
-                            feedback
-                            timer
-                            history
-                        }
-                        .padding(22)
-                        .frame(maxWidth: 480)
-                        .frame(maxWidth: .infinity)
-                    }
-                    .refreshable { await refresh() }
-                } else {
-                    welcome
+        Group {
+            if connected {
+                TabView {
+                    Tab("Clock", systemImage: "clock") { clock }
+                    Tab("Timesheet", systemImage: "calendar") { HoursScreen(hasRunningSession: active != nil) }
                 }
+            } else {
+                welcome.background(Color.clockInk.ignoresSafeArea())
             }
-            .background(Color.clockInk.ignoresSafeArea())
-            .toolbar(.hidden, for: .navigationBar)
         }
         .sheet(isPresented: $settings) {
             AccountSheet(running: active != nil) {
@@ -79,6 +67,22 @@ private struct ClockScreen: View {
             guard !Task.isCancelled else { return }
             readCache()
         }
+    }
+
+    private var clock: some View {
+        ScrollView {
+            VStack(spacing: 30) {
+                header
+                feedback
+                timer
+                history
+            }
+            .padding(22)
+            .frame(maxWidth: 480)
+            .frame(maxWidth: .infinity)
+        }
+        .refreshable { await refresh() }
+        .background(Color.clockInk.ignoresSafeArea())
     }
 
     private var header: some View {
@@ -212,9 +216,9 @@ private struct ClockScreen: View {
             sessionList("Needs review", rows: flagged)
         }
         if !recent.isEmpty {
-            sessionList("Recent sessions", rows: recent)
+            sessionList("Recent phone sessions", rows: recent)
         } else if completed.isEmpty {
-            Text("Completed sessions will appear here.")
+            Text("Completed phone sessions will appear here.")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)

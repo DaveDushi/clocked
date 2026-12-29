@@ -33,11 +33,11 @@ import {
 import { buildAndSendReport, buildTeamReport, sendScheduledReports } from "./email";
 import { handleActivityIngest } from "./activity";
 import { handleIngest } from "./ingest";
-import { buildTimesheet, vacationDates, weekStart } from "./report";
-import { readSent } from "./sent-log";
+import { buildTimesheet } from "./report";
+import { handleHours, handleMobileHours, ownReport, resolvePeriod } from "./hours";
 import { handleManagerTimePolicy } from "./time-policy.js";
 import { breakStats } from "./break-stats";
-import { handleDocument, payrollDocuments } from "./tzav8-documents";
+import { handleDocument } from "./tzav8-documents";
 import { handleDuty, dutyDetails } from "./tzav8";
 import { handleManualSession } from "./manual-session";
 import { capMobileSessions, handleMobileSessions } from "./mobile-sessions";
@@ -55,7 +55,6 @@ import {
   rotateToken,
   userIdForToken,
 } from "./tokens";
-import { localYMD, previousMonthPeriod } from "./time";
 import { orgPlan, planCap, planLabel } from "./plans";
 import { ensureTeamOrg } from "./teams";
 import { handleAdminApprove, isApproved } from "./approval";
@@ -269,27 +268,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
   if (url.pathname === "/api/hours" && req.method === "GET") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
-    const options = await ownReport(env,user,url);
-    const period = resolvePeriod(url, options.timezone);
-    if (!period) return json({ error: "invalid period" }, 400);
-    const { report, projects, sessions, recordedDays } = await buildTimesheet({
-      env, period, userId: user.id, ...options,
-    });
-    const documents = await payrollDocuments(env, user.id, report.tzav8 ?? [], options.organizationId);
-    const today = localYMD(new Date(), options.timezone);
-    const date = `${today.y}-${String(today.m).padStart(2, "0")}-${String(today.d).padStart(2, "0")}`;
-    // The week can begin in the previous month, so it is totalled on its own.
-    const week = date.startsWith(period)
-      ? (await buildTimesheet({ env, period: weekStart(date), userId: user.id, ...options, includeProjects: false })).report.totalMinutes : null;
-    const membership = await getPrimaryMembership(env, user.id);
-    const [own, team] = await Promise.all([
-      readSent(env, { kind: "personal", id: user.id }, period),
-      membership ? readSent(env, { kind: "team", id: membership.organizationId }, period) : Promise.resolve<Record<string, string>>({}),
-    ]);
-    const sent = [own[user.id], team[user.id]].filter(Boolean).sort().at(-1) ?? null;
-    return json({ ...report, documents, projects, sessions, recordedDays, stats: breakStats(recordedDays),
-      today: date, sent, ...(week === null ? {} : { weekMinutes: week }),
-      vacation: recordedDays.length || report.tzav8 ? vacationDates(report.days) : [] });
+    return handleHours(url, env, user);
   }
 
   // The account holder's own year. Managers have no equivalent for their team.
@@ -644,7 +623,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
   if (req.method === "POST" && url.pathname === "/desktop/exchange") return handleDesktopExchange(req, env);
   if (req.method === "POST" && url.pathname === "/mobile/exchange") return handleMobileExchange(req, env);
   if (req.method === "POST" && url.pathname === "/mobile/disconnect") return handleMobileDisconnect(req, env);
-  if (url.pathname === "/mobile/sessions") {
+  if (url.pathname === "/mobile/sessions" || (url.pathname === "/mobile/hours" && req.method === "GET")) {
     if (!(await rateLimitAllowDurable(env.DB, `mobile:${ip}`, 120, 60_000))) {
       return json({ error: "too many requests" }, 429);
     }
@@ -655,7 +634,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
       return json({ error: "too many requests" }, 429);
     }
     if (!(await isApproved(env, userId))) return json({ error: "account pending approval" }, 403);
-    return handleMobileSessions(req, env, userId);
+    return url.pathname === "/mobile/hours" ? handleMobileHours(url, env, userId) : handleMobileSessions(req, env, userId);
   }
   if (req.method === "POST" && url.pathname === "/sessions") {
     if (!(await rateLimitAllowDurable(env.DB, `sessions:${ip}`, 60, 60_000))) {
@@ -697,26 +676,10 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
   return json({ error: "not found" }, 404);
 }
 
-function resolvePeriod(url: URL, timezone: string): string | null {
-  const raw = url.searchParams.get("period");
-  if (raw == null || raw === "") return previousMonthPeriod(new Date(), timezone);
-  return parsePeriodParam(raw);
-}
-
 interface SessionUser {
   id: string;
   email: string;
   emailVerified: boolean;
-}
-
-async function ownReport(env: Env,user: SessionUser,url: URL) {
-  const selected = url.searchParams.get("work");
-  const work = selected === null ? null : await workState(env,user.id);
-  const organizationId = work?.teams.find(t=>t.id===selected)?.id;
-  const {schedule} = organizationId ? await getTeamDelivery(env,organizationId)
-    : await getEffectiveDelivery(env,{userId:user.id,email:user.email});
-  const scope = work ? workScope(work.changes,selected || null) : {kind:"personal" as const};
-  return {scope,organizationId,timezone:schedule.timezone};
 }
 
 /** The logged-in user from the better-auth session cookie, or null. */
