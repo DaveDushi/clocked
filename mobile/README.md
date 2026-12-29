@@ -28,7 +28,7 @@ The check runs the Swift tests for sessions, projects, the timesheet and live sy
 Tap **Sign in to Clocked**, use the simulator email and password printed in Terminal, then choose **Connect iPhone**. Check that the browser closes and the timer appears. Tap the account icon to verify the email and server. Sign out and repeat to check reconnection. Restarting the local server creates a fresh account and invalidates earlier credentials. The **Local simulator** disclosure also accepts the printed test token for isolated UI checks. Never enter production credentials in this test build.
 
 1. Under **Needs review**, shorten the eight-hour session, save and pull to refresh. It should appear in recent sessions.
-2. Clock in. Check that the Live Activity shows elapsed time, then clock out from the Lock Screen and verify the completed row.
+2. Clock in. Check that the Live Activity shows elapsed time and that the Dynamic Island names the current project, if there is one. Then clock out from the Lock Screen and verify the completed row.
 3. Add the small Home Screen widget and a rectangular or circular Lock Screen widget. Start from one and stop from the other. Check that a second start leaves the original start time intact.
 4. Add Clocked in Control Center. On a supported iPhone, assign **Toggle Clock** under Settings → Action Button → Shortcut. Test both with Clocked in the background. Test a locked phone and check the expanded Dynamic Island button on hardware.
 5. Disconnect the network before clocking out. Check that the app shows the error and keeps the last confirmed session. Reconnect, refresh, and clock out if still active.
@@ -62,7 +62,7 @@ Check these by hand on a phone, because Simulator cannot prove them:
 
 - The phone and laptop run independently. Closed intervals enter the existing timesheet calculation, which counts their union. Corrections preserve the server-timed phone record.
 - Add **Pause or Resume** as a separate Lock Screen control alongside **Clocked**. When off the clock it offers Clock In.
-- Tap Pause in the app, Live Activity or rectangular Lock Screen widget. The timer freezes until Resume. Clock Out during a break ends work at the pause. Each stretch of work appears separately in history and reports. Breaks do not extend the eight-hour limit.
+- Tap Pause in the app, Live Activity, small Home Screen widget or rectangular Lock Screen widget. The circular widget only clocks in and out. The timer freezes until Resume. Pause and Resume show at once and the server's times replace the phone's when they arrive. If the server refuses or cannot be reached, the change is undone and Clocked shows the error. Clock Out during a break ends work at the pause. Each stretch of work appears separately in history and reports. Breaks do not extend the eight-hour limit.
 - The server closes a session at eight hours even if the app never runs again. The existing minute cron or the next phone request applies the exact cutoff. No reminder notifications, Screen Time access or background usage monitoring.
 - The app lists the last seven days of completed phone sessions plus every unresolved cap. You can confirm or shorten capped sessions. Ordinary edits respect team permissions.
 - App Intents run in the app process so a control can start a Live Activity without opening the UI. iOS controls Live Activity visibility. Disabling or dismissing it leaves tracking active.

@@ -69,10 +69,13 @@ enum SessionStore {
         set { UserDefaults.standard.set(newValue, forKey: "accountEmail") }
     }
 
+    static var list: SessionList? {
+        guard let data = defaults.data(forKey: "sessions") else { return nil }
+        return try? JSONDecoder().decode(SessionList.self, from: data)
+    }
+
     static func sessions(at date: Date) -> [PhoneSession] {
-        guard let data = defaults.data(forKey: "sessions"),
-              let list = try? JSONDecoder().decode(SessionList.self, from: data) else { return [] }
-        return list.resolved(at: date)
+        list?.resolved(at: date) ?? []
     }
 
     static func active(at date: Date) -> PhoneSession? {

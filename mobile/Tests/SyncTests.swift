@@ -19,6 +19,8 @@ enum SyncTests {
     static func run() async throws {
         defer { UserDefaults.standard.removePersistentDomain(forName: SessionStore.testGroup) }
         try await actionsDrawTheServersProject()
+        try await breaksDrawBeforeTheServerAnswers()
+        try await failedBreakIsUndone()
         try await failedRefetchKeepsWhatIsShown()
         try await failedSwapRefetchDrawsTheSwap()
         try await startUploadsItsToken()
@@ -90,6 +92,46 @@ enum SyncTests {
         state = await screen.state
         let sent = await server.switches
         precondition(state.projectName == "Writing" && sent == ["team/research"])
+    }
+
+    private static func breaksDrawBeforeTheServerAnswers() async throws {
+        let (service, server, screen, _) = try await setUp(server: "design", paused: true)
+        await server.edit { $0.writeDelay = .milliseconds(200) }
+        // Three quick taps, all naming the session that was on screen at first.
+        var sending: [Task<Void, Error>] = []
+        for paused in [false, true, false] {
+            let change = try await service.drawBreak(paused: paused, sessionID: "s")
+            let state = await screen.state
+            let active = SessionStore.active(at: .now)
+            precondition(state.current?.paused == paused && active?.paused == paused)
+            // One minute worked before the first break.
+            precondition((60..<62).contains(active!.elapsed(at: .now)))
+            sending.append(Task { try await service.sendBreak(change) })
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        // An earlier reply must not undo a later tap.
+        try await sending[0].value
+        precondition(SessionStore.active(at: .now)?.paused == false)
+        for task in sending { try await task.value }
+        let state = await screen.state
+        let sessions = await server.sessions
+        precondition(sessions.last?.paused == false && sessions.last?.endMs == nil && sessions.count == 3)
+        precondition(state.current == sessions.last && SessionStore.active(at: .now) == sessions.last)
+    }
+
+    private static func failedBreakIsUndone() async throws {
+        let (service, server, screen, _) = try await setUp(server: "design")
+        await server.edit {
+            $0.failWrites = true
+            $0.failReads = true
+        }
+        do {
+            try await service.setPaused(true, sessionID: "s")
+            fatalError("Expected the break to fail")
+        } catch ClockError.unavailable {}
+        let state = await screen.state
+        precondition(state.current?.paused == false && SessionStore.active(at: .now)?.paused == false)
+        precondition(SessionStore.lastError != nil)
     }
 
     private static func failedRefetchKeepsWhatIsShown() async throws {
@@ -236,6 +278,8 @@ private actor FakeServer {
     var projects: ProjectSnapshot
     var picks: [(String, Int64)] = []
     var failReads = false
+    var failWrites = false
+    var writeDelay: Duration = .zero
     var revoked = false
     var delay: Duration = .zero
     var laterSwitch: String?
@@ -268,6 +312,8 @@ private actor FakeServer {
             if delay > .zero { try await Task.sleep(for: delay) }
             return answer(data)
         }
+        if failWrites { throw URLError(.timedOut) }
+        if writeDelay > .zero { try await Task.sleep(for: writeDelay) }
         let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
         switch path {
         case "/mobile/sessions":
@@ -302,8 +348,10 @@ private actor FakeServer {
             sessions[index] = PhoneSession(id: id, startMs: old.startMs, endMs: old.pausedMs ?? now,
                                            needsReview: false, shiftId: old.shiftId)
             if action == "resume" {
-                sessions.append(PhoneSession(id: "resumed", startMs: now, endMs: nil, needsReview: false,
-                                             shiftId: old.shiftId ?? old.id, shiftStartMs: old.startMs))
+                let worked = (old.workedMs ?? 0) + (old.pausedMs ?? now) - old.startMs
+                sessions.append(PhoneSession(id: id == "s" ? "resumed" : id + "-resumed", startMs: now, endMs: nil, needsReview: false,
+                                             shiftId: old.shiftId ?? old.id, shiftStartMs: old.shiftStartMs ?? old.startMs,
+                                             workedMs: worked))
             }
         default: break
         }

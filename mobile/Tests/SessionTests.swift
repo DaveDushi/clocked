@@ -30,6 +30,14 @@ struct SessionTests {
         running.pausedMs = nil
         precondition(running.elapsed(at: Date(timeIntervalSince1970: 6)) == 4)
         precondition(running.resolved(at: deadline).endMs == 28_801_000)
+        let first = before[0]
+        let onBreak = first.onBreak(true, atMs: 7000)
+        precondition(onBreak.pausedMs == 7000 && onBreak.onBreak(true, atMs: 9000) == onBreak)
+        let resumed = onBreak.onBreak(false, atMs: 10_000)
+        precondition(resumed.shiftStart == first.start && resumed.deadline == first.deadline && !resumed.paused)
+        precondition(resumed.elapsed(at: Date(timeIntervalSince1970: 11)) == 5)
+        precondition(resumed.onBreak(true, atMs: 12_000).elapsed(at: deadline) == 6)
+        precondition(list.sessions[0].onBreak(true, atMs: 7000) == list.sessions[0])
         print("Phone session tests passed")
         try ProjectTests.run()
         try HoursTests.run()

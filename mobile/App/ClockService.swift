@@ -26,6 +26,14 @@ enum ClockError: LocalizedError {
     }
 }
 
+/// A pause or resume that is on screen but not yet confirmed by the server.
+struct BreakChange: Sendable {
+    let id = UUID()
+    let sessionID: String
+    let paused: Bool
+    let atMs = Int64(Date().timeIntervalSince1970 * 1000)
+}
+
 private struct Change: Encodable {
     let action: String
     var id: String
@@ -63,6 +71,10 @@ actor ClockService {
     private var fetching: Task<Latest, Never>?
     /// The shift whose Live Activity was started here and may not have reached the server yet.
     private var unregistered: String?
+    /// Breaks still on their way to the server. They are drawn over whatever it last returned.
+    private var breaks: [BreakChange] = []
+    /// What the server last returned, without `breaks`.
+    private var confirmed: SessionList?
 
     init(screen: any LockScreen, send: @escaping Send = { try await ClockService.client.data(for: $0) },
          openSocket: @escaping @Sendable (URLRequest) -> any LiveSocket = { WebSocket($0) }) {
@@ -137,6 +149,7 @@ actor ClockService {
         do { list = try latest.sessions.get() } catch { throw error as? ClockError ?? .unavailable }
         let replacing = SessionStore.isConnected
         try DeviceToken.save(token)
+        breaks = []
         if replacing {
             listener?.cancel()
             unregistered = nil
@@ -460,7 +473,35 @@ actor ClockService {
     }
 
     func setPaused(_ paused: Bool, sessionID: String) async throws {
-        try await act(.session(Change(action: paused ? "pause" : "resume", id: sessionID)))
+        try await sendBreak(drawBreak(paused: paused, sessionID: sessionID))
+    }
+
+    /// Shows the break at once, even while another change is waiting for the server.
+    /// Follow it with `sendBreak`.
+    func drawBreak(paused: Bool, sessionID: String) async throws -> BreakChange {
+        let change = BreakChange(sessionID: sessionID, paused: paused)
+        if confirmed == nil { confirmed = SessionStore.list }
+        breaks.append(change)
+        guard let confirmed else { return change }
+        try SessionStore.save(drawn(confirmed))
+        await screen.reloadWidgets()
+        for activity in await screen.shown() {
+            guard let active = SessionStore.active(at: .now),
+                  (active.shiftId ?? active.id) == activity.sessionID else { continue }
+            var state = activity.state
+            state.current = active
+            await screen.update(activity.id, to: state, staleDate: active.deadline)
+        }
+        return change
+    }
+
+    func sendBreak(_ change: BreakChange) async throws {
+        try await act(.session(Change(action: change.paused ? "pause" : "resume", id: change.sessionID)),
+                      settling: change)
+    }
+
+    private func drawn(_ list: SessionList) -> SessionList {
+        breaks.reduce(list) { $0.onBreak($1.paused, atMs: $1.atMs) }
     }
 
     func toggle() async throws {
@@ -488,7 +529,7 @@ actor ClockService {
 
     /// Sends one change, then draws what the server holds rather than what this phone last saw.
     /// Once the change itself succeeded, a failed refetch does not undo it.
-    private func act(_ action: Action) async throws {
+    private func act(_ action: Action, settling drawn: BreakChange? = nil) async throws {
         await enter()
         defer { leave() }
         revision += 1
@@ -501,11 +542,18 @@ actor ClockService {
         case .session(var change):
             do {
                 change.id = currentID(of: change)
-                list = try await request(token: token.get(), change: change)
+                let reply = try await request(token: token.get(), change: change)
+                breaks.removeAll { $0.id == drawn?.id }
+                confirmed = reply
+                list = reply
             } catch {
-                if case ClockError.conflict = error, let token = try? token.get() {
+                breaks.removeAll { $0.id == drawn?.id }
+                let failure = error as? ClockError
+                if failure == .conflict || (drawn != nil && failure != .unauthorized), let token = try? token.get() {
+                    // A break that timed out may still have reached the server.
                     let latest = await fetchLatest(token: token, timeout: 5)
-                    try await publish(try? latest.sessions.get(), try? latest.projects.get())
+                    try await publish((try? latest.sessions.get()) ?? (drawn == nil ? nil : confirmed),
+                                      try? latest.projects.get())
                 }
                 throw try await record(error)
             }
@@ -524,7 +572,7 @@ actor ClockService {
 
     /// Resuming gives the session a new id, so a button drawn before that still names the old one.
     private func currentID(of change: Change) -> String {
-        guard change.action == "stop" || change.action == "pause" else { return change.id }
+        guard ["stop", "pause", "resume"].contains(change.action) else { return change.id }
         let sessions = SessionStore.sessions(at: .now)
         guard let named = sessions.first(where: { $0.id == change.id }), named.end != nil,
               let active = sessions.first(where: { $0.end == nil }),
@@ -551,6 +599,8 @@ actor ClockService {
         listener = nil
         await tokens?.reset()
         tokens = nil
+        breaks = []
+        confirmed = nil
         try SessionStore.save(nil)
         await screen.reloadWidgets()
         for activity in await screen.shown() { await end(activity, in: nil) }
@@ -588,13 +638,18 @@ actor ClockService {
                          activeId: confirmed.activeProjectId)
             try SessionStore.saveProjects(cached)
         }
-        if let list { try SessionStore.save(list) }
+        if let list {
+            self.confirmed = list
+            try SessionStore.save(drawn(list))
+        }
         await screen.reloadWidgets()
 
         let cached = SessionStore.projects
+        let shown = await screen.shown()
+        // Read last, so a break drawn meanwhile is not overwritten.
         let active = SessionStore.active(at: Date())
         var running = false
-        for activity in await screen.shown() {
+        for activity in shown {
             let isActive = active.map { ($0.shiftId ?? $0.id) == activity.sessionID } ?? false
             if let list, !isActive || running {
                 await end(activity, in: list)

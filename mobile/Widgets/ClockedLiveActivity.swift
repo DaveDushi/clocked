@@ -51,7 +51,7 @@ struct ClockedLiveActivity: Widget {
                     .padding(.horizontal, 6)
                 }
             } compactLeading: {
-                display.icon
+                display.compactProject
             } compactTrailing: {
                 display.time.font(.caption.bold()).frame(width: 56)
             } minimal: {
@@ -101,6 +101,25 @@ private struct SessionDisplay {
                 Circle().fill(Color.project(context.state.projectColor)).frame(width: 8, height: 8)
                 Text(name).font(.subheadline.weight(.medium)).lineLimit(1)
             }
+        }
+    }
+
+    /// The Dynamic Island grows to fit its text, so a long name is cut short.
+    @ViewBuilder var compactProject: some View {
+        if let name = context.state.projectName {
+            HStack(spacing: 4) {
+                if paused || ended || capped {
+                    icon
+                } else {
+                    Circle().fill(Color.project(context.state.projectColor)).frame(width: 8, height: 8)
+                }
+                Text(name.count > 9 ? String(name.prefix(8)) + "…" : name)
+                    .font(.caption.bold()).lineLimit(1)
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(status + ", " + name)
+        } else {
+            icon
         }
     }
 

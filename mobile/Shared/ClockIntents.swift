@@ -47,8 +47,7 @@ struct BreakIntent: LiveActivityIntent {
     func perform() async throws -> some IntentResult {
         #if !WIDGET_EXTENSION
         if let id = sessionID {
-            let paused = pause
-            try await inApp { try await $0.setPaused(paused, sessionID: id) }
+            try await ClockService.changeBreak(paused: pause, sessionID: id)
         } else {
             try await inApp { try await $0.start() }
         }

@@ -128,7 +128,7 @@ private struct ClockedWidget: Widget {
                 .containerBackground(for: .widget) { Color.clockInk }
         }
         .configurationDisplayName("Clocked")
-        .description("Clock in or out and see your running time.")
+        .description("Clock in or out, take a break and see your running time.")
         .supportedFamilies([.systemSmall, .accessoryRectangular, .accessoryCircular])
     }
 }
@@ -173,12 +173,56 @@ private struct ClockFace: View {
                     }
                 }
                 .buttonStyle(.plain)
+            } else if family == .systemSmall {
+                VStack(alignment: .leading, spacing: 4) {
+                    summary
+                    HStack(spacing: 8) {
+                        Button(intent: BreakIntent(session)) {
+                            Label(session.paused ? "Resume" : "Pause",
+                                  systemImage: session.paused ? "play.fill" : "pause.fill")
+                                .font(.subheadline.bold())
+                                .frame(maxWidth: .infinity, minHeight: 40)
+                                .foregroundStyle(Color.clockInk)
+                                .background(Color.clockAmber, in: Capsule())
+                        }
+                        Button(intent: ClockOutIntent(sessionID: session.id)) {
+                            Label("Clock Out", systemImage: "stop.fill").labelStyle(.iconOnly)
+                                .font(.subheadline.bold())
+                                .frame(width: 40, height: 40)
+                                .background(.white.opacity(0.16), in: Circle())
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+                .foregroundStyle(.white)
             } else {
                 Button(intent: ClockOutIntent(sessionID: session.id)) { face }.buttonStyle(.plain)
             }
         } else {
             Button(intent: ClockInIntent()) { face }.buttonStyle(.plain)
         }
+    }
+
+    @ViewBuilder private var summary: some View {
+        Label(entry.hasError ? "Check Clocked" : entry.session?.paused == true ? "On break" : "Clocked",
+              systemImage: entry.hasError ? "exclamationmark.triangle" : "clock")
+            .font(.subheadline.bold()).foregroundStyle(Color.clockAmber)
+        Spacer(minLength: 0)
+        if let session = entry.session {
+            if let project = entry.project {
+                HStack(spacing: 5) {
+                    Circle().fill(Color.project(project.color)).frame(width: 7, height: 7)
+                    Text(project.name).font(.caption)
+                }
+            }
+            WorkTime(session: session)
+                .font(.system(size: 30, weight: .medium, design: .rounded))
+        } else {
+            Text("Off the clock").font(.headline)
+        }
+        Spacer(minLength: 0)
     }
 
     @ViewBuilder private var face: some View {
@@ -203,23 +247,7 @@ private struct ClockFace: View {
             .contentShape(Rectangle())
         default:
             VStack(alignment: .leading, spacing: 4) {
-                Label(entry.hasError ? "Check Clocked" : entry.session?.paused == true ? "On break" : "Clocked",
-                      systemImage: entry.hasError ? "exclamationmark.triangle" : "clock")
-                    .font(.subheadline.bold()).foregroundStyle(Color.clockAmber)
-                Spacer(minLength: 0)
-                if let session = entry.session {
-                    if let project = entry.project {
-                        HStack(spacing: 5) {
-                            Circle().fill(Color.project(project.color)).frame(width: 7, height: 7)
-                            Text(project.name).font(.caption)
-                        }
-                    }
-                    WorkTime(session: session)
-                        .font(.system(size: 30, weight: .medium, design: .rounded))
-                } else {
-                    Text("Off the clock").font(.headline)
-                }
-                Spacer(minLength: 0)
+                summary
                 Label(title, systemImage: symbol)
                     .font(.subheadline.bold())
                     .frame(maxWidth: .infinity, minHeight: 36)

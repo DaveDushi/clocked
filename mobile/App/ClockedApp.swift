@@ -212,9 +212,7 @@ private struct ClockScreen: View {
             }
             if let current {
                 Button {
-                    perform {
-                        try await ClockService.shared.setPaused(!current.paused, sessionID: current.id)
-                    }
+                    setPaused(!current.paused, sessionID: current.id)
                 } label: {
                     Label(current.paused ? "Resume" : "Pause", systemImage: current.paused ? "play.fill" : "pause.fill")
                         .font(.headline)
@@ -339,6 +337,19 @@ private struct ClockScreen: View {
             readCache()
         } catch {
             if !Task.isCancelled && connected { message = error.localizedDescription }
+        }
+    }
+
+    /// Unlike `perform`, leaves the buttons enabled. The change is on screen before the server answers.
+    private func setPaused(_ paused: Bool, sessionID: String) {
+        message = nil
+        Task {
+            do {
+                try await ClockService.changeBreak(paused: paused, sessionID: sessionID).value
+            } catch {
+                readCache()
+                message = error.localizedDescription
+            }
         }
     }
 
