@@ -575,6 +575,14 @@ impl DesktopState {
             crate::logln!("sign-in save error: {e}");
             return vec![Effect::Notify(format!("Could not save your sign-in: {e}"))];
         }
+        crate::account::save(
+            &self.conn,
+            &config,
+            &crate::account::AccountInfo {
+                name: signed_in.name,
+                email: signed_in.email.clone(),
+            },
+        );
         self.reload();
         vec![
             Effect::Notify(format!("Signed in as {}.", signed_in.email)),

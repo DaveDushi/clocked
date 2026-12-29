@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
+import { runnerImport } from "vite";
 import { makeAuth } from "../.tmp-test/auth-server.js";
 import { dashboardResponse } from "../.tmp-test/dashboard.js";
 import { handleDesktopExchange, handleDesktopPair, handleMobileDisconnect, handleMobileExchange, handleMobilePair } from "../.tmp-test/mobile-pair.js";
@@ -50,7 +51,8 @@ test("a confirmed code and its verifier give a working named device token once",
   assert.equal(exchanged.status, 200);
   assert.equal(exchanged.headers.get("cache-control"), "no-store");
   const body = await exchanged.json();
-  assert.deepEqual(Object.keys(body), ["token", "email"]);
+  assert.deepEqual(Object.keys(body), ["token", "email", "name"]);
+  assert.equal(body.name, "Alice");
   assert.equal(body.email, "alice@example.test");
   assert.equal(await userIdForToken(env, body.token), "alice");
   const stored = sqlite.prepare("SELECT token FROM api_token").get();
@@ -72,12 +74,33 @@ test("a desktop code returns to the loopback listener and names the computer", a
   const code = url.searchParams.get("code");
   assert.equal((await exchange({ code, verifier })).status, 400, "the iPhone endpoint does not accept desktop codes");
   const body = await (await swap({ code, verifier, name: " Alice's  laptop " })).json();
+  assert.equal(body.name, "Alice");
+  assert.equal(body.email, "alice@example.test");
   assert.equal(await userIdForToken(env, body.token), "alice");
   assert.equal((await swap({ code, verifier })).status, 400);
 
   const second = new URL((await (await pair(49152)).json()).url).searchParams.get("code");
   assert.equal((await swap({ code: second, verifier, name: "<b>" })).status, 200);
   assert.deepEqual(sqlite.prepare("SELECT name FROM api_token ORDER BY rowid").all().map((r) => r.name), ["Alice's laptop", "Computer"]);
+});
+
+test("GET /desktop/me returns only the approved device owner's current identity", async (t) => {
+  const { env, sqlite } = fixture(t);
+  const { module: worker } = await runnerImport("./src/index.ts", { configFile: false });
+  const { token } = await mintToken(env, "alice", "Laptop");
+  const me = (authorization) => worker.default.fetch(new Request("https://clocked.test/desktop/me", {
+    headers: authorization ? { authorization } : {},
+  }), env);
+  for (const header of [undefined, token, "Bearer invalid-token"]) {
+    assert.equal((await me(header)).status, 401);
+  }
+  sqlite.exec("UPDATE user SET name = 'Alice Smith' WHERE id = 'alice'");
+  const response = await me("Bearer " + token);
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await response.json(), { name: "Alice Smith", email: "alice@example.test" });
+  sqlite.exec("DELETE FROM user_approval WHERE userId = 'alice'");
+  assert.equal((await me("Bearer " + token)).status, 403);
 });
 
 test("simultaneous exchanges of one code create one token", async (t) => {

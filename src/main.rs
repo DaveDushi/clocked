@@ -5,6 +5,7 @@
 mod log;
 
 // Portable core — compiles on every platform.
+pub mod account;
 mod activity;
 mod autostart;
 mod bridge;

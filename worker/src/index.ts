@@ -610,6 +610,18 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     return handleWork(req,env,userId,true);
   }
   // ---- Desktop-app (Bearer-token) API.
+  if (req.method === "GET" && url.pathname === "/desktop/me") {
+    const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "")?.[1];
+    const userId = bearer && await userIdForToken(env, bearer);
+    if (!userId) return json({ error: "unauthorized" }, 401);
+    if (!(await isApproved(env, userId))) return json({ error: "account pending approval" }, 403);
+    const row = await env.DB.prepare("SELECT name, email FROM user WHERE id = ?")
+      .bind(userId).first<{ name: string | null; email: string | null }>();
+    if (!row) return json({ error: "unauthorized" }, 401);
+    return Response.json({ name: row.name ?? "", email: row.email ?? "" }, {
+      headers: { "cache-control": "no-store" },
+    });
+  }
   if (req.method === "GET" && ["/desktop/working-hours", "/desktop/inactivity"].includes(url.pathname)) {
     const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
     const userId = await userIdForToken(env, bearer);

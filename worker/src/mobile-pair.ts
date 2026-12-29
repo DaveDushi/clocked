@@ -85,8 +85,8 @@ async function exchange(client: Client, req: Request, env: Env, now = Date.now()
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
   if (!timingSafeEqual(b64url(new Uint8Array(digest)), challenge)) return invalid();
 
-  const user = await env.DB.prepare("SELECT email, emailVerified FROM user WHERE id = ?")
-    .bind(userId).first<{ email: string; emailVerified: number }>();
+  const user = await env.DB.prepare("SELECT name, email, emailVerified FROM user WHERE id = ?")
+    .bind(userId).first<{ name: string | null; email: string; emailVerified: number }>();
   if (!user) return invalid();
   if (!user.emailVerified || !(await isApproved(env, userId))) {
     return reply({ error: "account pending approval" }, 403);
@@ -102,7 +102,7 @@ async function exchange(client: Client, req: Request, env: Env, now = Date.now()
   ).bind(`h:${hash}`, hash, tokenPrefix(token), userId, new Date(now).toISOString(), crypto.randomUUID(),
     client === "mobile" ? "iPhone" : normalizeDeviceName(name) ?? "Computer", userId, MAX_DEVICE_TOKENS).run();
   if (!added.meta.changes) return limitReached();
-  return reply({ token, email: user.email });
+  return reply({ token, email: user.email, name: user.name ?? "" });
 }
 
 /** POST /mobile/disconnect. Repeating it succeeds, so the app can retry safely. */

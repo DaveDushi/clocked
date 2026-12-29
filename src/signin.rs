@@ -26,6 +26,7 @@ static ATTEMPT: AtomicU64 = AtomicU64::new(0);
 pub struct SignedIn {
     pub worker_url: String,
     pub token: String,
+    pub name: String,
     pub email: String,
 }
 
@@ -163,6 +164,8 @@ fn exchange(endpoint: &str, code: &str, verifier: &str) -> Result<SignedIn, Stri
     #[derive(serde::Deserialize)]
     struct Reply {
         token: String,
+        #[serde(default)]
+        name: String,
         email: String,
     }
     let offline = |_| "Could not reach Clocked. Check your connection and try again.".to_string();
@@ -198,6 +201,7 @@ fn exchange(endpoint: &str, code: &str, verifier: &str) -> Result<SignedIn, Stri
     Ok(SignedIn {
         worker_url,
         token: reply.token,
+        name: reply.name,
         email: reply.email,
     })
 }
@@ -323,9 +327,13 @@ mod tests {
 
     #[test]
     fn browser_callback_is_exchanged_for_a_device_token() {
-        let (result, page) = sign_in("200 OK", r#"{"token":"clk_new","email":"a@example.test"}"#);
+        let (result, page) = sign_in(
+            "200 OK",
+            r#"{"token":"clk_new","name":"Alice","email":"a@example.test"}"#,
+        );
         let signed_in = result.unwrap();
         assert_eq!(signed_in.token, "clk_new");
+        assert_eq!(signed_in.name, "Alice");
         assert_eq!(signed_in.email, "a@example.test");
         assert!(page.starts_with("HTTP/1.1 200"));
         assert!(!page.contains("clk_new"));
@@ -347,7 +355,10 @@ mod tests {
             }
             write!(stream, "HTTP/1.1 308 Permanent Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
         });
-        assert_eq!(exchange(&old, "code", "verifier").unwrap().worker_url, new);
+        let signed_in = exchange(&old, "code", "verifier").unwrap();
+        assert_eq!(signed_in.worker_url, new);
+        assert_eq!(signed_in.name, ""); // Older Workers return only the email.
+        assert_eq!(signed_in.email, "a@example.test");
     }
 
     #[test]
