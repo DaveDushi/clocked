@@ -167,12 +167,13 @@ Desktop app and devices**, where you can revoke it without disconnecting your
 other devices.
 
 To connect by hand instead, add a named device on that page and copy the **sync
-token** it shows you (starts with `clk_`). On Windows and Linux, paste it into
-**Settings → Advanced settings → Sync token** and click **Save**. On macOS choose
+token** it shows you (starts with `clk_`). Paste it into **Settings → Account →
+Sync token** on Windows, or **Settings → Advanced settings → Sync token** on
+Linux, and click **Save**. On macOS choose
 **Use a sync token instead…** from the menu.
 
 The app defaults to `https://clocked.easytomanage.com`. For self-hosted installs,
-change the Worker URL under **Advanced settings** first. These settings are saved
+change the server in the same place first. These settings are saved
 in `%APPDATA%\clocked\data\config.toml`:
 
 ```toml
