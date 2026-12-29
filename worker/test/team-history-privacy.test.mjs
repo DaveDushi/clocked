@@ -35,7 +35,7 @@ const request = (method,body) => new Request('https://clocked.test/api/team/manu
 test('team hours, CSV and overview omit earlier and crossing sessions while personal history survives', async t => {
   const {env} = fixture(t);
   const scope = await getTeamSessionScope(env,'worker','team');
-  assert.deepEqual(scope,{kind:'team',since:'2026-09-22T12:00:00.000Z'});
+  assert.deepEqual(scope,{kind:'team',organizationId:'team',since:'2026-09-22T12:00:00.000Z'});
   const team = await buildTimesheet({env,period:'2026-09',userId:'worker',scope});
   assert.deepEqual(team.sessions.map(s=>s.id),['shared-session','later-session']);
   assert.equal(team.report.totalMinutes,180);
@@ -45,7 +45,7 @@ test('team hours, CSV and overview omit earlier and crossing sessions while pers
   assert.deepEqual(team.projects,[]);
   const personal = await buildTimesheet({ scope: { kind: "personal" },env,period:'2026-09',userId:'worker'});
   assert.equal(personal.sessions.length,4);
-  assert.deepEqual(personal.projects,[{project:"Private project",minutes:60}]);
+  assert.deepEqual(personal.projects,[]);
   const overview = await buildTeamOverview(env,'team','2026-09','UTC');
   assert.equal(overview.members.find(m=>m.id==='worker').stats.workedMinutes,180);
   assert.deepEqual(await getTeamSessionScope(env,'worker','legacy'),{kind:'personal'});
@@ -69,7 +69,7 @@ test('manager cannot delete, replace or add private history by guessing a sessio
 
 test('manual and bulk team email attachments use current membership scope and reject outsiders', async t => {
   const {env,messages,sqlite} = fixture(t);
-  assert.deepEqual(await getEffectiveSessionScope(env,'worker'),{kind:'team',since:'2026-09-22T12:00:00.000Z'});
+  assert.deepEqual(await getEffectiveSessionScope(env,'worker'),{kind:'team',organizationId:'team',since:'2026-09-22T12:00:00.000Z'});
   assert.equal((await buildAndSendReport(env,'2026-09',{force:true,userId:'worker',to:['boss@example.test']})).ok,true);
   assert.match(csvOf(messages[0]),/Total,3:00/);
   assert.doesNotMatch(csvOf(messages[0]),/September 1,|11:00|Private project/);

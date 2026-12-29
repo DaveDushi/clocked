@@ -3,7 +3,6 @@ import { test } from "node:test";
 import { dashboardResponse } from "../.tmp-test/dashboard.js";
 import {
   DOWNLOAD_URL,
-  DOWNLOAD_URL_EXTENSION,
   DOWNLOAD_URL_LINUX,
   DOWNLOAD_URL_MAC,
   DOWNLOAD_URL_WIN,
@@ -52,14 +51,10 @@ test("the Linux route always redirects to the stable release archive", () => {
   assert.equal(response.headers.get("cache-control"), "no-store");
 });
 
-test("extension download redirects to stable chrome zip on latest release", () => {
-  assert.equal(
-    DOWNLOAD_URL_EXTENSION,
-    "https://github.com/DaveDushi/clocked/releases/latest/download/clocked-chrome.zip",
-  );
+test("extension download explains retirement and token revocation", async () => {
   const response = downloadExtensionResponse();
-  assert.equal(response.status, 302);
-  assert.equal(response.headers.get("location"), DOWNLOAD_URL_EXTENSION);
+  assert.equal(response.status, 200);
+  assert.match(await response.text(), /retired.*uninstall.*revoke.*device token/i);
 });
 
 test("download route accepts browser GETs and HEAD probes", () => {
@@ -68,15 +63,15 @@ test("download route accepts browser GETs and HEAD probes", () => {
   assert.equal(isDownloadMethod("POST"), false);
 });
 
-test("dashboard advertises every desktop installer and the Chrome extension", async () => {
+test("dashboard advertises every desktop installer without the retired extension", async () => {
   const html = await dashboardResponse().text();
 
   assert.match(html, /href="\/download\/win"/);
   assert.match(html, /Download for Windows/);
   assert.match(html, /href="\/download\/mac"/);
   assert.match(html, /href="\/download\/linux"/);
-  assert.match(html, /href="\/download\/extension"/);
-  assert.match(html, /Chrome extension/);
+  assert.doesNotMatch(html, /href="\/download\/extension"/);
+  assert.doesNotMatch(html, /Chrome extension/);
 });
 
 test("landing page keeps hosted access, self-hosting and the timesheet UI available", async () => {

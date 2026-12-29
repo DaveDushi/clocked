@@ -1,3 +1,4 @@
+import { resolveProjectTime, type Switch, type Override, type Metadata } from "./project-time.js";
 import { teamDutyEnabled } from "./worker-permissions.js";
 import type { DutyDocument } from "./tzav8-documents.js";
 import { dutyDates, type DutyRange } from "./tzav8.js";
@@ -35,6 +36,7 @@ export interface OverviewDay {
 }
 
 export interface OverviewMember {
+  projects?: ReturnType<typeof resolveProjectTime>["projects"];
   id: string;
   name: string;
   email: string;
@@ -127,6 +129,16 @@ export async function buildTeamOverview(
     rowsByUser.set(row.user_id, rows);
   }
 
+  // Fetch the roster in bulk, including the last switch preceding the period.
+  const labels = await env.DB.prepare("SELECT id,name,color FROM projects WHERE organization_id=?")
+    .bind(organizationId).all<Metadata & {id:string}>();
+  const metadata = new Map(labels.results.map(p => [p.id,p]));
+  const switches = metadata.size ? (await env.DB.prepare(
+    "SELECT * FROM project_change WHERE organization_id=? AND at_ms<? AND (at_ms>=? OR id IN (SELECT id FROM (SELECT id,row_number() OVER (PARTITION BY user_id ORDER BY at_ms DESC,created_at DESC,id DESC) AS n FROM project_change WHERE organization_id=? AND at_ms<?) WHERE n=1))"
+  ).bind(organizationId,end.getTime(),start.getTime(),organizationId,start.getTime()).all<Switch & {user_id:string}>()).results : [];
+  const overrides = metadata.size ? (await env.DB.prepare(
+    "SELECT * FROM project_override WHERE organization_id=? AND end_ms>? AND start_ms<?"
+  ).bind(organizationId,start.getTime(),end.getTime()).all<Override & {user_id:string}>()).results : [];
   const latest = await lastRecordedDates(env, organizationId, scopes, timezone);
   const overview = (members.results ?? []).map((member): OverviewMember => {
     const month = summarizeMonth(rowsByUser.get(member.id) ?? [], period, timezone, now, policy, isManagerRole(member.role));
@@ -143,6 +155,8 @@ export async function buildTeamOverview(
       name: member.name || member.email,
       tracking: trackingStatus(member.tracking_preference !== "off", member.devices > 0),
       stats: breakStats(month.recordedDays),
+      ...(metadata.size ? {projects:resolveProjectTime(month.worked,switches.filter(c => c.user_id===member.id),
+        overrides.filter(o => o.user_id===member.id),metadata,month.report.totalMinutes-(month.report.paidLunchMinutes ?? 0)).projects} : {}),
       days: month.recordedDays.map((day) => ({
         date: day.date, minutes: day.minutes, start: day.start, end: day.end,
         breakMinutes: day.breakMinutes, breakCount: day.breaks.length,

@@ -1,3 +1,4 @@
+import { handleProjects } from "./projects";
 import { getTracking, handleTracking } from "./tracking.js";
 import { handleWork, workState } from "./work-teams.js";
 import { changesFor, workScope, getTeamSessionScope } from "./team-scope";
@@ -34,7 +35,7 @@ import { buildAndSendReport, buildTeamReport, sendScheduledReports } from "./ema
 import { handleActivityIngest } from "./activity";
 import { handleIngest } from "./ingest";
 import { buildTimesheet } from "./report";
-import { handleHours, handleMobileHours, ownReport, resolvePeriod } from "./hours";
+import { handleHours, handleMobileHours, handleOwnManualSession, ownReport, resolvePeriod } from "./hours";
 import { handleManagerTimePolicy } from "./time-policy.js";
 import { breakStats } from "./break-stats";
 import { handleDocument } from "./tzav8-documents";
@@ -265,6 +266,18 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
     return handleWork(req,env,user.id);
   }
 
+  if (/^\/api\/(projects(?:\/|$)|team\/projects-settings$)/.test(url.pathname)) {
+    const user = await requireActiveUser(req, env);
+    if (user instanceof Response) return user;
+    return handleProjects(req, env, user.id);
+  }
+  if (/^\/(desktop|mobile)\/projects(?:\/|$)/.test(url.pathname)) {
+    const token = /^Bearer\s+(.+)$/i.exec(req.headers.get("authorization") ?? "")?.[1];
+    const id = token && await userIdForToken(env, token);
+    if (!id || !await isApproved(env, id)) return json({ error: "unauthorized" }, 401);
+    return handleProjects(req, env, id);
+  }
+
   if (url.pathname === "/api/hours" && req.method === "GET") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
@@ -364,15 +377,14 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
       scope = workScope(await changesFor(env,targetId),orgId);
     }
     if (!scope) return json({ error: "user is not in your organization" }, 403);
-    const { report, sessions, recordedDays, csv } = await buildTimesheet({
+    const { report, sessions, recordedDays, projects, projectSpans, csv } = await buildTimesheet({
       env, period, userId: targetId, timezone: schedule.timezone, scope,
       organizationId: orgId,
-      includeProjects: false,
     });
     if (url.pathname === "/api/team/preview") {
       return new Response(csv, { status: 200, headers: { "content-type": "text/csv" } });
     }
-    return json({ ...report, sessions, recordedDays, stats: breakStats(recordedDays) });
+    return json({ ...report, sessions, recordedDays, projects, projectSpans, stats: breakStats(recordedDays) });
   }
 
   // Every member's month at once: roster totals, break comparison and the day grid.
@@ -511,25 +523,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
   if (url.pathname === "/api/manual-session") {
     const user = await requireActiveUser(req, env);
     if (user instanceof Response) return user;
-    const {teams,active,changes} = await workState(env,user.id);
-    const selected = url.searchParams.get("work") ?? active;
-    const team = teams.find(t => t.id === selected);
-    if (selected && !team) return json({error:"Select a current team."},403);
-    const permission = team && !isManagerRole(team.role) ? await getWorkerEditPermission(env,team.id) : "full";
-    if (req.method === "POST" || req.method === "PATCH" || req.method === "DELETE") {
-      if (!canMutateSessions(permission,req.method)) {
-        return json(
-          { error: "your team manager controls timesheet adjustments" },
-          403,
-        );
-      }
-      if (!(await rateLimitAllowDurable(env.DB, `manual-session:${user.id}`, 60, 60 * 60_000))) {
-        return json({ error: "too many requests" }, 429);
-      }
-    }
-    const { schedule } = team ? await getTeamDelivery(env,team.id)
-      : await getEffectiveDelivery(env, { userId: user.id, email: user.email });
-    return handleManualSession(req, url, env, user.id, user.id, schedule.timezone, workScope(changes,selected || null));
+    return handleOwnManualSession(req, url, env, user);
   }
 
   // Privacy: export this account's cloud data (sessions + activity aggregates).
@@ -635,7 +629,7 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
   if (req.method === "POST" && url.pathname === "/desktop/exchange") return handleDesktopExchange(req, env);
   if (req.method === "POST" && url.pathname === "/mobile/exchange") return handleMobileExchange(req, env);
   if (req.method === "POST" && url.pathname === "/mobile/disconnect") return handleMobileDisconnect(req, env);
-  if (url.pathname === "/mobile/sessions" || (url.pathname === "/mobile/hours" && req.method === "GET")) {
+  if (url.pathname === "/mobile/sessions" || url.pathname === "/mobile/manual-session" || (url.pathname === "/mobile/hours" && req.method === "GET")) {
     if (!(await rateLimitAllowDurable(env.DB, `mobile:${ip}`, 120, 60_000))) {
       return json({ error: "too many requests" }, 429);
     }
@@ -646,6 +640,11 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
       return json({ error: "too many requests" }, 429);
     }
     if (!(await isApproved(env, userId))) return json({ error: "account pending approval" }, 403);
+    if (url.pathname === "/mobile/manual-session") {
+      const row = await env.DB.prepare("SELECT email FROM user WHERE id = ?").bind(userId).first<{ email: string }>();
+      if (!row) return json({ error: "unauthorized" }, 401);
+      return handleOwnManualSession(req, url, env, { id: userId, email: row.email });
+    }
     return url.pathname === "/mobile/hours" ? handleMobileHours(url, env, userId) : handleMobileSessions(req, env, userId);
   }
   if (req.method === "POST" && url.pathname === "/sessions") {
@@ -681,7 +680,6 @@ async function handleFetch(req: Request, env: Env): Promise<Response> {
       return json({ error: "too many requests" }, 429);
     }
     if (!(await isApproved(env, userId))) return json({ error: "account pending approval" }, 403);
-    if ((await getTracking(env, userId)).status !== "tracking") return json({ error: "Tracking is turned off. Resume tracking in the dashboard to sync." }, 409);
     return handleActivityIngest(req, env, userId);
   }
 
@@ -797,6 +795,9 @@ async function handleDataExport(env: Env, user: SessionUser): Promise<Response> 
     sessions: sessions.results ?? [],
     mobileSessions: mobile.results,
     activity,
+    projects: (await env.DB.prepare("SELECT * FROM projects WHERE owner_user_id=? OR created_by=? OR id IN (SELECT project_id FROM project_change WHERE user_id=? UNION SELECT project_id FROM project_override WHERE user_id=?)").bind(user.id,user.id,user.id,user.id).all()).results,
+    project_change: (await env.DB.prepare("SELECT * FROM project_change WHERE user_id=?").bind(user.id).all()).results,
+    project_override: (await env.DB.prepare("SELECT * FROM project_override WHERE user_id=?").bind(user.id).all()).results,
   };
   return new Response(JSON.stringify(body, null, 2), {
     status: 200,
@@ -809,6 +810,11 @@ async function handleDataExport(env: Env, user: SessionUser): Promise<Response> 
 
 /** Wipe product data for a user (sessions, activity, tokens, settings). */
 async function deleteUserClockedData(env: Env, userId: string): Promise<void> {
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM project_change WHERE user_id=?").bind(userId),
+    env.DB.prepare("DELETE FROM project_override WHERE user_id=?").bind(userId),
+    env.DB.prepare("DELETE FROM projects WHERE owner_user_id=?").bind(userId),
+  ]);
   const steps = [
     env.DB.prepare("DELETE FROM tzav8 WHERE user_id = ?").bind(userId),
     env.DB.prepare(`DELETE FROM mobile_session WHERE user_id = ?`).bind(userId),
@@ -816,9 +822,11 @@ async function deleteUserClockedData(env: Env, userId: string): Promise<void> {
     env.DB.prepare(`DELETE FROM api_token WHERE userId = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM user_settings WHERE userId = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM settings WHERE instr(key, ?) = 1`).bind(`user:${userId}:sent:`),
-    env.DB.prepare(`DELETE FROM activity_day WHERE user_id = ?`).bind(userId),
     env.DB.prepare(`DELETE FROM session_deletions WHERE user_id = ?`).bind(userId),
   ];
+  if (await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='activity_day'").first()) {
+    steps.push(env.DB.prepare("DELETE FROM activity_day WHERE user_id=?").bind(userId));
+  }
   for (const s of steps) {
     try {
       await s.run();

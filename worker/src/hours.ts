@@ -1,6 +1,8 @@
 import { breakStats } from "./break-stats.js";
 import { getEffectiveDelivery, getTeamDelivery } from "./delivery.js";
-import { getPrimaryMembership } from "./memberships.js";
+import { handleManualSession } from "./manual-session.js";
+import { getPrimaryMembership, isManagerRole } from "./memberships.js";
+import { rateLimitAllowDurable } from "./rate-limit.js";
 import { buildTimesheet, vacationDates, weekStart } from "./report.js";
 import { parsePeriodParam } from "./security.js";
 import { readSent } from "./sent-log.js";
@@ -9,6 +11,7 @@ import { localYMD, previousMonthPeriod } from "./time.js";
 import type { Env } from "./types";
 import { payrollDocuments } from "./tzav8-documents.js";
 import { workState } from "./work-teams.js";
+import { canMutateSessions, getWorkerEditPermission } from "./worker-permissions.js";
 
 interface Account { id: string; email: string }
 
@@ -38,7 +41,7 @@ function localDate(now: Date, timezone: string): string {
 }
 
 async function ownHours(env: Env, user: Account, options: Awaited<ReturnType<typeof ownReport>>, period: string, now: Date, includeProjects = true) {
-  const { report, projects, sessions, recordedDays } = await buildTimesheet({
+  const { report, projects, projectSpans, sessions, recordedDays } = await buildTimesheet({
     env, period, userId: user.id, now, ...options, includeProjects,
   });
   const documents = await payrollDocuments(env, user.id, report.tzav8 ?? [], options.organizationId);
@@ -52,7 +55,7 @@ async function ownHours(env: Env, user: Account, options: Awaited<ReturnType<typ
     membership ? readSent(env, { kind: "team", id: membership.organizationId }, period) : Promise.resolve<Record<string, string>>({}),
   ]);
   const sent = [own[user.id], team[user.id]].filter(Boolean).sort().at(-1) ?? null;
-  return { ...report, documents, projects, sessions, recordedDays, stats: breakStats(recordedDays),
+  return { ...report, documents, projects, projectSpans, sessions, recordedDays, stats: breakStats(recordedDays),
     today, sent, ...(week === null ? {} : { weekMinutes: week }),
     vacation: recordedDays.length || report.tzav8 ? vacationDates(report.days) : [] };
 }
@@ -65,9 +68,35 @@ export async function handleHours(url: URL, env: Env, user: Account): Promise<Re
   return json(await ownHours(env, user, options, period, new Date()));
 }
 
+async function editTarget(env: Env, work: Awaited<ReturnType<typeof workState>>, url: URL) {
+  const selected = url.searchParams.get("work") ?? work.active;
+  const team = work.teams.find(t => t.id === selected);
+  if (selected && !team) return null;
+  const permission = team && !isManagerRole(team.role) ? await getWorkerEditPermission(env, team.id) : "full";
+  return { selected, permission };
+}
+
+/** The dashboard and paired devices share the same scope, authorization and write budget. */
+export async function handleOwnManualSession(req: Request, url: URL, env: Env, user: Account) {
+  const work = await workState(env, user.id);
+  const target = await editTarget(env, work, url);
+  if (!target) return json({ error: "Select a current team." }, 403);
+  if (req.method === "POST" || req.method === "PATCH" || req.method === "DELETE") {
+    if (!canMutateSessions(target.permission, req.method)) {
+      return json({ error: "your team manager controls timesheet adjustments" }, 403);
+    }
+    if (!(await rateLimitAllowDurable(env.DB, `manual-session:${user.id}`, 60, 60 * 60_000))) {
+      return json({ error: "too many requests" }, 429);
+    }
+  }
+  const { schedule } = target.selected ? await getTeamDelivery(env, target.selected)
+    : await getEffectiveDelivery(env, { userId: user.id, email: user.email });
+  return handleManualSession(req, url, env, user.id, user.id, schedule.timezone, workScope(work.changes, target.selected || null));
+}
+
 /**
  * GET /mobile/hours for an authenticated, approved account: the dashboard's own-hours
- * data without projects, plus the teams it can be filtered by. Defaults to the current month.
+ * data including projects, plus the teams it can be filtered by. Defaults to the current month.
  */
 export async function handleMobileHours(url: URL, env: Env, userId: string, now = new Date()): Promise<Response> {
   const row = await env.DB.prepare("SELECT email FROM user WHERE id = ?").bind(userId).first<{ email: string }>();
@@ -77,10 +106,15 @@ export async function handleMobileHours(url: URL, env: Env, userId: string, now 
   const raw = url.searchParams.get("period");
   const period = raw ? parsePeriodParam(raw) : localDate(now, options.timezone).slice(0, 7);
   if (!period) return json({ error: "invalid period" }, 400);
-  const { teams, active, changes } = await workState(env, userId);
+  const work = await workState(env, userId);
+  const { teams, active, changes } = work;
   // Same rule as the dashboard: one team and nothing unusual needs no filter.
   const filter = teams.length > 1 || (teams.length === 1 && (!active || changes.length > 1));
-  const { projects: _, ...hours } = await ownHours(env, user, options, period, now, false);
-  return json({ ...hours,
+  const target = await editTarget(env, work, url);
+  if (!target) return json({ error: "Select a current team." }, 403);
+  const hours = await ownHours(env, user, options, period, now);
+  const combined = filter && !url.searchParams.has("work");
+  return json({ ...hours, editWork: combined ? null : target.selected,
+    editPermission: combined ? "none" : target.permission,
     teams: filter ? teams.map(({ id, name }) => ({ id, name })) : [] });
 }

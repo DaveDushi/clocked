@@ -2,7 +2,7 @@ import { read, utils, writeXLSX, type CellObject } from "xlsx";
 import type { HoursReport } from "./report.js";
 
 export interface TeamSheetPreview { name: string; rows: string[][] }
-export interface WorkbookMember { name: string; email: string; csv: string; report: HoursReport }
+export interface WorkbookMember { name: string; email: string; csv: string; report: HoursReport; projects?: {id:string|null; name:string; minutes:number}[] }
 
 export function timesheetCsvRows(csv: string): string[][] {
   if (!csv) return [];
@@ -40,6 +40,19 @@ export function buildTeamWorkbook({ title, timezone, members }: {
   summary["!autofilter"] = { ref: `A4:${hasDuty ? "H" : "G"}${totalRow - 1}` };
   utils.book_append_sheet(workbook, summary, "Summary");
   const used = new Set(["summary", "history"]);
+  const names = new Map(members.flatMap(m => (m.projects ?? []).map(p => [p.id,p.name] as const)));
+  if (names.size) {
+    const sheet = utils.aoa_to_sheet([
+      ["Project", ...members.map(m => m.name || m.email), "Total"],
+      ...[...names].map(([id,name]) => {
+        const values = members.map(m => m.projects?.find(p => p.id === id)?.minutes ?? 0);
+        return [name,...values.map(duration),duration(values.reduce((a,b) => a+b,0))];
+      }),
+    ]);
+    sheet["!cols"] = [{wch:32}, ...members.map(() => ({wch:22})), {wch:16}];
+    utils.book_append_sheet(workbook,sheet,"Projects");
+    used.add("projects");
+  }
   for (const member of members) {
     const base = (member.name || member.email).replace(/[\x00-\x1f\[\]:*?/\\]/g, " ").trim().replace(/^'+|'+$/g, "") || "Employee";
     let name = base.slice(0, 31).replace(/'+$/g, "");

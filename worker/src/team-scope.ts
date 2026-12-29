@@ -2,7 +2,7 @@ import { orgPlan } from "./plans.js";
 import { getPrimaryMembership } from "./memberships.js";
 import type { Env } from "./types";
 
-export type SessionScope = { kind: "personal" } | { kind: "team"; since: string; windows?: WorkWindow[] };
+export type SessionScope = { kind: "personal" } | { kind: "team"; organizationId?: string | null; since: string; windows?: WorkWindow[] };
 
 export type Change = { at_ms: number; org: string | null; initial: number };
 type WorkWindow = { from: number; to: number; initial: boolean; carryUntil?: number };
@@ -30,8 +30,8 @@ export function workScope(changes: Change[], org: string | null): SessionScope {
     if (prior) prior.carryUntil = changes[initial + 1]?.at_ms ?? Infinity;
   }
   const since = new Date(windows[0]?.from ?? 253402300799999).toISOString();
-  if (windows.length === 1 && windows[0].initial && windows[0].to === Infinity) return {kind:"team", since};
-  return {kind:"team", since, windows};
+  if (windows.length === 1 && windows[0].initial && windows[0].to === Infinity) return {kind:"team", organizationId:org, since};
+  return {kind:"team", organizationId:org, since, windows};
 }
 
 export function sessionInScope(start: string, scope: SessionScope, end = start): boolean {

@@ -1,3 +1,4 @@
+import { PROJECT_SCRIPT } from "./workspace-projects.js";
 import { createWorkspaceModel } from "./workspace-model.js";
 import { selectPrimaryMembership } from "./memberships.js";
 
@@ -232,7 +233,7 @@ async function changeWork(body) {
     if (body.action !== "preview") { location.reload(); return; }
     workRevision = data.revision;
     const next = ws.me.work.teams.find(team => team.id === data.active)?.name || "Personal";
-    $("workMsg").textContent = "Move " + wsModel.duration(data.minutes) + " of synced time from " + $("workFrom").selectedOptions[0].text + " to " + $("workTo").selectedOptions[0].text + " starting " + body.date + (body.leave ? " and leave the previous team?" : " and keep current memberships?") + " Active afterward: " + next + ".";
+    $("workMsg").textContent = "Move " + wsModel.duration(data.minutes) + " of synced time from " + $("workFrom").selectedOptions[0].text + " to " + $("workTo").selectedOptions[0].text + " starting " + body.date + (body.leave ? " and leave the previous team?" : " and keep current memberships?") + " Active afterward: " + next + ". Moved hours arrive as No project.";
     $("workReview").textContent = "Confirm move";
   } catch (e) { resetMove(); $("workMsg").textContent = e.message; }
   finally { $("workReview").disabled = $("workSwitch").disabled = false; }
@@ -866,7 +867,9 @@ function wsMemberDetail(m, inSheet) {
     (days.length || m.tzav8?.length ? "<button type='button' data-action='preview' data-user='" + wsEsc(m.id) + "' data-key='preview:" + wsEsc(m.id) + "'>Preview CSV</button>" : "") +
     "<button type='button' data-action='member-settings' data-id='" + wsEsc(m.id) + "' data-key='settings:" + wsEsc(m.id) + "'>Hours and settings</button>" + wsSetupLink(m, "btn") + "</div>";
   return "<section class='ws-member-ledger' aria-label='" + wsEsc(m.name) + ", days'>" + actions + (facts ? "<p class='ws-note'>" + wsEsc(facts) + "</p>" : "") +
-    (stats ? "" : wsDutyFiles(m.documents)) + wsLedgerHtml(days, m.id, null, stats ? [] : m.tzav8, stats ? [] : m.vacation) + "</section>";
+    (stats ? "" : wsDutyFiles(m.documents)) + wsLedgerHtml(days, m.id, null, stats ? [] : m.tzav8, stats ? [] : m.vacation) +
+    (stats ? "" : wsProjectSummary({projects:m.projects,totalMinutes:days.reduce((n,d) => n+d.minutes,0),
+      paidLunchMinutes:days.reduce((n,d) => n+(d.paidLunchMinutes || 0),0)})) + "</section>";
 }
 
 // Personal and worker timesheet
@@ -916,6 +919,12 @@ function wsPersonalFigures(data, days) {
     wsFigure("This week", wsModel.duration(data.weekMinutes), "Since Monday") +
     wsFigure(month + " so far", wsModel.duration(data.totalMinutes), count) + "</div>";
 }
+function wsProjectSummary(data) {
+  return (data.projects || []).length ? "<section class='ws-projects'><h2>By project</h2>" + (function () {
+    const max = data.projects.reduce((a, p) => Math.max(a, p.minutes || 0), 0) || 1;
+    return data.projects.map((p) => "<div class='ws-project'><span title='" + wsEsc(p.name) + "'>" + wsEsc(p.name) + "</span><i style='background:" + p.color + ";width:" + Math.max(0, Math.round((p.minutes / max) * 100)) + "%'></i><span class='mono' style='text-align:right'>" + wsModel.duration(p.minutes) + "</span></div>").join("");
+  })() + "<p class='ws-note'>Recorded worked time " + wsModel.duration(data.totalMinutes - (data.paidLunchMinutes || 0)) + (data.paidLunchMinutes ? " &middot; Paid lunch " + wsModel.duration(data.paidLunchMinutes) : "") + "</p></section>" : "";
+}
 function wsPersonalHtml() {
   const worker = ws.mode === "worker", data = ws.personal;
   const days = data ? data.recordedDays || [] : [];
@@ -933,10 +942,7 @@ function wsPersonalHtml() {
   const delivery = days.length ? wsDeliveryText() : "";
   const lines = [sent, delivery, permission].filter(Boolean).join(" ");
   const empty = !days.length && !data.tzav8?.length;
-  const projects = (data.projects || []).length ? "<section class='ws-projects'><h2>By project</h2>" + (function () {
-    const max = data.projects.reduce((a, p) => Math.max(a, p.minutes || 0), 0) || 1;
-    return data.projects.slice(0, 12).map((p) => "<div class='ws-project'><span title='" + wsEsc(p.project) + "'>" + wsEsc(p.project) + "</span><i style='width:" + Math.max(4, Math.round((p.minutes / max) * 100)) + "%'></i><span class='mono' style='text-align:right'>" + wsModel.duration(p.minutes) + "</span></div>").join("");
-  })() + "<p class='ws-note'>Project totals come from optional activity tracking on your computers and are separate from worked time.</p></section>" : "";
+  const projects = wsProjectSummary(data);
   return head + toolbar + (empty ? wsPersonalTrackingHtml() : wsStaleHtml(days) + wsLongHtml(days) + wsPersonalFigures(data, days)) +
     (lines ? "<div class='ws-line'><p>" + lines + "</p>" + (delivery && !worker ? "<button type='button' class='text-button' data-action='settings-delivery' data-key='delivery'>Change delivery</button>" : "") + "</div>" : "") +
     (empty ? "" : wsLedgerHtml(days, "", data.sessions || [], data.tzav8, data.vacation) + "<details class='ws-more'><summary>How breaks are counted</summary><p>" + BREAK_NOTE + "</p></details>") + projects;
@@ -1181,6 +1187,7 @@ function wsRefreshDay(force) {
           (editable ? "<button type='button' data-action='edit-session' data-id='" + wsEsc(s.id) + "' data-key='edit:" + wsEsc(s.id) + "' data-edit-control aria-label='Edit session " + s.start + " to " + s.end + "'>Edit</button>" : "<span></span>") + "</div>" + warning;
       }).join("");
   }
+  if (day) html += projectDay(data);
   const ask = editable || member ? "" : wsAskManager(wsModel.dayLabel(ws.day.date, true));
   if (ask) html += "<p class='ws-note ws-ask'>Something wrong on this day?" + ask + "</p>";
   html += "<div id='dayMsg' class='ws-feedback' role='status'></div>" + (wsCanAdd() ? "<div class='ws-actions-row'><button type='button' data-action='add-session' data-key='add-session' data-edit-control>Add time on this day</button></div>" : "") +
@@ -1957,6 +1964,7 @@ document.addEventListener("visibilitychange", () => {
   wsLoadPage();
 });
 
+` + PROJECT_SCRIPT + String.raw`
 function wsWorkspaceMemberships(me) {
   const memberships = me.orgs || [];
   const primary = wsPrimaryMembership(memberships);
@@ -2048,7 +2056,7 @@ async function startWorkspace(me, selectedTeam, push) {
     operatorCard.classList.toggle("hidden", !me.operator);
   }
   $("workspace").classList.remove("hidden");
-  if (me.work) showWork(me);
+  if (me.work) { showWork(me); loadProjects(); }
   wsSyncUrl(push);
   wsRender();
   wsLoadDelivery();

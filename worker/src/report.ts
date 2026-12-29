@@ -2,7 +2,7 @@ import { scopedRows, type SessionScope } from "./team-scope.js";
 import type { Env } from "./types";
 import { isManagerRole } from "./memberships.js";
 import { DEFAULT_TIME_POLICY, getTimePolicy, type TimePolicy } from "./time-policy.js";
-import { projectTotalsForPeriod } from "./activity.js";
+import { loadProjectTime, type Worked } from "./project-time.js";
 import { dutyEnabled } from "./worker-permissions.js";
 import { dutyDates, listDuty } from "./tzav8.js";
 import { expandCalendarDays } from "./calendar-days.js";
@@ -361,11 +361,10 @@ function expandRange(seed: DayHours[], period: string): { days: DayHours[]; acti
   return { days, activeDays: days.filter((day) => day.minutes > 0).length };
 }
 
-export interface Timesheet {
+export interface Timesheet extends Awaited<ReturnType<typeof loadProjectTime>> {
   report: HoursReport;
   sessions: SessionSegment[];
   recordedDays: RecordedDay[];
-  projects: Awaited<ReturnType<typeof projectTotalsForPeriod>>;
   csv: string;
 }
 
@@ -373,6 +372,7 @@ export const SESSION_COLUMNS =
   "id, user_id, start_utc, end_utc, start_reason, end_reason, timezone, edited_by, replaces_id";
 
 export interface MonthSummary {
+  worked: Worked[];
   report: HoursReport;
   sessions: SessionSegment[];
   recordedDays: RecordedDay[];
@@ -391,6 +391,7 @@ export function summarizeMonth(
 ): MonthSummary {
   // Collapse each local day to the union of its sessions. This preserves real
   // gaps while ensuring overlapping sessions from multiple devices count once.
+  const worked: Worked[] = [];
   const spanByDate = new Map<string, DaySpan>();
   const labelByDate = new Map<string, string>();
   const recordedDays: RecordedDay[] = [];
@@ -398,6 +399,7 @@ export function summarizeMonth(
   for (const { date, label, intervals } of grouped.values()) {
     const merged = mergeZonedTimeIntervals(intervals);
     if (merged.length === 0) continue;
+    for (const interval of merged) worked.push({date,...interval});
     const breaks: DayBreak[] = [];
     let breakMs = 0;
     for (let i = 1; i < merged.length; i++) {
@@ -493,7 +495,7 @@ export function summarizeMonth(
       overtimeMinutes: recordedDays.reduce((sum, day) => sum + (day.overtimeMinutes ?? 0), 0),
     } : {}),
   };
-  return { report, sessions, recordedDays, spanByDate };
+  return { report, sessions, recordedDays, spanByDate, worked };
 }
 
 async function approvesOwnHours(env: Env, userId: string, organizationId: string | undefined, rows: readonly SessionRow[]): Promise<boolean> {
@@ -524,6 +526,7 @@ export async function buildTimesheet({
   scope: SessionScope;
   organizationId?: string;
 }): Promise<Timesheet> {
+  if (scope.kind === "team") organizationId ??= scope.organizationId ?? undefined;
   const policy = organizationId ? await getTimePolicy(env, organizationId) : DEFAULT_TIME_POLICY;
   const { start, end } = periodQueryBounds(period);
   if (policy.overtime.mode === "weekly") start.setUTCDate(start.getUTCDate() - 6);
@@ -536,7 +539,7 @@ export async function buildTimesheet({
     .bind(userId, start.toISOString(), end.toISOString())
     .all<SessionRow>();
 
-  const { report, sessions, recordedDays, spanByDate } =
+  const { report, sessions, recordedDays, spanByDate, worked } =
     summarizeMonth(scopedRows(res.results ?? [], scope), period, timezone, now, policy, await approvesOwnHours(env, userId, organizationId, res.results ?? []));
   if (scope.kind === "team") {
     const joined = localYMD(new Date(scope.since), timezone);
@@ -550,9 +553,10 @@ export async function buildTimesheet({
     if (duty.includes(day.date)) day.tzav8 = true;
     else if (ranges.some(r => r.start <= day.date && day.date <= r.end)) day.scheduledOff = true;
   }
-  // Daily activity aggregates cannot separate personal and team work on the join day.
-  const projects = includeProjects && scope.kind === "personal" ? await projectTotalsForPeriod(env, userId, period) : [];
-  return { report, sessions, recordedDays, projects, csv: renderCsv(report.days, spanByDate, projects, policy, duty) };
+  const { projects, projectSpans } = includeProjects
+    ? await loadProjectTime(env,userId,organizationId,scope.kind === "personal" && !organizationId,worked,report.totalMinutes - (report.paidLunchMinutes ?? 0),res.results ?? [])
+    : {projects:[],projectSpans:[]};
+  return { report, sessions, recordedDays, projects, projectSpans, csv: renderCsv(report.days, spanByDate, projects, policy, duty) };
 }
 
 function renderCsv(
@@ -589,12 +593,12 @@ function renderCsv(
   lines.push((breakdown ? ",,,,,,," : ",,,,") + (duty.length ? "," : ""));
   lines.push(`,,,Total,${formatHours(totalMinutes)}` + (breakdown ? `,${formatHours(totalLunch)},${formatHours(totalMinutes - totalOvertime)},${formatHours(totalOvertime)}` : "") + (duty.length ? "," + duty.length : ""));
 
-  // Optional project summary from synced app aggregates (no titles/URLs).
+  // Policy credits are excluded from recorded project time.
   if (projects.length > 0) {
     lines.push("");
     lines.push("Project,Hours");
     for (const p of projects) {
-      lines.push(`${csvField(p.project)},${formatHours(p.minutes)}`);
+      lines.push(`${csvField(/^[=+@-]/.test(p.name) ? "'" + p.name : p.name)},${formatHours(p.minutes)}`);
     }
   }
 

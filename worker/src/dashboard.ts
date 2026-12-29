@@ -1504,7 +1504,7 @@ if (deleteBtn) deleteBtn.onclick = async () => {
     deleteArmed = true;
     deleteBtn.textContent = "Confirm delete";
     if (msg) {
-      msg.textContent = "This erases your hours and project totals from the cloud and disconnects your devices. Hours stored on your computers stay there. Select Confirm delete to continue.";
+      msg.textContent = "This erases your hours, personal projects and project assignments from the cloud and disconnects your devices. Hours stored on your computers stay there. Select Confirm delete to continue.";
       msg.className = "msg";
     }
     setTimeout(() => {

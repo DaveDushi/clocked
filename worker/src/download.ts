@@ -1,4 +1,4 @@
-// Installer / extension download redirects. Assets live on the GitHub "latest
+// Installer download redirects. Assets live on the GitHub "latest
 // release" and use stable filenames so these URLs never need a version bump.
 export const DOWNLOAD_URL_WIN =
   "https://github.com/DaveDushi/clocked/releases/latest/download/clocked-setup.exe";
@@ -6,9 +6,6 @@ export const DOWNLOAD_URL_MAC =
   "https://github.com/DaveDushi/clocked/releases/latest/download/clocked-setup.dmg";
 export const DOWNLOAD_URL_LINUX =
   "https://github.com/DaveDushi/clocked/releases/latest/download/clocked-linux-x86_64-ubuntu-24.04.tar.gz";
-/** Chrome/Edge extension zip (load unpacked after unzip). */
-export const DOWNLOAD_URL_EXTENSION =
-  "https://github.com/DaveDushi/clocked/releases/latest/download/clocked-chrome.zip";
 
 // Back-compat: existing callers/links import DOWNLOAD_URL for the Windows installer.
 export const DOWNLOAD_URL = DOWNLOAD_URL_WIN;
@@ -61,7 +58,6 @@ export function downloadWinResponse(): Response {
   return redirect(DOWNLOAD_URL_WIN);
 }
 
-/** `/download/extension` (and `/download/chrome`) — Chrome/Edge extension zip. */
 export function downloadExtensionResponse(): Response {
-  return redirect(DOWNLOAD_URL_EXTENSION);
+  return new Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clocked extension retired</title><main style="max-width:36rem;margin:12vh auto;padding:1rem;font:18px/1.6 system-ui"><h1>The Clocked Chrome extension is retired</h1><p>If you installed it, uninstall it from your browser. In Clocked Settings, revoke its device token and generate a replacement for any device that shared it.</p><p>The current desktop release does not read app names, window titles, or websites.</p><a href="/dashboard">Open dashboard</a></main>', { headers: { "content-type": "text/html; charset=utf-8" } });
 }

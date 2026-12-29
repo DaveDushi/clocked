@@ -1,8 +1,9 @@
-import type { HoursReport, SessionSegment } from "./report";
+import type { HoursReport, SessionSegment, Timesheet } from "./report";
 
 type ViewData = HoursReport & {
   sessions: SessionSegment[];
-  projects?: { project: string; minutes: number }[];
+  projects?: Timesheet["projects"];
+  projectSpans?: Timesheet["projectSpans"];
 };
 
 interface Target {

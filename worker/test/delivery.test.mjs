@@ -322,13 +322,16 @@ test("weekly cron emails and CSV contain only the completed week across New Year
     messages.push(message);
     return { messageId: "id" };
   } } });
+  sqlite.exec("INSERT INTO projects(id,owner_user_id,name,created_by,created_at) VALUES('weekly','solo','Weekly','solo',1)");
+  sqlite.prepare("INSERT INTO project_override VALUES('weekly-label','solo',NULL,?,?,'weekly','solo',1)").run(Date.parse("2025-12-28T15:00:00Z"),Date.parse("2026-01-04T14:30:00Z"));
   const due = new Date("2026-01-05T00:00:00Z");
   await sendScheduledReports(env, due);
   assert.equal(messages.length, 1);
   assert.match(messages[0].subject, /2025-12-29 to 2026-01-04/);
   assert.match(messages[0].text, /Total hours: 2:00/);
   assert.match(messages[0].text, /Days worked: 3/);
-  assert.match(messages[0].text, /Weekly: 1:00/);
+  assert.match(messages[0].text, /Weekly: 1:30/);
+  assert.match(messages[0].text, /No project: 0:30/);
   const csv = Buffer.from(messages[0].attachments[0].content).toString("utf8");
   assert.equal(messages[0].attachments[0].filename, "clocked-2025-12-29.csv");
   assert.match(csv, /December 29, 2025",00:00,00:30/);

@@ -26,6 +26,7 @@ export const WORKSPACE_MARKUP = /* html */ `
   </nav>
   <div id="workBar" class="ws-toolbar hidden">
     <p>New time goes to <strong id="workActive"></strong> <button id="workOpen" class="text-button" type="button" aria-haspopup="dialog">Switch or move hours</button></p>
+    <div id="projectSwitch" class="project-controls"></div>
     <label id="workFilterLabel">Show <select id="workFilter"></select></label>
   </div>
   <dialog id="dlgWork" aria-labelledby="workTitle">
@@ -126,8 +127,8 @@ export const WORKSPACE_MARKUP = /* html */ `
         <button id="settingsPersonalTab" type="button" role="tab" aria-controls="settingsPersonalPanel" aria-selected="true">My settings</button>
         <button id="settingsTeamTab" class="hidden" hidden type="button" role="tab" aria-controls="settingsTeamPanel" aria-selected="false" tabindex="-1">Team settings</button>
       </div>
-      <div id="settingsPersonalPanel" role="tabpanel" aria-labelledby="settingsPersonalTab"><div id="personalDeliverySlot"></div></div>
-      <div id="settingsTeamPanel" role="tabpanel" aria-labelledby="settingsTeamTab" hidden><div id="teamDeliverySlot"></div></div>
+      <div id="settingsPersonalPanel" role="tabpanel" aria-labelledby="settingsPersonalTab"><div id="personalDeliverySlot"></div><details><summary>Projects</summary><div class="body" id="personalProjects"></div></details></div>
+      <div id="settingsTeamPanel" role="tabpanel" aria-labelledby="settingsTeamTab" hidden><div id="teamDeliverySlot"></div><details id="teamProjectPanel" hidden><summary>Projects</summary><div class="body" id="teamProjects"></div></details></div>
       <section id="managerTracking" hidden>
         <h3>My time tracking</h3>
         <p id="trackingStatus" role="status"></p>
@@ -288,9 +289,8 @@ export const WORKSPACE_MARKUP = /* html */ `
             <a class="btn" href="/download/win">Windows</a>
             <a class="btn" href="/download/mac">macOS</a>
             <a class="btn" href="/download/linux">Linux</a>
-            <a class="btn" href="/download/extension">Chrome extension</a>
           </div>
-          <details class="ws-advanced"><summary><span>Connect with a token<small>Only for the Chrome extension, or a computer that cannot sign in</small></span></summary>
+          <details class="ws-advanced"><summary><span>Connect with a token<small>Only for a computer that cannot sign in</small></span></summary>
             <div class="body">
               <div class="token-create">
                 <input id="tokenName" type="text" maxlength="64" placeholder="Device name, e.g. Home laptop" autocomplete="off" aria-label="Device name" />

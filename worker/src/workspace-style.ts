@@ -174,6 +174,17 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-more summary:hover { color:var(--fg); }
   .ws-more p { margin-top:6px; line-height:1.6; max-width:75ch; }
   .ws-more ul { padding-left:20px; line-height:1.8; }
+  .project-controls { display:flex; align-items:center; flex-wrap:wrap; gap:8px; margin:8px 0; }
+  .project-controls select, .project-controls input:not([type=checkbox]) { min-width:0; width:auto; flex:1 1 120px; max-width:100%; }
+  .project-controls input[type=color] { flex:0 0 34px; height:34px; padding:3px; }
+  .project-controls button { white-space:nowrap; }
+  .project-controls span { font:13px var(--mono); }
+  #projectSwitch { max-width:100%; }
+  .project-band { position:relative; height:12px; background:var(--border); border-radius:4px; overflow:hidden; margin:14px 0; }
+  .project-band i { position:absolute; height:100%; min-width:1px; }
+  .project-day { border-top:1px solid var(--border); padding:16px 0; }
+  .project-day summary { cursor:pointer; }
+  .project-day .project-controls { border-left:4px solid var(--border); padding-left:8px; }
   .ws-projects { margin-top:32px; }
   .ws-projects h2 { font-size:17px; margin-bottom:12px; }
   .ws-projects .ws-note { margin-top:12px; }

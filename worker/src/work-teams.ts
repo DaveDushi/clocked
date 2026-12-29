@@ -53,7 +53,7 @@ export async function handleWork(req: Request, env: Env, userId: string, desktop
   const revision = Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(
     JSON.stringify([changes,from,to,at,!!body.leave,minutes])
   )))).join("-");
-  if (body.action === "preview") return Response.json({minutes,revision,active:active === body.from ? body.to : active});
+  if (body.action === "preview") return Response.json({minutes,revision,note:"Moved hours arrive as No project.",active:active === body.from ? body.to : active});
   if (revision !== body.revision) return error("Hours or selection changed. Review the move again.",409);
 
   // Only replace intervals owned by the source. Preserve intervening work for other clients.
@@ -61,6 +61,15 @@ export async function handleWork(req: Request, env: Env, userId: string, desktop
   if ((changes.filter(c => c.at_ms <= at).at(-1)?.org ?? null) === from) writes.push(save.bind(userId,at,to));
   writes.push(env.DB.prepare("UPDATE work_change SET org=? WHERE user_id=? AND at_ms>? AND org IS ?")
     .bind(to,userId,at,from));
+  // Mask only the transferred windows. Destination switches before and after
+  // the move still apply to the time that was already in that scope.
+  const windows = [{at_ms:0,org:null},...changes];
+  for (const [i,w] of windows.entries()) {
+    const start = Math.max(at,w.at_ms), end = Math.min(now,windows[i+1]?.at_ms ?? now);
+    if (w.org !== from || start >= end) continue;
+    writes.push(env.DB.prepare("INSERT INTO project_override(id,user_id,organization_id,start_ms,end_ms,project_id,created_by,created_at) VALUES(?,?,?,?,?,NULL,?,?)")
+      .bind(crypto.randomUUID(),userId,to,start,end,userId,now));
+  }
   if (body.leave && source) {
     writes.push(env.DB.prepare("DELETE FROM member WHERE userId=? AND organizationId=? AND instr(role,'owner')=0")
       .bind(userId,source.id));

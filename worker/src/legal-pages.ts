@@ -41,7 +41,7 @@ function legalPageResponse(page: "privacy" | "terms", content: string): Response
 <p class="updated">Last updated: ${UPDATED}</p>
 ${content}
 </main>
-<footer><a href="/">Back to clocked</a><a href="mailto:${CONTACT}">Contact the operator</a><a href="/privacy/extension">Browser extension privacy</a></footer>
+<footer><a href="/">Back to clocked</a><a href="mailto:${CONTACT}">Contact the operator</a><a href="/privacy/extension">Retired extension</a></footer>
 </div>
 </body>
 </html>`, {
@@ -61,11 +61,11 @@ export function privacyPageResponse(): Response {
 <li><strong>Account information.</strong> Your name, email address, email verification status, profile image if supplied, account identifiers, and sign-in records. For password accounts we store a password hash, not your plain-text password. Authentication records may include Google account identifiers and OAuth tokens.</li>
 <li><strong>Time records.</strong> The desktop app stores sessions locally. When you connect cloud sync, we store session identifiers, start and end times, tracking reasons, timezones, and manual entries or edits.</li>
 <li><strong>Reserve duty.</strong> If you record Tzav 8 dates, your timesheets show scheduled duty days. Optional supporting files are available to you and your current team managers and are attached to applicable timesheet emails. Removing a file or its date range deletes the stored copy. Previously emailed copies remain with their recipients.</li>
-<li><strong>Optional project tracking.</strong> When enabled, the desktop app can attribute time to apps, website hostnames, and inferred project or document names. Cloud sync can upload daily app/project time totals. Full window-title capture is optional and off by default; raw window titles are not part of the cloud activity upload.</li>
+<li><strong>Optional projects.</strong> You choose project names and assign time manually. Older versions may have synced daily activity totals, which you can export or delete.</li>
 <li><strong>Settings and teams.</strong> Device names and token records, working hours, inactivity rules, report schedules, report recipients, organization membership, roles, and invitations.</li>
 <li><strong>Requests and diagnostics.</strong> Information you submit in access or support requests, and technical request information such as IP addresses and diagnostic logs used to operate and protect the service.</li>
 </ul>
-<p>Clocked does not capture screenshots, screen recordings, or keystroke content. The optional browser extension sends the active hostname and a short title to the desktop app on your computer. Read its <a href="/privacy/extension">separate privacy policy</a> for details.</p>
+<p>Clocked does not capture screenshots, screen recordings, or keystroke content. The current desktop release does not read app names, window titles, or websites.</p>
 
 <h2>Google sign-in</h2>
 <p>Google sign-in requests only basic identity permissions: openid, email, and profile. Google supplies your account identifier, name, email address, verification status, and profile picture if available. We use this information to authenticate you, create or link your clocked account, display your identity, and deliver account messages and timesheets. Google sign-in does not grant clocked access to your Gmail messages, Drive files, Calendar, or contacts.</p>

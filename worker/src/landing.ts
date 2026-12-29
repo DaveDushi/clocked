@@ -68,7 +68,7 @@ export const LANDING_MARKUP = /* html */ `
         <div><h3>Recorded</h3><ul>
           <li>When a session starts and ends, and why: unlock, lock, sleep or no activity</li>
           <li>Time you add or correct yourself</li>
-          <li>Only if you turn on project tracking: the app in front, the document or project name from its window title, and the name of the site</li>
+          <li>Projects you choose manually. The current desktop release does not read app names, window titles, or websites.</li>
         </ul></div>
         <div><h3>Never recorded</h3><ul>
           <li>Screenshots</li>
@@ -99,7 +99,7 @@ export const LANDING_MARKUP = /* html */ `
 
     <footer class="lp-footer">
       <a href="/privacy">Privacy policy</a><a href="/terms">Terms</a><a href="https://github.com/DaveDushi/clocked" target="_blank" rel="noopener">Source</a>
-      <a href="/download/extension">Chrome extension</a><a href="/press">Press kit</a><a href="/news">News</a>
+      <a href="/press">Press kit</a><a href="/news">News</a>
     </footer>
   </main>`;
 

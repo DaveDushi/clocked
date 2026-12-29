@@ -134,10 +134,10 @@ test("empty months have calendar rows but no CSV, even with project activity", a
   assert.equal(report.totalMinutes, 0);
   assert.deepEqual(sessions, []);
   assert.equal(csv, "");
-  assert.deepEqual(projects, [{ project: "Work", minutes: 1 }]);
+  assert.deepEqual(projects, []);
 });
 
-test("project rollups round summed activity separately and respect opt-out", async (t) => {
+test("retired daily activity never appears in reconciled reports", async (t) => {
   const { env, sqlite, session } = fixture(t);
   session("work", "2026-09-01T09:00:00.000Z", "2026-09-01T10:00:00.000Z");
   sqlite.exec(`INSERT INTO activity_day VALUES
@@ -146,9 +146,9 @@ test("project rollups round summed activity separately and respect opt-out", asy
     ('bob', '2026-09-01', 'browser', 'Other', 600, '2026-09-01'),
     ('alice', '2026-10-01', 'editor', 'Outside', 600, '2026-10-01')`);
   const sheet = await buildTimesheet({ scope: { kind: "personal" }, env, period: "2026-09", userId: "alice" });
-  assert.deepEqual(sheet.projects, [{ project: "Work", minutes: 1 }]);
+  assert.deepEqual(sheet.projects, []);
   assert.equal(sheet.report.totalMinutes, 60);
-  assert.match(sheet.csv, /Project,Hours\nWork,0:01\n$/);
+  assert.doesNotMatch(sheet.csv, /Project,Hours/);
   sqlite.exec("INSERT INTO user_settings (userId, track_projects) VALUES ('alice', 0)");
   const hidden = await buildTimesheet({ scope: { kind: "personal" }, env, period: "2026-09", userId: "alice" });
   assert.deepEqual(hidden.projects, []);
@@ -171,5 +171,5 @@ test("email body and attachment reuse one session selection and one project roll
   assert.match(messages[0].html, /1:00/);
   assert.match(Buffer.from(messages[0].attachments[0].content).toString("utf8"), /,,,Total,1:00\n/);
   assert.equal(queries.filter((sql) => sql.includes("FROM sessions")).length, 1);
-  assert.equal(queries.filter((sql) => sql.includes("FROM activity_day")).length, 1);
+  assert.equal(queries.filter((sql) => sql.includes("FROM activity_day")).length, 0);
 });

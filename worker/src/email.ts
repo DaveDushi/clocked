@@ -1,3 +1,4 @@
+import { includeTeamProjects } from "./projects.js";
 import { getEffectiveSessionScope, getTeamSessionScope } from "./team-scope.js";
 import type { Env } from "./types";
 import { payrollDocuments, readDocument, type DutyDocument } from "./tzav8-documents.js";
@@ -34,7 +35,7 @@ function esc(s: string): string {
 function renderReportEmail(
   period: string,
   report: HoursReport,
-  projects: { project: string; minutes: number }[],
+  projects: { name: string; minutes: number }[],
 ): { html: string; text: string } {
   const title = reportPeriodTitle(period);
   const total = formatHours(report.totalMinutes);
@@ -52,10 +53,9 @@ function renderReportEmail(
     </td>`;
 
   const projectRows = projects
-    .slice(0, 12)
     .map(
       (p) =>
-        `<tr><td style="padding:6px 0;border-bottom:1px solid #f0f1f3;color:#111827;">${esc(p.project)}</td>` +
+        `<tr><td style="padding:6px 0;border-bottom:1px solid #f0f1f3;color:#111827;">${esc(p.name)}</td>` +
         `<td style="padding:6px 0;border-bottom:1px solid #f0f1f3;text-align:right;color:#6b7280;">${formatHours(p.minutes)}</td></tr>`,
     )
     .join("");
@@ -102,7 +102,7 @@ function renderReportEmail(
       ? [
           ``,
           `By project:`,
-          ...projects.slice(0, 12).map((p) => `  ${p.project}: ${formatHours(p.minutes)}`),
+          ...projects.map((p) => `  ${p.name}: ${formatHours(p.minutes)}`),
         ]
       : [];
 
@@ -185,7 +185,8 @@ export async function buildAndSendReport(
     : await getEffectiveSessionScope(env, userId);
   if (!scope) return { ok: false, period, rows: 0, error: "user is not in your organization" };
   const organizationId = opts.organizationId ?? (scope.kind === "team" ? (await getPrimaryMembership(env, userId))?.organizationId : undefined);
-  const { csv, report, projects } = await buildTimesheet({ env, period, userId, timezone, scope, organizationId });
+  const { csv, report, projects } = await buildTimesheet({ env, period, userId, timezone, scope, organizationId,
+    includeProjects: !organizationId || await includeTeamProjects(env,organizationId) });
   const rows = csv ? csv.trimEnd().split("\n").length : 0;
   const body =
     rows > 0
@@ -242,6 +243,8 @@ export async function buildTeamReport(
   }
   const format = await getTeamReportFormat(env, opts.organizationId);
   const files: PayrollFile[] = [];
+  const includeProjects = await includeTeamProjects(env,opts.organizationId);
+  const totals = new Map<string|null,{name:string;minutes:number}>();
   const workbookMembers: WorkbookMember[] = [];
   const workbookFilename = `clocked-${period}-team.xlsx`;
   const title = `${organization.name} - ${reportPeriodTitle(period)}`;
@@ -255,12 +258,13 @@ export async function buildTeamReport(
     const member = byId.get(userId);
     const scope = await getTeamSessionScope(env, userId, opts.organizationId);
     if (!member || !scope) return { ok: false, error: "user is not in your organization" };
-    const { csv, report } = await buildTimesheet({
-      env, period, userId, timezone: opts.timezone, scope, organizationId: opts.organizationId, includeProjects: false,
+    const { csv, report, projects } = await buildTimesheet({
+      env, period, userId, timezone: opts.timezone, scope, organizationId: opts.organizationId, includeProjects,
     });
+    for (const p of projects) totals.set(p.id,{name:p.name,minutes:p.minutes+(totals.get(p.id)?.minutes ?? 0)});
     const safeName = (member.name || member.email).normalize("NFKC").replace(/[^\p{L}\p{N}._-]+/gu, "-").slice(0, 80) || "member";
     files.push(...payrollFiles(await payrollDocuments(env, userId, report.tzav8 ?? [], opts.organizationId), (summaries.length + 1) + "-" + safeName));
-    if (format === "workbook") workbookMembers.push({ name: member.name, email: member.email, csv, report });
+    if (format === "workbook") workbookMembers.push({ name: member.name, email: member.email, csv, report, projects });
     const filename = format === "workbook" ? workbookFilename : csv ? `clocked-${period}-${summaries.length + 1}-${safeName}.csv` : null;
     if (filename) {
       if (format === "per-member") {
@@ -281,12 +285,13 @@ export async function buildTeamReport(
   for (const file of files) previewFiles.push({ filename: file.filename, sheets: [] });
   const explanation = (format === "workbook" ? "One Excel workbook is attached, with a Summary tab and a detailed tab for each employee." : "One CSV per member with recorded sessions or Tzav 8 days is attached.") +
     " Members without sessions are listed below." + (files.length ? " Tzav 8 documents attached: " + files.length + "." : "");
-  const text = [title, "", explanation, "", ...summaries.map((s) =>
+  const byProject = totals.size ? ["By project", ...[...totals.values()].map(p => p.name + ": " + formatHours(p.minutes))] : [];
+  const text = [title, "", explanation, ...byProject, "", ...summaries.map((s) =>
     `${s.label}: ${s.hours}${s.hasSessions ? "" : " - No sessions recorded"}${s.filename ? ` - ${s.filename}` : ""}`), "", MARKETING_FOOTER_TEXT].join("\n");
   const html = `<html><body style="font-family:Arial,sans-serif;color:#111827"><h1>${esc(title)}</h1><p>${explanation}</p>` +
     `<table cellpadding="8"><thead><tr><th align="left">Member</th><th align="right">Hours</th><th align="left">File</th></tr></thead><tbody>` +
     summaries.map((s) => `<tr><td>${esc(s.label)}</td><td align="right">${s.hours}</td><td>${esc(s.filename ?? "No sessions recorded")}</td></tr>`).join("") +
-    `</tbody></table><p>${esc(MARKETING_FOOTER_TEXT)}</p></body></html>`;
+    `</tbody></table><p>${byProject.map(line => esc(line)).join("<br>")}</p><p>${esc(MARKETING_FOOTER_TEXT)}</p></body></html>`;
   return { ok: true, rows, userIds: summaries.map((s) => s.userId), previewFiles, message: {
     to: opts.to, subject: `Team hours - ${title}`, text, html, attachments: attachments.length ? attachments : undefined,
   } };
