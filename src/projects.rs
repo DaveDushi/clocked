@@ -382,17 +382,38 @@ fn edits(conn: &Connection) -> rusqlite::Result<Vec<Edit>> {
     .collect()
 }
 
-#[cfg(target_os = "macos")]
+/// Who hours can go to, as (id, name), and the active id. Empty until the account
+/// belongs to a team: with only the personal one there is nothing to choose.
+#[cfg(any(windows, target_os = "macos", test))]
 pub fn teams(conn: &Connection) -> rusqlite::Result<(String, Vec<(String, String)>)> {
     let state = load(conn)?;
-    Ok((
-        state.active_scope,
-        state
-            .scopes
-            .into_iter()
-            .map(|s| (s.scope, s.name))
-            .collect(),
-    ))
+    let mut teams: Vec<_> = state
+        .scopes
+        .into_iter()
+        .map(|s| (s.scope, s.name))
+        .collect();
+    if teams.len() < 2 {
+        teams.clear();
+    }
+    Ok((state.active_scope, teams))
+}
+
+/// Send hours to `team` from now on, then fetch its projects on the next sync.
+#[cfg(any(windows, target_os = "macos"))]
+pub fn switch_team(cfg: &Config, team: &str) -> Result<(), AnyError> {
+    Client::builder()
+        .timeout(std::time::Duration::from_secs(8))
+        .build()?
+        .post(format!(
+            "{}/desktop/work",
+            cfg.effective_worker_url().trim_end_matches('/')
+        ))
+        .bearer_auth(&cfg.bearer_token)
+        .json(&serde_json::json!({"action": "switch", "to": team}))
+        .send()?
+        .error_for_status()?;
+    request_refresh();
+    Ok(())
 }
 
 pub fn view(conn: &Connection) -> rusqlite::Result<View> {
@@ -1266,6 +1287,21 @@ mod tests {
     fn cache(conn: &Connection, listing: Value) {
         let snapshot = serde_json::from_value(listing).unwrap();
         write(conn, |tx| merge(tx, snapshot, at(0))).unwrap();
+    }
+
+    #[test]
+    fn teams_are_only_offered_when_there_is_a_choice() {
+        let conn = mem();
+        assert!(teams(&conn).unwrap().1.is_empty());
+        cache_team(&conn, false);
+        let expected = [("", "Personal"), ("org1", "Acme")];
+        assert_eq!(
+            teams(&conn).unwrap(),
+            (
+                "org1".to_string(),
+                expected.map(|(id, name)| (id.into(), name.into())).to_vec()
+            )
+        );
     }
 
     fn cache_team(conn: &Connection, can_create: bool) {

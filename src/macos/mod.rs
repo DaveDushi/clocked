@@ -17,7 +17,7 @@ use crate::{
     db,
     edge::{
         actions::{Actions, Change, META_RAIL_PINNED, META_RAIL_POSITION},
-        Board, RailAction, RailPrefs, ShowName,
+        Board, RailAction, RailPrefs, RingStyle, ShowName,
     },
     palette::META_THEME,
     projects,
@@ -144,6 +144,7 @@ impl AppState {
             self.board.rail.set_view(enabled.then_some(view.clone()));
             self.shown_projects = Some(view);
         }
+        self.board.rail.goal = self.core.goal_minutes();
         if enabled {
             if let Ok(today) = projects::today(conn, chrono::Utc::now()) {
                 self.board.rail.today = today;
@@ -196,8 +197,8 @@ impl AppState {
                 return Ok(());
             }
             2 => prefs.hidden = !prefs.hidden,
-            3 => prefs.ring = !prefs.ring,
             4..=6 => prefs.name = ShowName::ALL[(tag - 4) as usize],
+            10..=13 => prefs.ring = RingStyle::ALL[(tag - 10) as usize],
             7..=9 => {
                 let theme = ["mac", "light", "dark"][(tag - 7) as usize];
                 db::meta_set(conn, META_THEME, theme)?;
@@ -214,25 +215,16 @@ impl AppState {
         Ok(())
     }
 
-    fn select_team(&self, expected: String, to: String) {
+    fn select_team(&self, team: String) {
         let cfg = self.core.config.clone();
-        std::thread::spawn(move || {
-            let url = format!(
-                "{}/desktop/work",
-                cfg.effective_worker_url().trim_end_matches('/')
-            );
-            let result = reqwest::blocking::Client::new()
-                .post(url)
-                .timeout(Duration::from_secs(8))
-                .bearer_auth(&cfg.bearer_token)
-                .json(&serde_json::json!({"action":"switch","to":to,"expected":expected}))
-                .send()
-                .and_then(|r| r.error_for_status());
-            if result.is_ok() {
-                projects::request_refresh();
-                runloop::team_changed();
-            } else {
-                runloop::notify("clocked","Could not confirm the active team. Check your connection and reopen Working for.");
+        std::thread::spawn(move || match projects::switch_team(&cfg, &team) {
+            Ok(()) => runloop::team_changed(),
+            Err(e) => {
+                crate::logln!("team switch error: {e}");
+                runloop::notify(
+                    "clocked",
+                    "Couldn't switch. Check your connection and try again.",
+                );
             }
         });
     }
@@ -287,17 +279,14 @@ impl AppState {
         self.apply_effects(effects);
     }
 
-    pub(crate) fn open_timesheet(&mut self, work: bool) {
+    pub(crate) fn open_timesheet(&mut self) {
         let config = self.core.config.clone();
         let fallback = config.effective_worker_url().to_string();
         if fallback.trim().is_empty() {
             return;
         }
         std::thread::spawn(move || {
-            let mut url = crate::sync::desktop_login_url(&config).unwrap_or(fallback);
-            if work {
-                url.push_str("#work");
-            }
+            let url = crate::sync::desktop_login_url(&config).unwrap_or(fallback);
             let _ = std::process::Command::new("open").arg(url).spawn();
         });
     }

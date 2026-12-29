@@ -86,6 +86,8 @@ pub(super) struct Fonts {
     small: HFONT,
     /// The rail's times.
     ring: HFONT,
+    /// The hours inside two rings.
+    ring_small: HFONT,
     /// The closed rail's name, drawn turned.
     upright: HFONT,
 }
@@ -99,6 +101,7 @@ impl Fonts {
             tab: create_font("Segoe UI", 20, 700, dpi),
             small: create_font("Segoe UI", 12, 400, dpi),
             ring: create_font("Segoe UI Semibold", 12, 600, dpi),
+            ring_small: create_font("Segoe UI Semibold", 11, 600, dpi),
             upright: create_grey_font("Segoe UI", 12, 400, dpi),
         }
     }
@@ -113,6 +116,7 @@ impl Drop for Fonts {
             self.tab,
             self.small,
             self.ring,
+            self.ring_small,
             self.upright,
         ]);
     }
@@ -653,14 +657,15 @@ pub fn toast(title: &str, body: &str) {
 }
 
 /// Show what the rail offers, or take it away with `None`.
-pub fn set_projects(view: Option<View>, today: Today, tracking: bool, paused: bool) {
+pub fn set_projects(view: Option<View>, today: Today, goal: i64, tracking: bool, paused: bool) {
     let changed = with_edge(|e| {
         let rail = &mut e.board.rail;
         let changed = rail.view != view
             || (rail.tracking, rail.paused) != (tracking, paused)
-            || rail.today != today;
+            || (&rail.today, rail.goal) != (&today, goal);
         rail.set_view(view);
         rail.today = today;
+        rail.goal = goal;
         rail.tracking = tracking;
         rail.paused = paused;
         changed

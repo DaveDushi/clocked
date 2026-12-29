@@ -175,9 +175,26 @@ fn perform(action: Action) {
     }
     match action {
         Action::OpenSettings => settings::open(),
+        Action::PickTeam => {
+            let below = OPEN.with_borrow(|slot| {
+                let popup = slot.as_ref()?;
+                let button = popup
+                    .buttons
+                    .iter()
+                    .find(|b| b.tag() == Action::PickTeam as isize)?;
+                let (card, team) = (popup.panel.frame(), button.frame());
+                Some(NSPoint::new(
+                    card.min().x + team.min().x,
+                    card.max().y - team.max().y - 4.,
+                ))
+            });
+            if let Some(at) = below {
+                runloop::show_team_menu(at);
+            }
+        }
         Action::OpenMenu => runloop::show_menu(None),
         Action::OpenTimesheet => {
-            runloop::with_state(|app| app.open_timesheet(false));
+            runloop::with_state(|app| app.open_timesheet());
         }
         Action::SignIn => {
             runloop::with_state(|app| app.sign_in());
@@ -299,7 +316,16 @@ impl Popup {
                 dark,
             );
         }
-        for b in self.buttons.drain(footer.len() + 1..) {
+        let mut shown = footer.len() + 1;
+        if let Some(name) = &s.team {
+            self.button(shown, Control::Team, team_frame(name, s.state), dark);
+            let button = &self.buttons[shown];
+            button.setTitle(&NSString::from_str(name));
+            let label = format!("Working for {name}");
+            button.setAccessibilityLabel(Some(&NSString::from_str(&label)));
+            shown += 1;
+        }
+        for b in self.buttons.drain(shown..) {
             b.removeFromSuperview();
         }
     }
@@ -329,6 +355,7 @@ impl Popup {
                 Snapshot::primary(state, dark, false, false).0,
                 true,
             ),
+            Control::Team => (Action::PickTeam, "", true),
             Control::Footer(b) => (
                 b.action,
                 if b.action == Action::OpenMenu {
@@ -385,20 +412,34 @@ define_class!(
     }
 );
 
+fn pill_width(label: &str) -> f64 {
+    text(label, -12., 0).size().width.ceil() + 29.
+}
+
+/// The team switcher takes the place of the app name and stops short of the pill.
+fn team_frame(name: &str, state: TrayState) -> NSRect {
+    let text_left = PAD as f64 + 28.;
+    let pill_left = (WIDTH - PAD) as f64 - pill_width(pill_style(state, false).label);
+    let right = (text_left + text(name, -13., 0).size().width.ceil() + 22.).min(pill_left - 6.);
+    rect(text_left - 6., 12., right - text_left + 6., 24.)
+}
+
 fn card_scene(s: &Snapshot, dark: bool) -> Scene {
     let mut scene = Scene::blank(dark);
     let p = Palette::new(dark);
     let left = PAD as f64;
     let right = (WIDTH - PAD) as f64;
-    scene.label(
-        "clocked",
-        rect(left + 28., 12., 110., 24.),
-        -15.,
-        p.text,
-        false,
-    );
+    if s.team.is_none() {
+        scene.label(
+            "clocked",
+            rect(left + 28., 12., 110., 24.),
+            -15.,
+            p.text,
+            false,
+        );
+    }
     let pill = pill_style(s.state, dark);
-    let width = text(pill.label, -12., pill.text).size().width.ceil() + 29.;
+    let width = pill_width(pill.label);
     let x = right - width;
     scene.fill(rect(x, 13., width, 22.), 11., pill.bg);
     scene.dot(x + 12., 24., 6., pill.dot);
@@ -464,6 +505,7 @@ fn card_scene(s: &Snapshot, dark: bool) -> Scene {
 #[derive(Clone, Copy)]
 enum Control {
     Primary(TrayState),
+    Team,
     Footer(FooterButton),
 }
 struct ButtonState {
@@ -537,6 +579,22 @@ define_class!(
                         false,
                     );
                 }
+                Control::Team => {
+                    let p = Palette::new(dark);
+                    if over || pressed {
+                        scene.fill(r, 6., p.hover);
+                    }
+                    let chevron = r.size.width - 11.;
+                    scene.label(
+                        &self.title().to_string(),
+                        rect(6., 0., chevron - 13., 24.),
+                        -13.,
+                        p.text,
+                        false,
+                    );
+                    let points = [(chevron - 3.5, 10.5), (chevron, 14.), (chevron + 3.5, 10.5)];
+                    scene.line(&points, 1.5, p.text_dim);
+                }
                 Control::Footer(b) => {
                     let (fill, ink) = b.colors(
                         &Palette::new(dark),
@@ -587,6 +645,17 @@ mod tests {
         assert_eq!(frame.max().y, icon.min().y - 10.);
         assert_eq!(frame.size.width, 304.);
         assert_eq!(frame.size.height, 196.);
+    }
+
+    #[test]
+    fn team_switcher_stays_clear_of_the_status_pill() {
+        for state in [TrayState::Tracking, TrayState::Paused, TrayState::Idle] {
+            let pill = (WIDTH - PAD) as f64 - pill_width(pill_style(state, false).label);
+            for name in ["Personal", "A team with a very long name indeed"] {
+                let frame = team_frame(name, state);
+                assert!(frame.size.width > 40. && frame.max().x < pill);
+            }
+        }
     }
 
     #[test]

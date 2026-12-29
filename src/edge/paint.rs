@@ -232,7 +232,7 @@ pub(super) fn paint(content: &Content, shown: &Shown, pointer: &Pointer<Hit>, ca
     match content {
         Content::Pill {
             minutes,
-            color,
+            inner,
             name,
             grey,
         } => {
@@ -252,11 +252,7 @@ pub(super) fn paint(content: &Content, shown: &Shown, pointer: &Pointer<Hit>, ca
                 shown.colors.text
             };
             match minutes {
-                Some(minutes) => {
-                    let color = if *grey { None } else { *color };
-                    let color = color.unwrap_or(text);
-                    ring(canvas, shown, centre, *minutes, color, text);
-                }
+                Some(minutes) => rings(canvas, shown, centre, *minutes, *inner, *grey),
                 None => {
                     let size = px(PILL_ICON);
                     let mut icon = crate::icon::render_icon_bgra(size as usize, None);
@@ -301,31 +297,48 @@ pub(super) fn paint(content: &Content, shown: &Shown, pointer: &Pointer<Hit>, ca
     }
 }
 
-/// Minutes past the hour as an arc, around the number of whole hours.
-fn ring(
+/// Minutes past the hour as an arc, around the number of whole hours. With `inner`,
+/// another ring fits between them.
+fn rings(
     canvas: &mut Canvas,
     shown: &Shown,
     (cx, cy): (f32, f32),
     minutes: i64,
-    color: u32,
-    text: u32,
+    inner: Option<Inner>,
+    grey: bool,
 ) {
     let unit = shown.dpi as f32 / 96.0;
-    let (radius, line) = (11.0 * unit, 2.5 * unit);
-    canvas.arc(cx, cy, radius, line, 1.0, shown.colors.track);
-    let turn = (minutes % 60) as f32 / 60.0;
-    if turn > 0.0 {
-        canvas.arc(cx, cy, radius, line, turn, color);
-    }
+    let mut circle = |radius: f32, line: f32, turn: f32, color: u32| {
+        let (radius, line) = (radius * unit, line * unit);
+        canvas.arc(cx, cy, radius, line, 1.0, shown.colors.track);
+        if turn > 0.0 && !grey {
+            canvas.arc(cx, cy, radius, line, turn, color);
+        }
+    };
+    let hour = (minutes % 60) as f32 / 60.0;
+    let font = match inner {
+        Some(inner) => {
+            circle(13.0, 2.5, hour, GREEN);
+            circle(9.3, 2.0, inner.turn(), inner.color());
+            shown.fonts.ring_small
+        }
+        None => {
+            circle(11.0, 2.5, hour, GREEN);
+            shown.fonts.ring
+        }
+    };
     let half = shown.px(RING) / 2;
     let (x, y) = (cx.round() as i32, cy.round() as i32);
     let middle = rect(x - half, y - half, x + half, y + half - shown.px(1));
-    let hours = (minutes / 60).to_string();
     canvas.text(
-        &hours,
+        &(minutes / 60).to_string(),
         middle,
-        shown.fonts.ring,
-        text,
+        font,
+        if grey {
+            shown.colors.text_dim
+        } else {
+            shown.colors.text
+        },
         DT_CENTER | DT_VCENTER,
     );
 }

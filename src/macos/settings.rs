@@ -6,7 +6,7 @@ use super::{
 use crate::{
     account, clock,
     config::Config,
-    edge::ShowName,
+    edge::{RingStyle, ShowName},
     palette::{AMBER, INK},
     projects,
     settings_model::*,
@@ -71,7 +71,10 @@ impl Form {
             autostart: app.start_at_login_enabled(),
             projects,
             rail: !prefs.hidden,
-            rail_ring: prefs.ring,
+            rail_ring: RingStyle::ALL
+                .iter()
+                .position(|r| *r == prefs.ring)
+                .unwrap_or_default(),
             rail_name: ShowName::ALL
                 .iter()
                 .position(|n| *n == prefs.name)
@@ -211,8 +214,9 @@ impl Form {
         if switches.rail == prefs.hidden {
             app.setting(2).map_err(|_| failed)?;
         }
-        if switches.rail_ring != prefs.ring {
-            app.setting(3).map_err(|_| failed)?;
+        if prefs.ring != RingStyle::ALL[switches.rail_ring] {
+            app.setting(10 + switches.rail_ring as isize)
+                .map_err(|_| failed)?;
         }
         if prefs.name != ShowName::ALL[switches.rail_name] {
             app.setting(4 + switches.rail_name as isize)

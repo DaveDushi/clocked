@@ -276,6 +276,12 @@ impl DesktopState {
         }
     }
 
+    /// The daily goal in minutes, or 0 without one.
+    #[cfg(any(windows, target_os = "macos"))]
+    pub fn goal_minutes(&self) -> i64 {
+        (self.config.target_hours * 60.0).max(0.0).round() as i64
+    }
+
     #[cfg(any(windows, target_os = "macos", test))]
     pub fn keep_questions_until_answered(&mut self) {
         self.pending_gaps = Some(Default::default());

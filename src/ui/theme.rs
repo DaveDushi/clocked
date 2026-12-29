@@ -4,7 +4,11 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use rusqlite::Connection;
+use windows::core::{w, PCSTR};
 use windows::Win32::Foundation::COLORREF;
+use windows::Win32::System::LibraryLoader::{
+    GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
 
 pub use crate::palette::*;
 
@@ -49,6 +53,34 @@ impl Theme {
     /// Use this from now on. Windows that are open have to be told to look again.
     pub fn apply(self) {
         CHOICE.store(self as u8, Ordering::Relaxed);
+    }
+}
+
+/// Draw popup menus in the same colours. Windows has no documented way to ask for
+/// dark menus; these unnamed `uxtheme.dll` exports are what its own apps use.
+pub fn apply_to_menus() {
+    const SET_PREFERRED_APP_MODE: usize = 135;
+    const FLUSH_MENU_THEMES: usize = 136;
+    const FORCE_DARK: i32 = 2;
+    const FORCE_LIGHT: i32 = 3;
+    unsafe {
+        let Ok(uxtheme) = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        else {
+            return;
+        };
+        let export = |ordinal: usize| GetProcAddress(uxtheme, PCSTR(ordinal as *const u8));
+        let (Some(set), Some(flush)) = (export(SET_PREFERRED_APP_MODE), export(FLUSH_MENU_THEMES))
+        else {
+            return;
+        };
+        let set: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(set);
+        let flush: unsafe extern "system" fn() = std::mem::transmute(flush);
+        set(if is_dark_theme() {
+            FORCE_DARK
+        } else {
+            FORCE_LIGHT
+        });
+        flush();
     }
 }
 

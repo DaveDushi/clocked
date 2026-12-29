@@ -162,6 +162,9 @@ working hours) plus:
 On macOS, click the menu bar icon for the same card as on Windows, and right-click
 it for the menu. **Settings** has the same tabs, without **Keep running**.
 
+If you belong to a team, the card shows who your hours go to in place of the app
+name. Click it to switch between your teams and **Personal**.
+
 Signing in with a different account on a computer sets the previous account's
 unsent time and projects aside. They are sent when that account signs in there
 again.

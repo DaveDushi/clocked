@@ -44,7 +44,8 @@ pub enum Hit {
     KeepRunning,
     Projects,
     Rail,
-    RailRing,
+    /// Index into RingStyle::ALL.
+    RailRing(usize),
     /// Index into ShowName::ALL.
     RailName(usize),
     /// Index into Theme::ALL.
@@ -170,7 +171,8 @@ pub struct Switches {
     pub keep_running: bool,
     pub projects: bool,
     pub rail: bool,
-    pub rail_ring: bool,
+    /// Index into RingStyle::ALL.
+    pub rail_ring: usize,
     /// Index into ShowName::ALL.
     pub rail_name: usize,
     /// Index into the platform theme choices.
@@ -186,7 +188,6 @@ impl Switches {
             Hit::KeepRunning => Some(&mut self.keep_running),
             Hit::Projects => Some(&mut self.projects),
             Hit::Rail => Some(&mut self.rail),
-            Hit::RailRing => Some(&mut self.rail_ring),
             _ => None,
         }
     }
@@ -194,6 +195,7 @@ impl Switches {
     /// Whether `hit` is on; `None` when it is not a switch.
     pub fn get(mut self, hit: Hit) -> Option<bool> {
         match hit {
+            Hit::RailRing(i) => Some(self.rail_ring == i),
             Hit::RailName(i) => Some(self.rail_name == i),
             Hit::Theme(i) => Some(self.theme == i),
             _ => self.slot(hit).copied(),
@@ -203,6 +205,10 @@ impl Switches {
     /// Flip or choose `hit`. Returns false when it is not a switch.
     pub fn toggle(&mut self, hit: Hit) -> bool {
         match hit {
+            Hit::RailRing(i) => {
+                self.rail_ring = i;
+                return true;
+            }
             Hit::RailName(i) => {
                 self.rail_name = i;
                 return true;

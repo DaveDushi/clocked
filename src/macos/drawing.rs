@@ -87,10 +87,10 @@ impl Scene {
             Some(rail::Content::Open(open)) => s.open(&open.0),
             Some(rail::Content::Pill {
                 minutes,
-                color,
+                inner,
                 name,
                 grey,
-            }) => s.pill(*minutes, *color, name.as_deref(), *grey),
+            }) => s.pill(*minutes, *inner, name.as_deref(), *grey),
             Some(rail::Content::Peek { name, color }) => {
                 s.size = NSSize::new(320., 48.);
                 s.dot(17., 24., 9., *color);
@@ -181,7 +181,7 @@ impl Scene {
         self.fill(rect(x - d / 2., y - d / 2., d, d), d / 2., rgb);
     }
 
-    fn line(&mut self, points: &[(f64, f64)], width: f64, rgb: u32) {
+    pub(super) fn line(&mut self, points: &[(f64, f64)], width: f64, rgb: u32) {
         let path = NSBezierPath::bezierPath();
         path.moveToPoint(NSPoint::new(points[0].0, points[0].1));
         for &(x, y) in &points[1..] {
@@ -307,7 +307,13 @@ impl Scene {
         );
     }
 
-    fn pill(&mut self, minutes: Option<i64>, project: Option<u32>, name: Option<&str>, grey: bool) {
+    fn pill(
+        &mut self,
+        minutes: Option<i64>,
+        inner: Option<rail::Inner>,
+        name: Option<&str>,
+        grey: bool,
+    ) {
         let p = self.p;
         let ink = if grey { p.text_dim } else { p.text };
         let mut h = 42.;
@@ -320,26 +326,36 @@ impl Scene {
             }
         }
         if let Some(m) = minutes {
-            let arc = if grey { ink } else { project.unwrap_or(ink) };
-            for (amount, rgb) in [(60, p.track), (m % 60, arc)] {
-                if amount == 0 {
+            let hour = (m % 60) as f64 / 60.;
+            let (radius, size) = if inner.is_some() {
+                (13., -10.5)
+            } else {
+                (11., -11.5)
+            };
+            let mut arcs = vec![(radius, 2.5, 1., p.track), (radius, 2.5, hour, GREEN)];
+            if let Some(inner) = inner {
+                arcs.push((9.3, 2., 1., p.track));
+                arcs.push((9.3, 2., inner.turn() as f64, inner.color()));
+            }
+            for (radius, line, turn, rgb) in arcs {
+                if turn == 0. || (grey && rgb != p.track) {
                     continue;
                 }
                 let path = NSBezierPath::bezierPath();
                 path.appendBezierPathWithArcWithCenter_radius_startAngle_endAngle_clockwise(
                     NSPoint::new(19., 21.),
-                    11.,
+                    radius,
                     -90.,
-                    -90. + 6. * amount as f64,
+                    -90. + 360. * turn,
                     false,
                 );
-                path.setLineWidth(2.5);
+                path.setLineWidth(line);
                 self.marks.push(Mark::Path(path, rgb, true));
             }
             self.label(
                 &(m / 60).to_string(),
                 rect(8., 10., 22., 22.),
-                -11.5,
+                size,
                 ink,
                 true,
             );

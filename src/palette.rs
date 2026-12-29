@@ -1,5 +1,6 @@
 pub const AMBER: u32 = 0xF5A63C;
 pub const GREEN: u32 = 0x22C55E;
+pub const BLUE: u32 = 0x4F8FE8;
 /// Text on amber.
 pub const INK: u32 = 0x111216;
 /// Parse `#rrggbb`.
@@ -33,7 +34,7 @@ pub struct Palette {
     pub accent: u32,
     /// Behind the project being worked on.
     pub active: u32,
-    /// The part of the hour ring still to come.
+    /// The part of the ring still to come.
     pub track: u32,
     /// Blended over a fill to make it stand out.
     pub lift: u32,

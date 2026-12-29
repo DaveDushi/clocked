@@ -17,9 +17,9 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, MonitorFromPoint, MonitorFromRect, UpdateWindow,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_TOP, DT_VCENTER, HFONT, MONITOR_DEFAULTTONEAREST,
-    MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
+    BeginPaint, ClientToScreen, EndPaint, InvalidateRect, MonitorFromPoint, MonitorFromRect,
+    UpdateWindow, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_TOP, DT_VCENTER, HFONT,
+    MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -44,6 +44,7 @@ const TIMER_TICK: usize = 1;
 /// Clicking the tray icon while the flyout is open deactivates it before the
 /// click reaches `toggle`, so a toggle this soon after hiding means "close".
 const REOPEN_GUARD: Duration = Duration::from_millis(250);
+const CHEVRON_DOWN: &str = "\u{E70D}";
 
 // ---------------------------------------------------------------------------
 // Public entry points
@@ -70,6 +71,7 @@ struct Flyout {
 thread_local! {
     static FLYOUT: RefCell<Option<Flyout>> = const { RefCell::new(None) };
     static LAST_HIDDEN_AT: Cell<Option<Instant>> = const { Cell::new(None) };
+    static MENU_CLOSED_AT: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 /// Run `f` on the live flyout, if any. `f` must not call anything that sends
@@ -198,6 +200,26 @@ pub fn hide() {
             let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
+}
+
+/// Open `menu` under the team name and return the chosen command or 0. The card
+/// owns the menu, so it stays open underneath.
+pub fn drop_down(menu: HMENU) -> usize {
+    let _dpi_scope = DpiScope::enter();
+    let Some((hwnd, rect)) = with_flyout(|f| Some((f.hwnd, f.layout.team?))).flatten() else {
+        return 0;
+    };
+    let mut at = POINT {
+        x: rect.left,
+        y: rect.bottom,
+    };
+    let chosen = unsafe {
+        let _ = ClientToScreen(hwnd, &mut at);
+        let flags = TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD;
+        TrackPopupMenu(menu, flags, at.x, at.y, None, hwnd, None)
+    };
+    MENU_CLOSED_AT.set(Some(Instant::now()));
+    chosen.0 as usize
 }
 
 pub fn destroy() {
@@ -380,7 +402,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_LBUTTONDOWN => {
             let pressed = with_flyout(|f| {
-                f.pointer.pressed = f.layout.hit(point_from(lp));
+                // The click that closes the team menu arrives here as well.
+                let closing = MENU_CLOSED_AT
+                    .get()
+                    .is_some_and(|at| at.elapsed() < REOPEN_GUARD);
+                f.pointer.pressed = f
+                    .layout
+                    .hit(point_from(lp))
+                    .filter(|a| !closing || *a != FlyoutAction::PickTeam);
                 f.pointer.pressed
             });
             if pressed.flatten().is_some() {
@@ -468,6 +497,7 @@ struct Fonts {
     body: HFONT,
     small: HFONT,
     pill: HFONT,
+    icon: HFONT,
 }
 
 impl Fonts {
@@ -482,6 +512,7 @@ impl Fonts {
             body: create_font(regular, 13, 400, dpi),
             small: create_font(regular, 12, 400, dpi),
             pill: create_font(semibold, 12, 600, dpi),
+            icon: create_font("Segoe MDL2 Assets", 9, 400, dpi),
         }
     }
 }
@@ -495,6 +526,7 @@ impl Drop for Fonts {
             self.body,
             self.small,
             self.pill,
+            self.icon,
         ]);
     }
 }
@@ -514,6 +546,8 @@ struct Layout {
     height: i32,
     header: RECT,
     pill: RECT,
+    /// The team switcher that takes the place of the app name.
+    team: Option<RECT>,
     hero: RECT,
     subtitle: RECT,
     cta: RECT,
@@ -545,6 +579,16 @@ impl Layout {
             bottom: header.bottom - px(1),
         };
 
+        let team = snapshot.team.as_ref().map(|name| {
+            let text_left = left + px(28);
+            let wanted = text_left + text_width(*dc, fonts.button, name) + px(22);
+            RECT {
+                left: text_left - px(6),
+                right: wanted.min(pill.left - px(6)),
+                ..header
+            }
+        });
+
         let footer = snapshot
             .footer(px, |s| text_width(*dc, fonts.small, s))
             .into_iter()
@@ -564,6 +608,7 @@ impl Layout {
             height: px(HEIGHT),
             header,
             pill,
+            team,
             hero: band(44, 40),
             subtitle: band(84, 18),
             cta: band(111, 36),
@@ -574,12 +619,14 @@ impl Layout {
 
     /// Everything that currently responds to the mouse.
     fn targets(&self) -> impl Iterator<Item = (FlyoutAction, RECT)> + '_ {
-        std::iter::once((FlyoutAction::TogglePause, self.cta)).chain(
-            self.footer
-                .iter()
-                .filter(|b| b.button.enabled)
-                .map(|b| (b.button.action, b.rect)),
-        )
+        std::iter::once((FlyoutAction::TogglePause, self.cta))
+            .chain(self.team.map(|rect| (FlyoutAction::PickTeam, rect)))
+            .chain(
+                self.footer
+                    .iter()
+                    .filter(|b| b.button.enabled)
+                    .map(|b| (b.button.action, b.rect)),
+            )
     }
 
     fn hit(&self, pt: POINT) -> Option<FlyoutAction> {
@@ -660,13 +707,37 @@ impl Flyout {
             bottom: header.bottom - self.px(1),
             ..header
         };
-        canvas.text(
-            "clocked",
-            title,
-            self.fonts.brand,
-            palette.text,
-            DT_LEFT | DT_VCENTER,
-        );
+        if let (Some(name), Some(area)) = (&self.snapshot.team, self.layout.team) {
+            if self.pointer.hover == Some(FlyoutAction::PickTeam) {
+                canvas.fill_rounded(area, self.px(6) as f32, palette.hover);
+            }
+            let chevron = RECT {
+                left: area.right - self.px(18),
+                right: area.right - self.px(4),
+                ..area
+            };
+            let label = RECT {
+                right: chevron.left,
+                ..title
+            };
+            let format = DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS;
+            canvas.text(name, label, self.fonts.button, palette.text, format);
+            canvas.text(
+                CHEVRON_DOWN,
+                chevron,
+                self.fonts.icon,
+                palette.text_dim,
+                DT_CENTER | DT_VCENTER,
+            );
+        } else {
+            canvas.text(
+                "clocked",
+                title,
+                self.fonts.brand,
+                palette.text,
+                DT_LEFT | DT_VCENTER,
+            );
+        }
 
         let style = pill_style(self.snapshot.state, self.dark);
         let pill = self.layout.pill;
@@ -868,6 +939,7 @@ mod tests {
             has_timesheet_url: true,
             syncing: false,
             project: None,
+            team: None,
         }
     }
 
@@ -913,6 +985,31 @@ mod tests {
         let fonts = Fonts::new(96);
         let layout = Layout::compute(&snapshot(), &fonts, 96);
         assert_eq!((layout.width, layout.height), (304, 196));
+    }
+
+    #[test]
+    fn team_switcher_stays_clear_of_the_status_pill() {
+        for dpi in [96, 144, 192] {
+            let fonts = Fonts::new(dpi);
+            assert!(Layout::compute(&snapshot(), &fonts, dpi).team.is_none());
+            for name in ["Personal", "A team with a very long name indeed"] {
+                let layout = Layout::compute(
+                    &FlyoutSnapshot {
+                        team: Some(name.into()),
+                        ..snapshot()
+                    },
+                    &fonts,
+                    dpi,
+                );
+                let team = layout.team.unwrap();
+                assert!(team.left < team.right && team.right < layout.pill.left);
+                let middle = POINT {
+                    x: (team.left + team.right) / 2,
+                    y: (team.top + team.bottom) / 2,
+                };
+                assert_eq!(layout.hit(middle), Some(FlyoutAction::PickTeam));
+            }
+        }
     }
 
     #[test]

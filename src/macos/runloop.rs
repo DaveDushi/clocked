@@ -42,7 +42,7 @@ pub(super) fn notify(title: &str, body: &str) {
     }
 }
 
-pub(super) use imp::{clock_image, show_menu};
+pub(super) use imp::{clock_image, show_menu, show_team_menu};
 
 type SignInResult = Result<crate::signin::SignedIn, String>;
 
@@ -194,7 +194,7 @@ fn menu_sync_now() {
     with_state(|app| app.sync_now());
 }
 fn menu_open_timesheet() {
-    with_state(|app| app.open_timesheet(false));
+    with_state(|app| app.open_timesheet());
 }
 fn menu_quit() {
     with_state(|app| app.quit());
@@ -305,10 +305,6 @@ mod imp {
             fn menu_quit(&self, _s: Option<&AnyObject>) {
                 super::menu_quit();
             }
-            #[unsafe(method(menuWork:))]
-            fn menu_work(&self, _s: Option<&AnyObject>) {
-                super::with_state(|app| app.open_timesheet(true));
-            }
             #[unsafe(method(menuSignIn:))]
             fn menu_sign_in(&self, _s: Option<&AnyObject>) {
                 super::with_state(|app| app.sign_in());
@@ -366,14 +362,11 @@ mod imp {
             }
             #[unsafe(method(team:))]
             fn team(&self, item: &NSMenuItem) {
-                let Some(pair) = item
+                let id = item
                     .representedObject()
-                    .and_then(|v| v.downcast::<NSString>().ok())
-                else {
-                    return;
-                };
-                if let Some((expected, to)) = pair.to_string().split_once('\n') {
-                    super::with_state(|app| app.select_team(expected.into(), to.into()));
+                    .and_then(|v| v.downcast::<NSString>().ok());
+                if let Some(id) = id.filter(|_| item.state() == 0) {
+                    super::with_state(|app| app.select_team(id.to_string()));
                 }
             }
             #[unsafe(method(onWorkspaceNote:))]
@@ -511,31 +504,41 @@ mod imp {
     }
 
     fn popup_menu(action: RailAction) {
-        let Some(ctrl) = CONTROLLER.with_borrow(Clone::clone) else {
-            return;
-        };
-        let mtm = ctrl.mtm();
-        let menu = if action == RailAction::PickTeam {
-            let Some(Ok((active, teams))) =
-                super::with_state(|app| crate::projects::teams(&app.core.conn))
-            else {
-                return;
-            };
-            let menu = NSMenu::new(mtm);
-            for (id, name) in teams {
-                let item = add_item(&menu, mtm, &ctrl, &name, sel!(team:));
-                item.setState((active == id) as isize);
-                let pair = NSString::from_str(&format!("{active}\n{id}"));
-                unsafe {
-                    item.setRepresentedObject(Some(&pair));
-                }
-            }
-            menu
+        if action == RailAction::PickTeam {
+            show_team_menu(NSEvent::mouseLocation());
         } else {
             show_menu(None);
+        }
+    }
+
+    pub(crate) fn show_team_menu(at: objc2_foundation::NSPoint) {
+        let Some(controller) = CONTROLLER.with_borrow(Clone::clone) else {
             return;
         };
-        menu.popUpMenuPositioningItem_atLocation_inView(None, NSEvent::mouseLocation(), None);
+        if let Some(menu) = super::with_state(|app| team_menu(&controller, app)).flatten() {
+            menu.popUpMenuPositioningItem_atLocation_inView(None, at, None);
+        }
+    }
+
+    /// Who hours can go to, or `None` when there is no choice.
+    fn team_menu(controller: &Controller, app: &super::AppState) -> Option<Retained<NSMenu>> {
+        if !app.core.config.is_configured() {
+            return None;
+        }
+        let (active, teams) = crate::projects::teams(&app.core.conn).ok()?;
+        if teams.is_empty() {
+            return None;
+        }
+        let mtm = controller.mtm();
+        let menu = NSMenu::new(mtm);
+        for (id, name) in teams {
+            let item = add_item(&menu, mtm, controller, &name, sel!(team:));
+            item.setState((active == id) as isize);
+            unsafe {
+                item.setRepresentedObject(Some(&NSString::from_str(&id)));
+            }
+        }
+        Some(menu)
     }
 
     pub(crate) fn show_menu(button: Option<&NSStatusBarButton>) {
@@ -580,7 +583,12 @@ mod imp {
         }
         add("Settings…", sel!(menuSettings:)).setKeyEquivalent(&NSString::from_str(","));
         if signed_in {
-            add("Working for…", sel!(menuWork:));
+            if let Some(teams) = team_menu(controller, app) {
+                let item = NSMenuItem::new(mtm);
+                item.setTitle(&NSString::from_str("Working for"));
+                item.setSubmenu(Some(&teams));
+                menu.addItem(&item);
+            }
             add("Sync now", sel!(menuSyncNow:));
         }
         if let Some(view) = &app.board.rail.view {

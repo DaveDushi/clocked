@@ -50,7 +50,7 @@ define_class!(
             let mut ink = p.text;
             let mut size = -13.;
             match hit {
-                Hit::Autostart | Hit::Projects | Hit::Rail | Hit::RailRing => {
+                Hit::Autostart | Hit::Projects | Hit::Rail => {
                     fill(
                         rect(w - 38., 13., 38., 20.),
                         10.,
@@ -96,7 +96,7 @@ define_class!(
             }
             if !matches!(
                 hit,
-                Hit::Autostart | Hit::Projects | Hit::Rail | Hit::RailRing
+                Hit::Autostart | Hit::Projects | Hit::Rail
             ) {
                 let title = text(&self.title().to_string(), size, ink);
                 let s = title.size();
@@ -242,6 +242,7 @@ impl Layout<'_> {
                 )
             }
             Hit::Theme(_) => format!("Colors, {title}"),
+            Hit::RailRing(_) => format!("Ring on rail, {title}"),
             Hit::RailName(_) => format!("Project name, {title}"),
             Hit::Tab(_) => format!("{title} tab"),
             _ => title.into(),
@@ -252,7 +253,7 @@ impl Layout<'_> {
             b.setState(on as isize);
             b.setAccessibilityRole(Some(unsafe {
                 match hit {
-                    Hit::Tab(_) | Hit::Theme(_) | Hit::RailName(_) => {
+                    Hit::Tab(_) | Hit::Theme(_) | Hit::RailRing(_) | Hit::RailName(_) => {
                         NSAccessibilityRadioButtonRole
                     }
                     _ => NSAccessibilityCheckBoxRole,
@@ -363,9 +364,20 @@ impl Layout<'_> {
                 for (y, hit, title) in [
                     (92., Hit::Projects, "Projects"),
                     (138., Hit::Rail, "Side rail"),
-                    (184., Hit::RailRing, "Today’s time on rail"),
                 ] {
                     self.button(rect(20., y, 380., 46.), hit, title);
+                }
+                self.label(rect(18., 199., 106., 20.), "Ring on rail", 13., p.text);
+                for (i, (x, width, title)) in [
+                    (130., 56., "Hour"),
+                    (192., 84., "+ Seconds"),
+                    (282., 66., "+ Goal"),
+                    (354., 46., "Off"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    self.button(rect(x, 192., width, 30.), Hit::RailRing(i), title);
                 }
                 self.row(230., "Project name");
                 for (i, (x, width, title)) in [

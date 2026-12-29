@@ -21,6 +21,7 @@ pub enum FlyoutAction {
     OpenSettings = 4,
     SignIn = 5,
     OpenMenu = 6,
+    PickTeam = 7,
 }
 
 impl FlyoutAction {
@@ -32,13 +33,14 @@ impl FlyoutAction {
             4 => Self::OpenSettings,
             5 => Self::SignIn,
             6 => Self::OpenMenu,
+            7 => Self::PickTeam,
             _ => return None,
         })
     }
 
     /// Actions that open something else dismiss the card; the rest update it in place.
     pub fn dismisses(self) -> bool {
-        !matches!(self, Self::TogglePause | Self::SyncNow)
+        !matches!(self, Self::TogglePause | Self::SyncNow | Self::PickTeam)
     }
 }
 
@@ -54,6 +56,8 @@ pub struct FlyoutSnapshot {
     pub syncing: bool,
     /// Name and colour of the active project.
     pub project: Option<(String, u32)>,
+    /// Who the hours go to, when there is a choice.
+    pub team: Option<String>,
 }
 
 /// Format a running counter, e.g. `3h 42m 18s`, `42m 18s`, `18s`.
@@ -134,6 +138,7 @@ impl FlyoutSnapshot {
             }
             TrayState::Idle => "Not tracking".to_string(),
         };
+        let view = projects::view(&core.conn).unwrap_or_default();
         FlyoutSnapshot {
             state,
             today_secs: crate::db::today_total_secs(&core.conn, now).unwrap_or(0),
@@ -142,9 +147,9 @@ impl FlyoutSnapshot {
             configured: config.is_configured(),
             has_timesheet_url: !config.effective_worker_url().trim().is_empty(),
             syncing,
-            project: projects::view(&core.conn)
-                .ok()
-                .and_then(|view| view.active)
+            team: (config.is_configured() && view.several_scopes).then_some(view.scope_name),
+            project: view
+                .active
                 .map(|p| (p.name, parse_hex(&p.color).unwrap_or(AMBER))),
         }
     }
@@ -292,17 +297,18 @@ mod tests {
             FlyoutAction::OpenSettings,
             FlyoutAction::SignIn,
             FlyoutAction::OpenMenu,
+            FlyoutAction::PickTeam,
         ] {
             assert_eq!(FlyoutAction::from_usize(action as usize), Some(action));
         }
         assert_eq!(FlyoutAction::from_usize(0), None);
-        assert_eq!(FlyoutAction::from_usize(7), None);
+        assert_eq!(FlyoutAction::from_usize(8), None);
     }
 
     #[test]
-    fn only_pause_and_sync_keep_the_card_open() {
+    fn only_actions_on_the_card_keep_it_open() {
         use FlyoutAction::*;
-        for action in [TogglePause, SyncNow] {
+        for action in [TogglePause, SyncNow, PickTeam] {
             assert!(!action.dismisses());
         }
         for action in [OpenTimesheet, OpenSettings, SignIn, OpenMenu] {
@@ -322,6 +328,7 @@ mod tests {
             has_timesheet_url: true,
             syncing: false,
             project: None,
+            team: None,
         };
         let enabled = |s: &FlyoutSnapshot| {
             let mut footer = s.footer(|i| i, |label| label.chars().count() as i32 * 6);

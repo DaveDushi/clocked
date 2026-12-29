@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, Local, Timelike};
 
-use super::prefs::{RailPrefs, ShowName};
+use super::prefs::{RailPrefs, RingStyle, ShowName};
 use super::Hit;
 use crate::clock;
 use crate::desktop::format_duration;
-use crate::palette::{parse_hex, AMBER};
+use crate::palette::{parse_hex, AMBER, BLUE, GREEN};
 use crate::projects::{Project, Today, View};
 #[cfg(windows)]
 use crate::ui::gdi::scale;
@@ -201,6 +201,32 @@ pub(crate) struct StartRow {
     pub(crate) typing: bool,
 }
 
+/// The ring inside the one for the hour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Inner {
+    /// 1 to 60.
+    Seconds(u32),
+    /// Minutes worked today and the daily goal.
+    Goal(i64, i64),
+}
+
+impl Inner {
+    /// How much of it is filled, up to 1.
+    pub fn turn(self) -> f32 {
+        match self {
+            Self::Seconds(second) => second as f32 / 60.0,
+            Self::Goal(worked, goal) => (worked as f32 / goal as f32).min(1.0),
+        }
+    }
+
+    pub fn color(self) -> u32 {
+        match self {
+            Self::Seconds(_) => GREEN,
+            Self::Goal(..) => BLUE,
+        }
+    }
+}
+
 /// What to draw, compared to decide whether to redraw.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Content {
@@ -208,10 +234,9 @@ pub enum Content {
         /// Today's minutes, on the project if there is one. `None` shows the
         /// clocked icon instead.
         minutes: Option<i64>,
-        /// The project's.
-        color: Option<u32>,
+        inner: Option<Inner>,
         name: Option<String>,
-        /// Not tracking: everything is grey.
+        /// Not tracking: everything is grey and the rings are empty.
         grey: bool,
     },
     Peek {
@@ -254,6 +279,8 @@ pub struct Rail {
     pub pinned: bool,
     pub prefs: RailPrefs,
     pub today: Today,
+    /// The daily goal in minutes, or 0.
+    pub goal: i64,
     /// The text box has the keyboard.
     pub typing: bool,
     /// It is on the start time, not on the project search.
@@ -471,11 +498,10 @@ impl Rail {
         let view = self.view.as_ref()?;
         if !self.open {
             let active = view.active.as_ref();
-            let color = active.map(|p| parse_hex(&p.color).unwrap_or(AMBER));
-            if let (Some(_), Some(project), Some(color)) = (self.peek, active, color) {
+            if let (Some(_), Some(project)) = (self.peek, active) {
                 return Some(Content::Peek {
                     name: project.name.clone(),
-                    color,
+                    color: parse_hex(&project.color).unwrap_or(AMBER),
                 });
             }
             let minutes = match active {
@@ -489,8 +515,17 @@ impl Rail {
             };
             let name = || active.map_or_else(|| "Today".into(), |p| p.name.clone());
             return Some(Content::Pill {
-                minutes: self.prefs.ring.then_some(minutes),
-                color,
+                minutes: (self.prefs.ring != RingStyle::Off).then_some(minutes),
+                inner: match self.prefs.ring {
+                    RingStyle::Seconds if self.tracking => {
+                        Some(Inner::Seconds(Local::now().second() + 1))
+                    }
+                    RingStyle::Seconds => Some(Inner::Seconds(0)),
+                    RingStyle::Goal if self.goal > 0 => {
+                        Some(Inner::Goal(self.today.total, self.goal))
+                    }
+                    _ => None,
+                },
                 name: named.then(name),
                 grey: !self.tracking,
             });
@@ -774,43 +809,63 @@ mod tests {
         let mut rail = rail(&["Acme"], true);
         rail.today.total = 200;
         rail.today.by_project.insert("acme".into(), 130);
-        let pill = |minutes, color, name: Option<&str>, grey| {
+        let pill = |minutes, name: Option<&str>, grey| (minutes, name.map(String::from), grey);
+        let shown = |rail: &Rail| match rail.content() {
             Some(Content::Pill {
                 minutes,
-                color,
-                name: name.map(Into::into),
+                inner: None,
+                name,
                 grey,
-            })
+            }) => (minutes, name, grey),
+            other => panic!("not a pill: {other:?}"),
         };
-        assert_eq!(
-            rail.content(),
-            pill(Some(130), Some(0x4F8FE8), Some("Acme"), false)
-        );
+        assert_eq!(shown(&rail), pill(Some(130), Some("Acme"), false));
         rail.tracking = false;
-        assert_eq!(
-            rail.content(),
-            pill(Some(130), Some(0x4F8FE8), Some("Acme"), true)
-        );
+        assert_eq!(shown(&rail), pill(Some(130), Some("Acme"), true));
 
         // Without a project it is all of today's time.
         let mut idle = rail.view.clone().unwrap();
         idle.active = None;
         rail.prefs.name = ShowName::Switching;
-        assert_eq!(rail.content(), pill(Some(130), Some(0x4F8FE8), None, true));
+        assert_eq!(shown(&rail), pill(Some(130), None, true));
         rail.set_view(Some(idle.clone()));
-        assert_eq!(rail.content(), pill(Some(200), None, Some("Today"), true));
+        assert_eq!(shown(&rail), pill(Some(200), Some("Today"), true));
         rail.age(NAME_TIME, None, false);
-        assert_eq!(rail.content(), pill(Some(200), None, None, true));
+        assert_eq!(shown(&rail), pill(Some(200), None, true));
         // The same project again is not a switch.
         rail.set_view(Some(idle));
-        assert_eq!(rail.content(), pill(Some(200), None, None, true));
+        assert_eq!(shown(&rail), pill(Some(200), None, true));
 
         rail.prefs = RailPrefs {
-            ring: false,
+            ring: RingStyle::Off,
             name: ShowName::Never,
             ..Default::default()
         };
-        assert_eq!(rail.content(), pill(None, None, None, true));
+        assert_eq!(shown(&rail), pill(None, None, true));
+    }
+
+    #[test]
+    fn the_second_ring_follows_the_choice() {
+        let mut rail = rail(&["Acme"], true);
+        rail.today.total = 240;
+        rail.goal = 480;
+        let inner = |rail: &Rail| match rail.content() {
+            Some(Content::Pill { inner, .. }) => inner,
+            other => panic!("not a pill: {other:?}"),
+        };
+        assert_eq!(inner(&rail), None);
+
+        rail.prefs.ring = RingStyle::Goal;
+        assert_eq!(inner(&rail), Some(Inner::Goal(240, 480)));
+        assert_eq!(Inner::Goal(240, 480).turn(), 0.5);
+        assert_eq!(Inner::Goal(600, 480).turn(), 1.0);
+        rail.goal = 0;
+        assert_eq!(inner(&rail), None);
+
+        rail.prefs.ring = RingStyle::Seconds;
+        assert!(matches!(inner(&rail), Some(Inner::Seconds(1..=60))));
+        rail.tracking = false;
+        assert_eq!(inner(&rail), Some(Inner::Seconds(0)));
     }
 
     #[test]

@@ -35,36 +35,25 @@ impl TrayState {
 
 /// Render a supersampled 32-bit BGRA clock icon at `size x size` pixels.
 ///
-/// When `state` is `None`, renders the clean unbadged Clocked icon (used for
-/// the flyout header logo). When `Some`, adds the matching visual state
-/// styling and corner status badge.
+/// It is in colour while tracking and as the logo (`None`), and grey otherwise.
 pub fn render_icon_bgra(size: usize, state: Option<TrayState>) -> Vec<u8> {
     let mut out = vec![0u8; size * size * 4];
     if size == 0 {
         return out;
     }
 
-    let (face, rim, hand_min, hand_hr, base_alpha) = match state {
+    let (face, rim, hand_min, hand_hr) = match state {
         None | Some(TrayState::Tracking) => (
             [10.0f32, 11.0, 16.0],
             [245.0, 166.0, 60.0],
             [241.0, 180.0, 107.0],
             [245.0, 166.0, 60.0],
-            1.0f32,
         ),
-        Some(TrayState::Paused) => (
+        Some(TrayState::Paused | TrayState::Idle) => (
             [31.0, 34.0, 42.0],
             [148.0, 153.0, 168.0],
             [164.0, 170.0, 184.0],
             [148.0, 153.0, 168.0],
-            1.0,
-        ),
-        Some(TrayState::Idle) => (
-            [38.0, 41.0, 51.0],
-            [123.0, 129.0, 145.0],
-            [148.0, 153.0, 168.0],
-            [148.0, 153.0, 168.0],
-            0.78,
         ),
     };
 
@@ -92,7 +81,7 @@ pub fn render_icon_bgra(size: usize, state: Option<TrayState>) -> Vec<u8> {
                     let dy = y - 16.0;
                     let dist = (dx * dx + dy * dy).sqrt();
                     if dist <= 14.5 {
-                        a = base_alpha;
+                        a = 1.0;
                         if dist >= 11.9 {
                             col = rim;
                         } else {
@@ -110,41 +99,6 @@ pub fn render_icon_bgra(size: usize, state: Option<TrayState>) -> Vec<u8> {
                                 col = hand_min;
                             }
                         }
-                    }
-
-                    // Corner status badge (drawn crisp at full alpha over the clock).
-                    match state {
-                        Some(TrayState::Tracking) => {
-                            let bd = ((x - 24.5).powi(2) + (y - 24.5).powi(2)).sqrt();
-                            if bd <= 7.2 {
-                                a = 1.0;
-                                col = if bd <= 5.3 {
-                                    [34.0, 197.0, 94.0] // #22c55e
-                                } else {
-                                    [10.0, 11.0, 16.0] // crisp dark halo
-                                };
-                            }
-                        }
-                        Some(TrayState::Paused) => {
-                            let bd = ((x - 24.0).powi(2) + (y - 24.0).powi(2)).sqrt();
-                            if bd <= 7.8 {
-                                a = 1.0;
-                                if bd <= 6.3 {
-                                    let in_left =
-                                        (21.2..=23.3).contains(&x) && (20.6..=27.4).contains(&y);
-                                    let in_right =
-                                        (24.7..=26.8).contains(&x) && (20.6..=27.4).contains(&y);
-                                    col = if in_left || in_right {
-                                        [17.0, 18.0, 22.0]
-                                    } else {
-                                        [245.0, 166.0, 60.0] // #f5a63c
-                                    };
-                                } else {
-                                    col = [24.0, 26.0, 32.0];
-                                }
-                            }
-                        }
-                        Some(TrayState::Idle) | None => {}
                     }
 
                     pr += col[0] * a;
@@ -190,36 +144,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn renders_distinct_bgra_icons_for_each_state() {
+    fn icon_is_coloured_only_while_tracking() {
         let tracking = render_icon_bgra(24, Some(TrayState::Tracking));
         let paused = render_icon_bgra(24, Some(TrayState::Paused));
         let idle = render_icon_bgra(24, Some(TrayState::Idle));
-        let plain = render_icon_bgra(24, None);
 
         assert_eq!(tracking.len(), 24 * 24 * 4);
-        assert_ne!(tracking, paused);
-        assert_ne!(tracking, idle);
-        assert_ne!(paused, idle);
-        assert_ne!(tracking, plain);
-
-        // Tracking badge at bottom-right should include green pixels (#22c55e).
-        let has_green = tracking
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .any(|px| px[3] > 200 && px[1] > 170 && px[2] < 80 && px[0] < 120);
-        assert!(has_green, "tracking icon should contain green status dot");
-
-        // Paused badge should include amber pixels in bottom-right quadrant.
-        let mut paused_amber = false;
-        for y in 14..24 {
-            for x in 14..24 {
-                let i = (y * 24 + x) * 4;
-                if paused[i + 3] > 200 && paused[i + 2] > 200 && paused[i + 1] > 130 {
-                    paused_amber = true;
-                }
-            }
-        }
-        assert!(paused_amber, "paused icon should contain amber pause badge");
+        assert_eq!(tracking, render_icon_bgra(24, None));
+        assert_eq!(paused, idle);
+        let vivid = |icon: &[u8]| {
+            icon.as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 200 && px[2].abs_diff(px[0]) > 100)
+        };
+        assert!(vivid(&tracking));
+        assert!(!vivid(&paused));
     }
 }

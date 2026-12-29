@@ -55,7 +55,7 @@ const WM_SIGN_IN_DONE: u32 = WM_APP + 8;
 const WM_FLYOUT_ACTION: u32 = WM_APP + 9;
 /// WPARAM: `Box<RailAction>`.
 const WM_RAIL_ACTION: u32 = WM_APP + 10;
-const WM_SYNC_REQUEST: u32 = WM_APP + 11;
+const WM_TEAM_SWITCHED: u32 = WM_APP + 11;
 
 /// Ctrl+Alt+P: pick a project from the keyboard.
 const HOTKEY_PROJECTS: i32 = 1;
@@ -83,9 +83,10 @@ const IDM_OPEN_TIMESHEET: usize = 105;
 const IDM_PAUSE: usize = 106;
 const IDM_SETTINGS: usize = 107;
 const IDM_DOWNLOAD_UPDATE: usize = 108;
-const IDM_WORK_TEAM: usize = 109;
 const IDM_SIGN_IN: usize = 110;
 const IDM_RAIL: usize = 111;
+/// The first of the teams, one id each. Keep it the highest.
+const IDM_TEAM_FIRST: usize = 1000;
 
 struct AppState {
     core: crate::desktop::DesktopState,
@@ -154,7 +155,8 @@ impl AppState {
         });
         let tracking = self.core.is_clocked_in();
         let paused = self.core.is_paused();
-        crate::edge::set_projects(in_use.then_some(view), today, tracking, paused);
+        let goal = self.core.goal_minutes();
+        crate::edge::set_projects(in_use.then_some(view), today, goal, tracking, paused);
         if in_use {
             match projects::morning_peek(&self.core.conn, Local::now()) {
                 Ok(Some(_)) => crate::edge::peek_project(),
@@ -172,10 +174,6 @@ impl AppState {
     }
 
     fn try_rail_action(&mut self, action: RailAction) -> rusqlite::Result<()> {
-        if action == RailAction::PickTeam {
-            self.pick_work_team();
-            return Ok(());
-        }
         match self.actions.apply(&self.core.conn, action)? {
             Change::Saved => {}
             Change::Denied => self.notify("clocked", "You can't add that project here."),
@@ -219,18 +217,32 @@ impl AppState {
         }
     }
 
-    /// Ask which team to work for, off this thread, then fetch its projects.
-    fn pick_work_team(&self) {
+    /// Switch to the team behind a [`team_menu`] command. Anything else is ignored.
+    fn pick_team(&self, command: usize) {
+        let Some(index) = command.checked_sub(IDM_TEAM_FIRST) else {
+            return;
+        };
+        let Ok((active, teams)) = projects::teams(&self.core.conn) else {
+            return;
+        };
+        let Some((id, _)) = teams.into_iter().nth(index).filter(|(id, _)| *id != active) else {
+            return;
+        };
         let cfg = self.core.config.clone();
         let hwnd = self.hwnd.0 as isize;
-        std::thread::spawn(move || unsafe {
-            if choose_work_team(&cfg).is_err() {
-                MessageBoxW(None, w!("Could not confirm the active team. Check your connection and reopen Working for."), w!("clocked"), MB_ICONWARNING | MB_SETFOREGROUND);
-                return;
-            }
-            projects::request_refresh();
+        std::thread::spawn(move || {
+            let switched = projects::switch_team(&cfg, &id)
+                .inspect_err(|e| crate::logln!("team switch error: {e}"))
+                .is_ok();
             let hwnd = HWND(hwnd as *mut core::ffi::c_void);
-            let _ = PostMessageW(Some(hwnd), WM_SYNC_REQUEST, WPARAM(0), LPARAM(0));
+            unsafe {
+                let _ = PostMessageW(
+                    Some(hwnd),
+                    WM_TEAM_SWITCHED,
+                    WPARAM(switched as usize),
+                    LPARAM(0),
+                );
+            }
         });
     }
 
@@ -373,62 +385,27 @@ impl AppState {
     }
 }
 
-// Runs off the window thread so a slow connection never stalls time tracking.
-fn choose_work_team(cfg: &crate::config::Config) -> Result<(), Box<dyn std::error::Error>> {
-    #[derive(serde::Deserialize)]
-    struct Team {
-        id: String,
-        name: String,
+/// Menu of who hours can go to, or `None` when there is no choice.
+unsafe fn team_menu(ptr: *mut AppState) -> Option<HMENU> {
+    if !(*ptr).core.config.is_configured() {
+        return None;
     }
-    #[derive(serde::Deserialize)]
-    struct State {
-        teams: Vec<Team>,
-        active: String,
+    let (active, teams) = projects::teams(&(*ptr).core.conn).ok()?;
+    if teams.is_empty() {
+        return None;
     }
-    let url = format!(
-        "{}/desktop/work",
-        cfg.effective_worker_url().trim_end_matches('/')
-    );
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()?;
-    let mut state: State = client
-        .get(&url)
-        .bearer_auth(&cfg.bearer_token)
-        .send()?
-        .error_for_status()?
-        .json()?;
-    state.teams.push(Team {
-        id: String::new(),
-        name: "Personal".into(),
-    });
-    let labels: Vec<String> = state
-        .teams
-        .iter()
-        .map(|team| {
-            let suffix = if team.id == state.active {
-                "\nCurrently active"
-            } else {
-                ""
-            };
-            format!("{}{suffix}", team.name.replace(['\r', '\n', '\0'], " "))
-        })
-        .collect();
-    let chosen = task_dialog::choose(
-        "Who are you working for?",
-        "Switch now on all devices. Past hours stay where they are.",
-        &labels,
-        &|| true,
-    )?;
-    if let Some(team) = chosen.and_then(|i| state.teams.get(i)) {
-        client
-            .post(url)
-            .bearer_auth(&cfg.bearer_token)
-            .json(&serde_json::json!({"action":"switch", "to":team.id, "expected":state.active}))
-            .send()?
-            .error_for_status()?;
+    let menu = CreatePopupMenu().ok()?;
+    for (i, (id, name)) in teams.iter().enumerate() {
+        let flags = if *id == active {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        };
+        // `&` would underline the next letter.
+        let label = wide(&name.replace('&', "&&"));
+        let _ = AppendMenuW(menu, flags, IDM_TEAM_FIRST + i, PCWSTR(label.as_ptr()));
     }
-    Ok(())
+    Some(menu)
 }
 
 /// Ask the open question in a native dialog. Tracking carries on underneath: the
@@ -539,6 +516,7 @@ unsafe fn show_rail_menu(hwnd: HWND, ptr: *mut AppState) {
 
 /// Show `menu` at the pointer, free it, and return the chosen command or 0.
 unsafe fn track_menu(hwnd: HWND, menu: HMENU) -> usize {
+    crate::ui::theme::apply_to_menus();
     let _ = SetForegroundWindow(hwnd);
     let mut pt = POINT::default();
     let _ = GetCursorPos(&mut pt);
@@ -610,7 +588,9 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
 
     // —— Secondary (only when useful) ——
     if configured {
-        let _ = AppendMenuW(menu, MF_STRING, IDM_WORK_TEAM, w!("Working for..."));
+        if let Some(teams) = team_menu(ptr) {
+            let _ = AppendMenuW(menu, MF_POPUP, teams.0 as usize, w!("Working for"));
+        }
         let _ = AppendMenuW(menu, MF_STRING, IDM_SYNC_NOW, w!("Sync now"));
     }
     // Always show updates: clickable to re-check, or opens download when one exists.
@@ -639,7 +619,6 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
         IDM_SIGN_IN => sign_in(hwnd, worker_url),
         IDM_SETTINGS => crate::settings::open(hwnd.0 as isize, WM_SETTINGS_SAVED, WM_SIGN_IN),
         IDM_OPEN_TIMESHEET => open_timesheet(&(*ptr).core.config),
-        IDM_WORK_TEAM => (*ptr).pick_work_team(),
         IDM_SYNC_NOW => (*ptr).do_sync_manual(),
         IDM_DOWNLOAD_UPDATE => {
             let url = (*ptr).update_status.download_url().map(str::to_owned);
@@ -652,7 +631,7 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
         IDM_QUIT => {
             let _ = DestroyWindow(hwnd);
         }
-        _ => {}
+        chosen => (*ptr).pick_team(chosen),
     }
 }
 
@@ -706,6 +685,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let raw = wparam.0 as *mut RailAction;
             if !raw.is_null() {
                 match *Box::from_raw(raw) {
+                    RailAction::PickTeam => {
+                        if let Some(menu) = team_menu(ptr) {
+                            (*ptr).pick_team(track_menu(hwnd, menu));
+                        }
+                    }
                     RailAction::Menu => show_rail_menu(hwnd, ptr),
                     RailAction::TogglePause => {
                         let effects = (*ptr).core.toggle_pause();
@@ -722,8 +706,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             LRESULT(0)
         }
-        WM_SYNC_REQUEST => {
-            (*ptr).do_sync();
+        WM_TEAM_SWITCHED => {
+            if wparam.0 != 0 {
+                (*ptr).do_sync();
+            } else {
+                (*ptr).notify(
+                    "clocked",
+                    "Couldn't switch. Check your connection and try again.",
+                );
+            }
             LRESULT(0)
         }
         WM_SETTINGS_SAVED => {
@@ -815,6 +806,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     crate::flyout::hide();
                     let url = (*ptr).core.config.effective_worker_url().to_string();
                     sign_in(hwnd, url);
+                }
+                Some(FlyoutAction::PickTeam) => {
+                    if let Some(menu) = team_menu(ptr) {
+                        crate::ui::theme::apply_to_menus();
+                        let chosen = crate::flyout::drop_down(menu);
+                        let _ = DestroyMenu(menu);
+                        (*ptr).pick_team(chosen);
+                    }
                 }
                 Some(FlyoutAction::OpenMenu) => {
                     crate::flyout::hide();

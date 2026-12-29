@@ -38,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::account::AccountInfo;
 use crate::config::Config;
-use crate::edge::{RailPrefs, ShowName};
+use crate::edge::{RailPrefs, RingStyle, ShowName};
 use crate::settings_model::*;
 use crate::time_picker;
 use crate::ui::gdi::{
@@ -912,7 +912,7 @@ unsafe fn activate(hwnd: HWND, ctx: &Ctx, hit: Hit) {
         | Hit::KeepRunning
         | Hit::Projects
         | Hit::Rail
-        | Hit::RailRing
+        | Hit::RailRing(_)
         | Hit::RailName(_)
         | Hit::Theme(_) => {
             let mut switches = ctx.switches.get();
@@ -1347,10 +1347,10 @@ impl Layout {
     }
 
     /// Choices of which one is on.
-    fn choices(
+    fn choices<const N: usize>(
         &mut self,
         label: &'static str,
-        options: [(&'static str, i32); 3],
+        options: [(&'static str, i32); N],
         hit: fn(usize) -> Hit,
         top: i32,
     ) {
@@ -1418,7 +1418,8 @@ impl Layout {
         let [projects, rail, ring, name] = self.rows();
         self.switch(Hit::Projects, "Projects", "", projects);
         self.switch(Hit::Rail, "Side rail", "Ctrl+Alt+P", rail);
-        self.switch(Hit::RailRing, "Today's time on rail", "", ring);
+        let rings = [("Hour", 56), ("+ Seconds", 84), ("+ Goal", 66), ("Off", 46)];
+        self.choices("Ring on rail", rings, Hit::RailRing, ring);
         let names = [("Always", 74), ("On switch", 90), ("Never", 66)];
         self.choices("Project name", names, Hit::RailName, name);
     }
@@ -2067,7 +2068,10 @@ unsafe fn populate(hwnd: HWND, ctx: &Ctx) {
         keep_running: crate::keepalive::is_enabled(),
         projects,
         rail: !rail.hidden,
-        rail_ring: rail.ring,
+        rail_ring: RingStyle::ALL
+            .iter()
+            .position(|r| *r == rail.ring)
+            .unwrap_or(0),
         rail_name: ShowName::ALL
             .iter()
             .position(|n| *n == rail.name)
@@ -2145,7 +2149,7 @@ unsafe fn save_and_close(hwnd: HWND, ctx: &Ctx) {
 
     let rail = RailPrefs {
         hidden: !switches.rail,
-        ring: switches.rail_ring,
+        ring: RingStyle::ALL[switches.rail_ring],
         name: ShowName::ALL[switches.rail_name],
     };
     if let Err(e) = crate::db::open().and_then(|conn| rail.save(&conn)) {
@@ -2283,7 +2287,8 @@ mod tests {
         let tabs = Tab::ALL.map(|tab| Layout::compute(tab, 96));
         let mut hits = vec![IDLE, GOAL, Hit::Time(0), Hit::Time(1), Hit::SignIn];
         hits.extend([Hit::Autostart, Hit::KeepRunning, Hit::Projects]);
-        hits.extend([Hit::Rail, Hit::RailRing]);
+        hits.push(Hit::Rail);
+        hits.extend((0..RingStyle::ALL.len()).map(Hit::RailRing));
         hits.extend(CHILDREN.iter().map(|id| Hit::Child(*id)));
         hits.extend((0..DAYS.len()).map(Hit::Day));
         hits.extend((0..ShowName::ALL.len()).map(Hit::RailName));
@@ -2377,7 +2382,6 @@ mod tests {
             Hit::KeepRunning,
             Hit::Projects,
             Hit::Rail,
-            Hit::RailRing,
             Hit::Day(6),
         ] {
             let before = switches;

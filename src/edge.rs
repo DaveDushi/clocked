@@ -8,7 +8,7 @@ mod win;
 pub use win::*;
 
 use chrono::{DateTime, Utc};
-pub use prefs::{RailPrefs, ShowName};
+pub use prefs::{RailPrefs, RingStyle, ShowName};
 use rail::{Rail, RailHit};
 pub use rail::{RailAction, Start, Strip};
 use std::time::{Duration, Instant};
