@@ -140,12 +140,11 @@ define_class!(
         fn draw(&self, _: NSRect) {
             let bg = self.ivars();
             let p = bg.p;
-            fill(self.bounds(), 12., p.border);
-            fill(inset(self.bounds()), 11., p.window);
+            fill(self.bounds(), 0., p.window);
             unsafe {
                 bg.logo
                     .drawInRect_fromRect_operation_fraction_respectFlipped_hints(
-                        rect(20., 15., 24., 24.),
+                        rect(45., 15., 24., 24.),
                         NSRect::ZERO,
                         NSCompositingOperation::SourceOver,
                         1.,
@@ -311,7 +310,7 @@ impl Layout<'_> {
     fn content(&mut self) {
         let f = self.window.ivars();
         let p = self.page.ivars().p;
-        self.label(rect(52., 15., 200., 25.), "Settings", -18., p.text);
+        self.label(rect(77., 15., 200., 25.), "Settings", -18., p.text);
         let mut x = 10.;
         for (tab, title, width) in TABS {
             self.button(rect(x, 54., width as f64, 34.), Hit::Tab(tab), title);
@@ -431,23 +430,17 @@ impl Layout<'_> {
 impl Window {
     pub(super) fn layout_page(&self, focus: Option<Hit>) {
         let f = self.ivars();
-        let dark = match f.switches.get().theme {
-            1 => false,
-            2 => true,
-            _ => NSApplication::sharedApplication(self.mtm())
-                .effectiveAppearance()
-                .name()
-                .to_string()
-                .contains("Dark"),
-        };
-        let appearance = unsafe {
-            NSAppearance::appearanceNamed(if dark {
-                NSAppearanceNameDarkAqua
-            } else {
-                NSAppearanceNameAqua
-            })
+        let appearance = match f.switches.get().theme {
+            1 => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameAqua }),
+            2 => NSAppearance::appearanceNamed(unsafe { NSAppearanceNameDarkAqua }),
+            _ => None,
         };
         self.setAppearance(appearance.as_deref());
+        let dark = self
+            .effectiveAppearance()
+            .name()
+            .to_string()
+            .contains("Dark");
         let bg = Background {
             p: Palette::new(dark),
             tab: f.tab.get(),

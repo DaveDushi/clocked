@@ -241,13 +241,16 @@ define_class!(
     #[ivars = Form]
     struct Window;
     impl Window {
-        #[unsafe(method(canBecomeKeyWindow))]
-        fn key_window(&self) -> bool {
-            true
-        }
-        #[unsafe(method(canBecomeMainWindow))]
-        fn main_window(&self) -> bool {
-            true
+        #[unsafe(method(close))]
+        fn close_window(&self) {
+            unsafe {
+                let _: () = msg_send![super(self), close];
+            }
+            let app = NSApplication::sharedApplication(self.mtm());
+            if app.isActive() {
+                app.deactivate();
+            }
+            WINDOW.set(None);
         }
         #[unsafe(method(choose:))]
         fn choose(&self, sender: &Button) {
@@ -266,15 +269,6 @@ define_class!(
 );
 
 impl Window {
-    fn dismiss(&self) {
-        self.close();
-        let app = NSApplication::sharedApplication(self.mtm());
-        if app.isActive() {
-            app.deactivate();
-        }
-        WINDOW.set(None);
-    }
-
     fn key(&self, event: &NSEvent) -> bool {
         let flags = event.modifierFlags();
         let shift = flags.contains(NSEventModifierFlags::Shift);
@@ -287,7 +281,7 @@ impl Window {
                 .unwrap_or_default();
             let action = match chars.as_str() {
                 "w" => {
-                    self.dismiss();
+                    self.close();
                     return true;
                 }
                 "," => {
@@ -327,7 +321,7 @@ impl Window {
                 };
                 self.act(button.hit());
             }
-            53 => self.dismiss(),
+            53 => self.close(),
             36 | 76 => self.act(Hit::Save),
             48 if flags.contains(NSEventModifierFlags::Control) => {
                 self.act(Hit::Tab(f.tab.get().next(shift)))
@@ -365,9 +359,9 @@ impl Window {
         self.makeFirstResponder(None);
         f.error.set("");
         match hit {
-            Hit::Cancel => return self.dismiss(),
+            Hit::Cancel => return self.close(),
             Hit::Save => match with_state(|app| f.save(app)) {
-                Some(Ok(())) => return self.dismiss(),
+                Some(Ok(())) => return self.close(),
                 Some(Err(message)) => f.error.set(message),
                 None => f.error.set("Couldn’t save settings."),
             },
@@ -428,7 +422,9 @@ pub fn open() {
             msg_send![
                 super(this),
                 initWithContentRect: rect(0.,0.,420.,344.),
-                styleMask: NSWindowStyleMask::Borderless,
+                styleMask: NSWindowStyleMask::Titled
+                    | NSWindowStyleMask::Closable
+                    | NSWindowStyleMask::FullSizeContentView,
                 backing: NSBackingStoreType::Buffered,
                 defer: false
             ]
@@ -437,9 +433,16 @@ pub fn open() {
             w.setReleasedWhenClosed(false);
         }
         w.setTitle(&NSString::from_str("Settings"));
-        w.setOpaque(false);
-        w.setBackgroundColor(Some(&NSColor::clearColor()));
-        w.setHasShadow(true);
+        w.setTitleVisibility(NSWindowTitleVisibility::Hidden);
+        w.setTitlebarAppearsTransparent(true);
+        for kind in [
+            NSWindowButton::MiniaturizeButton,
+            NSWindowButton::ZoomButton,
+        ] {
+            if let Some(button) = w.standardWindowButton(kind) {
+                button.setHidden(true);
+            }
+        }
         w.setMovableByWindowBackground(true);
         w.center();
         w.layout_page(None);
