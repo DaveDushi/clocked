@@ -154,3 +154,146 @@ test("all hours retain personal labels across first enrollment until a shared re
   assert.deepEqual(all.projectSpans.map(s => [s.projectName,s.minutes]),[["Private",30],["Shared",30],["Shared",30]]);
   assert.equal(all.projects.reduce((n,p) => n+p.minutes,0),90);
 });
+
+// Each device reads its own clock; the server's is the fake one.
+function devices(t, skews) {
+  const f = fixture(t);
+  const start = Date.parse("2025-01-02T10:00:00Z");
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  f.sqlite.exec(`DELETE FROM sessions; DELETE FROM member; DELETE FROM work_change; INSERT INTO projects(id,owner_user_id,name,created_by,created_at) VALUES
+    ('A','u','A','u',1),('B','u','B','u',1),('C','u','C','u',1)`);
+  const last = {};
+  let n = 0;
+  return {
+    ...f, start,
+    go: seconds => t.mock.timers.setTime(start + seconds * 1000),
+    pick(device, projectId, { at: moment, stamped = true, afterId = last[device] } = {}) {
+      const id = `${device}${++n}`, atMs = moment ?? Date.now() + skews[device] * 1000;
+      last[device] = id;
+      return { id, scope: "", projectId, atMs, ...(stamped && { afterId }) };
+    },
+    async send(device, changes, stamped = true) {
+      const sent = stamped && { sentAtMs: Date.now() + skews[device] * 1000 };
+      const reply = await f.call("desktop/projects/switch", { changes: [changes].flat(), ...sent });
+      assert.deepEqual(reply.accepted, [changes].flat().map(c => c.id));
+      return reply.activeProjectId;
+    },
+    row: id => f.sqlite.prepare("SELECT at_ms,order_ms FROM project_change WHERE id=?").get(id),
+    async minutes(from, to) {
+      t.mock.timers.setTime(to + 7200e3);
+      f.sqlite.exec("DELETE FROM sessions");
+      f.sqlite.prepare("INSERT INTO sessions(id,user_id,start_utc,end_utc,timezone) VALUES('w','u',?,?,'UTC')")
+        .run(new Date(from).toISOString(), new Date(to).toISOString());
+      return Object.fromEntries((await f.sheet("")).projects.filter(p => p.minutes).map(p => [p.name, p.minutes]));
+    },
+  };
+}
+
+for (const skew of [-3600, -9, 0, 9, 3600]) test(`the later pick wins with a laptop clock ${skew} s off`, async t => {
+  const d = devices(t, { phone: 0, laptop: skew });
+  assert.equal(await d.send("phone", d.pick("phone", "A")), "A");
+  d.go(3);
+  assert.equal(await d.send("laptop", d.pick("laptop", "B")), "B");
+  d.go(4);
+  assert.equal(await d.send("phone", d.pick("phone", "C")), "C");
+  d.go(5);
+  assert.equal(await d.send("laptop", d.pick("laptop", null)), null);
+  d.go(6);
+  assert.equal(await d.send("laptop", d.pick("laptop", "A")), "A");
+  // An hour of error still moves the laptop's own minutes. A few seconds must not.
+  if (Math.abs(skew) < 60) assert.deepEqual(await d.minutes(d.start, d.start + 3600e3), { A: 60 });
+});
+
+for (const skew of [-3600, 3600]) test(`picks made offline with a clock ${skew} s off keep their real age and order`, async t => {
+  const d = devices(t, { phone: 0, laptop: skew });
+  const offline = [];
+  for (const [at, project] of [[0, "A"], [60, "B"], [120, "C"]]) {
+    d.go(at);
+    offline.push(d.pick("laptop", project));
+  }
+  d.go(300);
+  await d.send("phone", d.pick("phone", "A"));
+  d.go(7200);
+  assert.equal(await d.send("laptop", offline), "A");
+  assert.deepEqual(offline.map(c => (d.row(c.id).order_ms - d.start) / 1000), [0, 60, 120]);
+  assert.equal(await d.send("laptop", d.pick("laptop", "B")), "B");
+});
+
+test("a slow first upload does not beat the device's next pick", async t => {
+  const d = devices(t, { laptop: 0 });
+  const [first, second] = [d.pick("laptop", "A"), (d.go(1), d.pick("laptop", "B"))];
+  d.go(0);
+  const sentAtMs = Date.now();
+  d.go(8);
+  await d.call("desktop/projects/switch", { changes: [first], sentAtMs });
+  assert.equal(await d.send("laptop", second), "B");
+  assert.ok(d.row(second.id).order_ms > d.row(first.id).order_ms);
+});
+
+test("a repeated upload keeps the first arrival's place", async t => {
+  const d = devices(t, { phone: 0, laptop: -9 });
+  const pick = d.pick("laptop", "A");
+  await d.send("laptop", pick);
+  const saved = d.row(pick.id);
+  d.go(20);
+  await d.send("phone", d.pick("phone", "B"));
+  d.go(60);
+  assert.equal(await d.send("laptop", pick), "B");
+  assert.deepEqual(d.row(pick.id), saved);
+});
+
+test("a correction over another device's pick wins, and an older one stays in the past", async t => {
+  const d = devices(t, { phone: 0, laptop: -9 });
+  await d.send("phone", d.pick("phone", "A"));
+  d.go(600);
+  const b = d.pick("laptop", "B");
+  await d.send("laptop", b);
+  d.go(605);
+  // The laptop knows the phone's pick by a row of its own, which the server has never seen.
+  assert.equal(await d.send("laptop", d.pick("laptop", "B", { at: b.atMs - 5 * 60e3, afterId: "seen-here" })), "B");
+  assert.deepEqual(await d.minutes(d.start - 9000, d.start + 1200e3 - 9000), { A: 5, B: 15 });
+  d.go(610);
+  // Undo, at the moment of the switch it replaces.
+  assert.equal(await d.send("laptop", d.pick("laptop", "A", { at: b.atMs })), "A");
+});
+
+test("a laptop alone with a wrong clock keeps its minutes on its own clock", async t => {
+  const d = devices(t, { laptop: -3600 });
+  const clock = d.start - 3600e3;
+  await d.send("laptop", d.pick("laptop", "A"));
+  d.go(1200);
+  await d.send("laptop", d.pick("laptop", "B"));
+  assert.deepEqual(await d.minutes(clock, clock + 3600e3), { A: 20, B: 40 });
+});
+
+test("a new project starts with its device's pick", async t => {
+  const d = devices(t, { phone: 0, laptop: -9 });
+  await d.send("phone", d.pick("phone", "A"));
+  d.go(2);
+  const body = { scope: "", name: "New", atMs: Date.now() - 9000, sentAtMs: Date.now() - 9000, changeId: "made", afterId: null };
+  const { project, activeProjectId } = await d.call("desktop/projects", body);
+  assert.equal(activeProjectId, project.id);
+  for (const bad of [{ sentAtMs: "1" }, { sentAtMs: -1 }, { afterId: 5 }]) {
+    assert.equal((await d.call("desktop/projects", { ...body, name: "Other", changeId: "bad", ...bad })).status, 400);
+    assert.equal((await d.call("desktop/projects/switch", { projectId: "A", scope: "", ...bad })).status, 400);
+  }
+});
+
+test("apps that send no upload time, and rows from an older Worker, are ordered by their own time", async t => {
+  const d = devices(t, { phone: 0, laptop: -9 });
+  await d.send("phone", d.pick("phone", "A"));
+  d.go(3);
+  const slow = d.pick("laptop", "B", { stamped: false });
+  assert.equal(await d.send("laptop", slow, false), "A");
+  assert.deepEqual({ ...d.row(slow.id) }, { at_ms: slow.atMs, order_ms: slow.atMs });
+  d.sqlite.prepare("INSERT INTO project_change(id,user_id,at_ms,project_id,created_at) VALUES('older','u',?,'C',1)").run(d.start + 2000);
+  assert.equal((await d.call("api/projects")).scopes[0].activeProjectId, "C");
+  assert.equal(await d.send("laptop", d.pick("laptop", "B")), "B");
+});
+
+test("finding the current project reads one row from the index", t => {
+  const { sqlite } = fixture(t);
+  const plan = sqlite.prepare("EXPLAIN QUERY PLAN SELECT id FROM project_change c WHERE c.user_id=? AND c.organization_id IS ? ORDER BY coalesce(c.order_ms,c.at_ms) DESC,c.created_at DESC,c.id DESC LIMIT 1").all("u", null);
+  assert.match(plan[0].detail, /project_change_order/);
+  assert.equal(plan.length, 1);
+});

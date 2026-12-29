@@ -969,6 +969,17 @@ fn push(api: &Api, conn: &Connection) -> Result<usize, AnyError> {
     Ok(sent)
 }
 
+/// The switch recorded just before `c` in its scope.
+const AFTER_ID: &str = "(SELECT p.id FROM project_changes p
+      WHERE p.scope = c.scope AND (p.at_ms, p.rowid) < (c.at_ms, c.rowid)
+      ORDER BY p.at_ms DESC, p.rowid DESC LIMIT 1)";
+
+/// This computer's clock may be wrong. The Worker compares this with a switch's
+/// own time to learn its age, so read it for every attempt.
+fn sent_at_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
 /// Returns false when this Worker has no Projects.
 fn push_create(api: &Api, conn: &Connection, edit: &Edit) -> Result<bool, AnyError> {
     #[derive(Deserialize)]
@@ -976,12 +987,14 @@ fn push_create(api: &Api, conn: &Connection, edit: &Edit) -> Result<bool, AnyErr
         project: Project,
     }
     // The first switch to the new project travels with it.
-    let first: Option<(String, i64)> = conn
+    let first: Option<(String, i64, Option<String>)> = conn
         .query_row(
-            "SELECT id, at_ms FROM project_changes WHERE project_id = ?1 AND synced = 0
-              ORDER BY at_ms, rowid LIMIT 1",
+            &format!(
+                "SELECT id, at_ms, {AFTER_ID} FROM project_changes c
+                  WHERE project_id = ?1 AND synced = 0 ORDER BY at_ms, rowid LIMIT 1"
+            ),
             [&edit.project.id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
     let mut body = serde_json::json!({
@@ -990,14 +1003,16 @@ fn push_create(api: &Api, conn: &Connection, edit: &Edit) -> Result<bool, AnyErr
         "color": edit.project.color,
         "activate": first.is_some(),
     });
-    if let Some((id, at_ms)) = &first {
+    if let Some((id, at_ms, after_id)) = &first {
         body["changeId"] = id.as_str().into();
         body["atMs"] = (*at_ms).into();
+        body["afterId"] = after_id.as_deref().into();
+        body["sentAtMs"] = sent_at_ms().into();
     }
     match api.post::<Created>("", &body)? {
         Reply::Done(Created { project }) => {
             write(conn, |tx| {
-                if let Some((id, _)) = &first {
+                if let Some((id, ..)) = &first {
                     tx.execute("UPDATE project_changes SET synced = 1 WHERE id = ?1", [id])?;
                 }
                 adopt(tx, edit, project)
@@ -1084,22 +1099,24 @@ fn push_switches(api: &Api, conn: &Connection) -> Result<usize, AnyError> {
         scope: String,
         project_id: Option<String>,
         at_ms: i64,
+        after_id: Option<String>,
     }
     #[derive(Deserialize)]
     struct Accepted {
         accepted: Vec<String>,
     }
     let pending: Vec<Change> = conn
-        .prepare(
-            "SELECT id, scope, project_id, at_ms FROM project_changes
-              WHERE synced = 0 ORDER BY at_ms, rowid",
-        )?
+        .prepare(&format!(
+            "SELECT id, scope, project_id, at_ms, {AFTER_ID} FROM project_changes c
+              WHERE synced = 0 ORDER BY at_ms, rowid"
+        ))?
         .query_map([], |r| {
             Ok(Change {
                 id: r.get(0)?,
                 scope: r.get(1)?,
                 project_id: r.get(2)?,
                 at_ms: r.get(3)?,
+                after_id: r.get(4)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
@@ -1107,7 +1124,7 @@ fn push_switches(api: &Api, conn: &Connection) -> Result<usize, AnyError> {
     let mut sent = 0;
     let mut batches: Vec<&[Change]> = pending.chunks(SWITCHES_PER_REQUEST).rev().collect();
     while let Some(batch) = batches.pop() {
-        let body = serde_json::json!({ "changes": batch });
+        let body = serde_json::json!({ "changes": batch, "sentAtMs": sent_at_ms() });
         match api.post::<Accepted>("/switch", &body)? {
             Reply::Done(Accepted { accepted }) => {
                 if batch.iter().any(|change| !accepted.contains(&change.id)) {
@@ -1704,6 +1721,56 @@ mod tests {
     }
 
     #[test]
+    fn every_upload_says_when_it_was_sent_and_what_each_switch_followed() {
+        let conn = mem();
+        let list = listing(json!([project("a", "A"), project("b", "B")]), None);
+        cache(&conn, list.clone());
+        switch(&conn, Some("a"), at(0)).unwrap();
+        let first: String = conn
+            .query_row("SELECT id FROM project_changes WHERE synced = 0", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let b = switch(&conn, Some("b"), at(20)).unwrap().unwrap();
+        // Filed between the two, although it was recorded last.
+        set_since(&conn, &b, Some(10)).unwrap();
+        let bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = bodies.clone();
+        let started = Utc::now().timestamp_millis();
+        let (cfg, server) = worker(
+            2,
+            Box::new(move |_, body| {
+                let mut seen = seen.lock().unwrap();
+                seen.push(body);
+                // The first try fails after it was read.
+                (if seen.len() == 1 { 500 } else { 404 }, json!({}))
+            }),
+        );
+        for _ in 0..2 {
+            let api = Api {
+                client: &Client::new(),
+                cfg: &cfg,
+                base: format!("{}/desktop/projects", cfg.worker_url),
+            };
+            let _ = push_switches(&api, &conn);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        server.join().unwrap();
+        let bodies = bodies.lock().unwrap();
+        let sent = |i: usize| bodies[i]["sentAtMs"].as_i64().unwrap();
+        assert!(started <= sent(0) && sent(0) < sent(1));
+        assert_eq!(bodies[0]["changes"], bodies[1]["changes"]);
+        let changes = bodies[0]["changes"].as_array().unwrap();
+        assert_eq!(changes.len(), 3);
+        assert_eq!(changes[0]["id"], first.as_str());
+        assert_eq!(changes[0]["afterId"], Value::Null);
+        for pair in changes.windows(2) {
+            assert!(pair[0]["atMs"].as_i64() < pair[1]["atMs"].as_i64());
+            assert_eq!(pair[1]["afterId"], pair[0]["id"]);
+        }
+    }
+
+    #[test]
     fn corrections_on_either_side_of_a_repeat_restore_their_own_history() {
         let conn = mem();
         choose_new(&conn, "A", 0);
@@ -1813,6 +1880,8 @@ mod tests {
                     assert_eq!(body["activate"], true);
                     assert!(body["changeId"].is_string() && body["color"].is_string());
                     assert_eq!(body["atMs"], ms(if name == "Site" { 0 } else { 10 }));
+                    assert!(body["sentAtMs"].as_i64() > Some(ms(30)));
+                    assert_eq!(body["afterId"].is_null(), name == "Site");
                     let id = format!("srv-{}", name.to_lowercase());
                     (
                         200,

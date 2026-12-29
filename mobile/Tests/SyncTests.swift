@@ -225,7 +225,7 @@ enum SyncTests {
         let before = Int64(Date().timeIntervalSince1970 * 1000)
         for _ in 0..<2 { try await service.switchProject(id: "design", scope: scope) }
         let picks = await server.picks
-        precondition(picks.count == 2 && picks[0].0 != picks[1].0 && picks.allSatisfy { $0.1 >= before })
+        precondition(picks.count == 2 && picks[0].0 != picks[1].0 && picks.allSatisfy { $0.1 >= before && $0.2 >= $0.1 })
     }
 
     private static func secondPushWins() async throws {
@@ -276,7 +276,7 @@ enum SyncTests {
 private actor FakeServer {
     var sessions: [PhoneSession]
     var projects: ProjectSnapshot
-    var picks: [(String, Int64)] = []
+    var picks: [(String, Int64, Int64)] = []
     var failReads = false
     var failWrites = false
     var writeDelay: Duration = .zero
@@ -322,7 +322,7 @@ private actor FakeServer {
         case "/mobile/projects/switch":
             let id = body["projectId"] as! String
             let scope = body["scope"] as! String
-            picks.append((body["id"] as! String, body["atMs"] as? Int64 ?? 0))
+            picks.append((body["id"] as! String, body["atMs"] as? Int64 ?? 0, body["sentAtMs"] as? Int64 ?? 0))
             switches.append(scope + "/" + id)
             projects.apply(scope: scope, project: nil, activeId: id)
             let data = try JSONSerialization.data(withJSONObject: ["ok": true, "activeProjectId": id])
