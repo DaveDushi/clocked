@@ -10,6 +10,7 @@ mod drawing;
 mod hotkey;
 mod panel;
 mod runloop;
+mod settings;
 
 use crate::{
     db,
@@ -198,8 +199,10 @@ impl AppState {
             3 => prefs.ring = !prefs.ring,
             4..=6 => prefs.name = ShowName::ALL[(tag - 4) as usize],
             7..=9 => {
-                self.theme = ["mac", "light", "dark"][(tag - 7) as usize].into();
-                return db::meta_set(conn, META_THEME, &self.theme);
+                let theme = ["mac", "light", "dark"][(tag - 7) as usize];
+                db::meta_set(conn, META_THEME, theme)?;
+                self.theme = theme.into();
+                return Ok(());
             }
             _ => return Ok(()),
         }
@@ -318,8 +321,12 @@ impl AppState {
 
     /// Sign in through the browser; the run loop hands the outcome back.
     pub(crate) fn sign_in(&self) {
+        self.sign_in_at(self.core.config.effective_worker_url().to_string());
+    }
+
+    fn sign_in_at(&self, server: String) {
         crate::signin::start(
-            self.core.config.effective_worker_url().to_string(),
+            server,
             |url| {
                 let _ = std::process::Command::new("open").arg(url).spawn();
             },
@@ -327,9 +334,16 @@ impl AppState {
         );
     }
 
-    pub(crate) fn sign_in_finished(&mut self, result: Result<crate::signin::SignedIn, String>) {
+    pub(crate) fn sign_in_finished(
+        &mut self,
+        result: Result<crate::signin::SignedIn, String>,
+    ) -> bool {
         let effects = self.core.finish_sign_in(result);
+        let saved = effects
+            .iter()
+            .any(|effect| matches!(effect, crate::desktop::Effect::Sync));
         self.apply_effects(effects);
+        saved
     }
 
     pub(crate) fn set_sync_token(&mut self, token: String) {

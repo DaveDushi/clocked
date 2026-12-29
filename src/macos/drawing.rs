@@ -18,7 +18,7 @@ pub fn color(rgb: u32) -> Retained<NSColor> {
     NSColor::colorWithSRGBRed_green_blue_alpha(c(16), c(8), c(0), 1.)
 }
 
-fn text(label: &str, size: f64, ink: u32) -> Retained<NSAttributedString> {
+pub(super) fn text(label: &str, size: f64, ink: u32) -> Retained<NSAttributedString> {
     let font = NSFont::systemFontOfSize_weight(size.abs(), if size < 0. { 0.3 } else { 0. });
     unsafe {
         let attrs = NSDictionary::<NSString, AnyObject>::from_slices(

@@ -7,6 +7,10 @@
 //!
 //! Coordinates are physical pixels unless a name or comment says logical.
 
+#[cfg(test)]
+use crate::settings_model::format_hhmm;
+use crate::settings_model::step_to_multiple;
+
 use core::ffi::c_void;
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
@@ -146,20 +150,6 @@ pub fn just_dismissed(field: usize) -> bool {
 /// Read the LPARAM of a reply: minutes since midnight, or `None` for "Off".
 pub fn picked_time(lp: LPARAM) -> Option<u32> {
     u32::try_from(lp.0).ok().filter(|m| *m < DAY as u32)
-}
-
-/// Minutes since midnight as zero-padded 24-hour `HH:MM`.
-pub fn format_hhmm(minutes: u32) -> String {
-    format!("{:02}:{:02}", minutes / 60, minutes % 60)
-}
-
-/// The next multiple of `step` above `value`, or below it.
-pub fn step_to_multiple(value: i32, step: i32, up: bool) -> i32 {
-    if up {
-        (value.div_euclid(step) + 1) * step
-    } else {
-        (value - 1).div_euclid(step) * step
-    }
 }
 
 // ---------------------------------------------------------------------------

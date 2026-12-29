@@ -23,7 +23,7 @@ thread_local! {
     static STATE: RefCell<Option<AppState>> = const { RefCell::new(None) };
 }
 
-fn with_state<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
+pub(super) fn with_state<R>(f: impl FnOnce(&mut AppState) -> R) -> Option<R> {
     STATE.with(|s| s.borrow_mut().as_mut().map(f))
 }
 
@@ -65,9 +65,8 @@ pub(super) fn sign_in_done(result: SignInResult) {
 
 fn take_sign_in_result() {
     let result = SIGN_IN_RESULT.lock().ok().and_then(|mut slot| slot.take());
-    if let Some(result) = result {
-        with_state(|app| app.sign_in_finished(result));
-    }
+    let signed_in = result.and_then(|result| with_state(|app| app.sign_in_finished(result)));
+    super::settings::refresh_account(signed_in);
 }
 
 /// Run a sync on a worker thread; it clears the overlap guard when done.
@@ -224,7 +223,7 @@ fn start_at_login_state() -> bool {
 
 // ---- objc2 / AppKit implementation -----------------------------------------
 
-mod imp {
+pub(super) mod imp {
     use crate::edge::RailAction;
     use crate::icon::{render_icon_bgra, TrayState};
     use crate::macos::panel::Edge;
@@ -321,6 +320,10 @@ mod imp {
             #[unsafe(method(menuQuit:))]
             fn menu_quit(&self, _s: Option<&AnyObject>) {
                 super::menu_quit();
+            }
+            #[unsafe(method(menuSettings:))]
+            fn menu_settings(&self, _s: Option<&AnyObject>) {
+                crate::macos::settings::open();
             }
             #[unsafe(method(menuSignIn:))]
             fn menu_sign_in(&self, _s: Option<&AnyObject>) {
@@ -458,8 +461,7 @@ mod imp {
     }
 
     /// The Clocked icon at menu-bar size, sharp on both normal and Retina screens.
-    fn status_image(state: TrayState) -> Retained<NSImage> {
-        const POINTS: usize = 18;
+    pub(crate) fn clock_image<const POINTS: usize>(state: Option<TrayState>) -> Retained<NSImage> {
         let size = NSSize::new(POINTS as f64, POINTS as f64);
         let image = NSImage::initWithSize(NSImage::alloc(), size);
         for scale in [1, 2] {
@@ -486,7 +488,7 @@ mod imp {
                 continue;
             }
             let out = unsafe { std::slice::from_raw_parts_mut(data, side * side * 4) };
-            let bgra = render_icon_bgra(side, Some(state));
+            let bgra = render_icon_bgra(side, state);
             for (to, from) in out
                 .as_chunks_mut::<4>()
                 .0
@@ -521,7 +523,7 @@ mod imp {
                 return;
             };
             if changed {
-                button.setImage(Some(&status_image(state)));
+                button.setImage(Some(&clock_image::<18>(Some(state))));
             }
             let today =
                 crate::db::today_total_secs(&app.core.conn, chrono::Utc::now()).unwrap_or(0);
@@ -668,6 +670,8 @@ mod imp {
         add_item(&menu, mtm, controller, "Working for...", sel!(menuWork:));
         add_item(&menu, mtm, controller, "Sync now", sel!(menuSyncNow:));
         menu.addItem(&NSMenuItem::separatorItem(mtm));
+        add_item(&menu, mtm, controller, "Settings…", sel!(menuSettings:))
+            .setKeyEquivalent(&NSString::from_str(","));
         add_item(&menu, mtm, controller, "Sign in…", sel!(menuSignIn:));
         add_item(
             &menu,

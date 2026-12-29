@@ -39,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::account::AccountInfo;
 use crate::config::Config;
 use crate::edge::{RailPrefs, ShowName};
+use crate::settings_model::*;
 use crate::time_picker;
 use crate::ui::gdi::{
     contains, create_font, delete_fonts, inflate, line_height, scale, text_width, Canvas,
@@ -81,231 +82,6 @@ const REPEAT_EVERY_MS: u32 = 70;
 /// take over the wheel and change its value.
 const WHEEL_GUARD: Duration = Duration::from_millis(600);
 const SWITCH_TIME: Duration = Duration::from_millis(120);
-
-const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Tab {
-    #[default]
-    General,
-    Hours,
-    Projects,
-    Account,
-}
-
-impl Tab {
-    const ALL: [Self; 4] = [Self::General, Self::Hours, Self::Projects, Self::Account];
-
-    /// The tab before or after this one, going round.
-    fn next(self, backwards: bool) -> Self {
-        let step = if backwards { Self::ALL.len() - 1 } else { 1 };
-        Self::ALL[(self as usize + step) % Self::ALL.len()]
-    }
-}
-
-/// Something that reacts to the mouse or takes keyboard focus.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Hit {
-    Tab(Tab),
-    SignIn,
-    /// A native child control, by id.
-    Child(i32),
-    Stepper(Amount),
-    /// The − or + (true) button inside a stepper. Not a tab stop of its own.
-    Step(Amount, bool),
-    /// Personal work start (0) or end (1).
-    Time(usize),
-    Day(usize),
-    Autostart,
-    KeepRunning,
-    Projects,
-    Rail,
-    RailRing,
-    /// Index into [`ShowName::ALL`].
-    RailName(usize),
-    /// Index into [`Theme::ALL`].
-    Theme(usize),
-    Cancel,
-    Save,
-    Scrollbar,
-}
-
-/// A number set with a stepper.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Amount {
-    IdleTimeout,
-    DailyGoal,
-}
-
-const MAX_IDLE_MINUTES: u64 = 240;
-const MAX_GOAL_HOURS: f64 = 24.0;
-const MINUTES_PER_DAY: i32 = 24 * 60;
-/// What a personal work time starts from when it is turned back on.
-const DEFAULT_TIMES: [u32; 2] = [9 * 60, 17 * 60];
-const TIME_LABELS: [&str; 2] = ["Work start", "Work end"];
-
-/// The values that have no native control behind them.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct Schedule {
-    /// Kept in seconds so that a hand-written value survives an unrelated Save.
-    idle_secs: u64,
-    goal_hours: f64,
-    /// Personal work start and end in minutes since midnight; `None` is off.
-    times: [Option<u32>; 2],
-}
-
-impl Schedule {
-    fn from_config(c: &Config) -> Self {
-        // "nan" and "inf" are valid TOML, but `Config::to_toml` cannot write them back.
-        let goal_ok = c.target_hours.is_finite() && c.target_hours > 0.0;
-        Self {
-            idle_secs: c.idle_timeout_secs,
-            goal_hours: if goal_ok { c.target_hours } else { 0.0 },
-            times: [&c.work_start, &c.work_end].map(|time| parse_hhmm(time)),
-        }
-    }
-
-    /// `HH:MM` for the config file, or blank when off.
-    fn time_text(&self, i: usize) -> String {
-        self.times[i]
-            .map(time_picker::format_hhmm)
-            .unwrap_or_default()
-    }
-
-    /// The text shown in a schedule field, and whether the field is off.
-    fn label(&self, hit: Hit, twelve: bool) -> (String, bool) {
-        match hit {
-            Hit::Stepper(Amount::IdleTimeout) if self.idle_secs > 0 => {
-                (format!("{} min", self.idle_secs.div_ceil(60)), false)
-            }
-            Hit::Stepper(Amount::DailyGoal) if self.goal_hours > 0.0 => {
-                (format!("{} h", fmt_hours(self.goal_hours)), false)
-            }
-            Hit::Stepper(Amount::DailyGoal) => ("Hidden".to_string(), true),
-            Hit::Time(i) => match self.times[i] {
-                Some(time) => (crate::clock::format(time, twelve), false),
-                None => ("Off".to_string(), true),
-            },
-            _ => ("Off".to_string(), true),
-        }
-    }
-
-    /// Move a field one step up or down. Returns whether it changed.
-    fn step(&mut self, hit: Hit, up: bool) -> bool {
-        let before = *self;
-        match hit {
-            Hit::Stepper(Amount::IdleTimeout) => {
-                let minutes = self.idle_secs.div_ceil(60);
-                if up && minutes < MAX_IDLE_MINUTES {
-                    self.idle_secs = (minutes / 5 + 1) * 5 * 60;
-                } else if !up {
-                    let below = minutes.saturating_sub(1) / 5 * 5;
-                    self.idle_secs = below.min(MAX_IDLE_MINUTES) * 60;
-                }
-            }
-            Hit::Stepper(Amount::DailyGoal) => {
-                let halves = self.goal_hours * 2.0;
-                if up && self.goal_hours < MAX_GOAL_HOURS {
-                    self.goal_hours = (halves.floor() + 1.0) / 2.0;
-                } else if !up {
-                    let below = (halves.ceil() - 1.0) / 2.0;
-                    self.goal_hours = below.clamp(0.0, MAX_GOAL_HOURS);
-                }
-            }
-            Hit::Time(i) => {
-                let time = match self.times[i] {
-                    Some(time) => time_picker::step_to_multiple(time as i32, 15, up)
-                        .rem_euclid(MINUTES_PER_DAY) as u32,
-                    None => DEFAULT_TIMES[i],
-                };
-                self.times[i] = Some(time);
-            }
-            _ => {}
-        }
-        *self != before
-    }
-
-    fn turn_off(&mut self, hit: Hit) {
-        match hit {
-            Hit::Stepper(Amount::IdleTimeout) => self.idle_secs = 0,
-            Hit::Stepper(Amount::DailyGoal) => self.goal_hours = 0.0,
-            Hit::Time(i) => self.times[i] = None,
-            _ => {}
-        }
-    }
-}
-
-/// The on/off choices, which have no native control behind them.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Switches {
-    days: [bool; 7],
-    autostart: bool,
-    keep_running: bool,
-    projects: bool,
-    rail: bool,
-    rail_ring: bool,
-    /// Index into [`ShowName::ALL`]; one is always chosen.
-    rail_name: usize,
-    /// Index into [`Theme::ALL`]; one is always chosen.
-    theme: usize,
-}
-
-impl Switches {
-    fn slot(&mut self, hit: Hit) -> Option<&mut bool> {
-        match hit {
-            Hit::Day(i) => self.days.get_mut(i),
-            Hit::Autostart => Some(&mut self.autostart),
-            Hit::KeepRunning => Some(&mut self.keep_running),
-            Hit::Projects => Some(&mut self.projects),
-            Hit::Rail => Some(&mut self.rail),
-            Hit::RailRing => Some(&mut self.rail_ring),
-            _ => None,
-        }
-    }
-
-    /// Whether `hit` is on; `None` when it is not a switch.
-    fn get(mut self, hit: Hit) -> Option<bool> {
-        match hit {
-            Hit::RailName(i) => Some(self.rail_name == i),
-            Hit::Theme(i) => Some(self.theme == i),
-            _ => self.slot(hit).copied(),
-        }
-    }
-
-    /// Flip or choose `hit`. Returns false when it is not a switch.
-    fn toggle(&mut self, hit: Hit) -> bool {
-        match hit {
-            Hit::RailName(i) => {
-                self.rail_name = i;
-                return true;
-            }
-            Hit::Theme(i) => {
-                self.theme = i;
-                return true;
-            }
-            _ => {}
-        }
-        match self.slot(hit) {
-            Some(on) => {
-                *on = !*on;
-                true
-            }
-            None => false,
-        }
-    }
-
-    fn work_days(&self) -> Vec<String> {
-        DAYS.iter()
-            .zip(self.days)
-            .filter(|(_, on)| *on)
-            .map(|(day, _)| day.to_string())
-            .collect()
-    }
-}
 
 #[derive(Default)]
 struct Account {
@@ -1325,53 +1101,6 @@ unsafe fn focus_next(hwnd: HWND, ctx: &Ctx, backwards: bool) {
 // Theme
 // ---------------------------------------------------------------------------
 
-struct Palette {
-    window: u32,
-    card: u32,
-    border: u32,
-    input: u32,
-    input_border: u32,
-    text: u32,
-    text_dim: u32,
-    button: u32,
-    /// Track of a switch that is off.
-    switch_off: u32,
-    /// Background and text of the green "Connected" pill.
-    connected: (u32, u32),
-}
-
-impl Palette {
-    fn new(dark: bool) -> Self {
-        if dark {
-            Self {
-                window: 0x16181F,
-                card: 0x1E2028,
-                border: 0x2E313D,
-                input: 0x14161D,
-                input_border: 0x383C4B,
-                text: 0xF3F4F6,
-                text_dim: 0x9BA1B0,
-                button: 0x2A2D38,
-                switch_off: 0x4A4F60,
-                connected: (0x1B3527, 0x4ADE80),
-            }
-        } else {
-            Self {
-                window: 0xF5F3EE,
-                card: 0xFCFBF9,
-                border: 0xE4E2DC,
-                input: 0xFFFFFF,
-                input_border: 0xD8D5CD,
-                text: 0x18181B,
-                text_dim: 0x646873,
-                button: 0xEFECE6,
-                switch_off: 0xBDB9AE,
-                connected: (0xE6F7EC, 0x15803D),
-            }
-        }
-    }
-}
-
 /// A brush that is freed on drop.
 struct Brush(HBRUSH);
 
@@ -1552,12 +1281,7 @@ impl Layout {
         };
         l.content = scale(CONTENT_H, dpi);
         let mut left = PAD - 10;
-        for (tab, label, width) in [
-            (Tab::General, "General", 72),
-            (Tab::Hours, "Hours", 64),
-            (Tab::Projects, "Projects", 76),
-            (Tab::Account, "Account", 76),
-        ] {
+        for (tab, label, width) in TABS {
             let rect = l.rect(left, TITLE_H, width, TAB_H);
             l.item(Zone::Header, Hit::Tab(tab), Kind::Tab, label, rect);
             left += width;
@@ -2278,23 +2002,6 @@ fn paint_switch(
 // Loading and saving
 // ---------------------------------------------------------------------------
 
-/// Parse a 24-hour `H:MM` or `HH:MM` time into minutes since midnight.
-fn parse_hhmm(s: &str) -> Option<u32> {
-    let (h, m) = s.trim().split_once(':')?;
-    let (h, m) = (h.trim(), m.trim());
-    let digits = |v: &str| v.bytes().all(|b| b.is_ascii_digit());
-    if !(1..=2).contains(&h.len()) || m.len() != 2 || !digits(h) || !digits(m) {
-        return None;
-    }
-    let (h, m): (u32, u32) = (h.parse().ok()?, m.parse().ok()?);
-    (h < 24 && m < 60).then_some(h * 60 + m)
-}
-
-/// Hours with at most two decimals, and none when whole.
-fn fmt_hours(h: f64) -> String {
-    ((h * 100.0).round() / 100.0).to_string()
-}
-
 fn known_account(c: &Config) -> Option<AccountInfo> {
     crate::account::cached_for_config(c).filter(|info| !info.is_empty())
 }
@@ -2354,7 +2061,7 @@ unsafe fn populate(hwnd: HWND, ctx: &Ctx) {
     let theme = crate::db::open().and_then(|conn| Theme::load(&conn));
     let theme = theme.unwrap_or_default();
     ctx.switches.set(Switches {
-        days: DAYS.map(|day| c.work_days.iter().any(|w| w.eq_ignore_ascii_case(day))),
+        days: selected_days(&c),
         // The actual HKCU\...\Run registry entry and scheduled task, not config.
         autostart: crate::autostart::is_enabled(),
         keep_running: crate::keepalive::is_enabled(),
@@ -2488,133 +2195,6 @@ mod tests {
 
     const IDLE: Hit = Hit::Stepper(Amount::IdleTimeout);
     const GOAL: Hit = Hit::Stepper(Amount::DailyGoal);
-
-    #[test]
-    fn parses_times() {
-        for (text, minutes) in [
-            ("9:00", 540),
-            ("09:00", 540),
-            (" 17 : 30 ", 1050),
-            ("0:00", 0),
-            ("23:59", 1439),
-        ] {
-            assert_eq!(parse_hhmm(text), Some(minutes), "{text}");
-        }
-        for text in [
-            "", "9", "0900", "24:00", "12:60", "9:5", "123:00", ":30", "9:", "+9:00", "9am:00",
-            "09:00:00", "-1:00", "٩:00",
-        ] {
-            assert_eq!(parse_hhmm(text), None, "{text}");
-        }
-    }
-
-    #[test]
-    fn schedule_round_trips_the_config() {
-        let schedule = |config: Config| Schedule::from_config(&config);
-        let saved = schedule(Config {
-            idle_timeout_secs: 90,
-            target_hours: 7.25,
-            work_start: "8:30".into(),
-            work_end: "soon".into(),
-            ..Default::default()
-        });
-        assert_eq!(saved.idle_secs, 90);
-        assert_eq!(saved.goal_hours, 7.25);
-        assert_eq!(saved.time_text(0), "08:30");
-        assert_eq!(saved.time_text(1), "");
-        for hours in [f64::NAN, f64::INFINITY, -2.0] {
-            let c = Config {
-                target_hours: hours,
-                ..Default::default()
-            };
-            assert_eq!(schedule(c).goal_hours, 0.0);
-        }
-    }
-
-    #[test]
-    fn schedule_values_are_labelled() {
-        let mut schedule = Schedule {
-            idle_secs: 15 * 60,
-            goal_hours: 7.5,
-            times: [Some(600), None],
-        };
-        let text = |schedule: &Schedule, hit| schedule.label(hit, false).0;
-        assert_eq!(text(&schedule, IDLE), "15 min");
-        assert_eq!(text(&schedule, GOAL), "7.5 h");
-        assert_eq!(schedule.label(Hit::Time(0), false), ("10:00".into(), false));
-        let morning = schedule.label(Hit::Time(0), true);
-        assert_eq!(morning, ("10:00 AM".into(), false));
-        assert_eq!(schedule.label(Hit::Time(1), false), ("Off".into(), true));
-
-        schedule.goal_hours = 8.0;
-        assert_eq!(text(&schedule, GOAL), "8 h");
-        schedule.goal_hours = 22.0 / 3.0;
-        assert_eq!(text(&schedule, GOAL), "7.33 h");
-        // Under a minute is still on.
-        schedule.idle_secs = 30;
-        assert_eq!(text(&schedule, IDLE), "1 min");
-
-        for hit in [IDLE, GOAL, Hit::Time(0)] {
-            schedule.turn_off(hit);
-        }
-        assert_eq!(schedule, Schedule::default());
-        assert_eq!(schedule.label(IDLE, false), ("Off".into(), true));
-        assert_eq!(schedule.label(GOAL, false), ("Hidden".into(), true));
-    }
-
-    #[test]
-    fn idle_timeout_steps_by_five_minutes() {
-        let step = |minutes: u64, up| {
-            let mut schedule = Schedule {
-                idle_secs: minutes * 60,
-                ..Default::default()
-            };
-            let changed = schedule.step(IDLE, up);
-            assert_eq!(changed, schedule.idle_secs != minutes * 60);
-            schedule.idle_secs / 60
-        };
-        assert_eq!((step(15, true), step(15, false)), (20, 10));
-        assert_eq!((step(12, true), step(12, false)), (15, 10));
-        assert_eq!((step(0, true), step(0, false)), (5, 0));
-        assert_eq!((step(240, true), step(240, false)), (240, 235));
-        // A larger value from the config file only comes down.
-        assert_eq!((step(600, true), step(600, false)), (600, 240));
-    }
-
-    #[test]
-    fn daily_goal_steps_by_half_an_hour() {
-        let step = |hours, up| {
-            let mut schedule = Schedule {
-                goal_hours: hours,
-                ..Default::default()
-            };
-            schedule.step(GOAL, up);
-            schedule.goal_hours
-        };
-        assert_eq!((step(8.0, true), step(8.0, false)), (8.5, 7.5));
-        assert_eq!((step(7.25, true), step(7.25, false)), (7.5, 7.0));
-        assert_eq!((step(0.0, true), step(0.0, false)), (0.5, 0.0));
-        assert_eq!((step(24.0, true), step(24.0, false)), (24.0, 23.5));
-        assert_eq!((step(30.0, true), step(30.0, false)), (30.0, 24.0));
-    }
-
-    #[test]
-    fn times_step_by_a_quarter_hour_round_the_clock() {
-        let step = |time, up| {
-            let mut schedule = Schedule {
-                times: [None, time],
-                ..Default::default()
-            };
-            assert!(schedule.step(Hit::Time(1), up));
-            assert_eq!(schedule.times[0], None);
-            schedule.time_text(1)
-        };
-        assert_eq!(step(Some(1080), true), "18:15");
-        assert_eq!(step(Some(1087), false), "18:00");
-        assert_eq!(step(Some(23 * 60 + 50), true), "00:00");
-        assert_eq!(step(Some(0), false), "23:45");
-        assert_eq!(step(None, true), "17:00");
-    }
 
     #[test]
     fn stepper_buttons_are_hit_inside_the_field() {

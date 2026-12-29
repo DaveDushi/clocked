@@ -39,6 +39,8 @@ mod edge;
 mod icon;
 #[cfg(any(windows, target_os = "macos"))]
 mod palette;
+#[cfg(any(windows, target_os = "macos"))]
+mod settings_model;
 
 // Windows UI layer.
 #[cfg(windows)]
