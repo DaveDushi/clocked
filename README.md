@@ -173,7 +173,10 @@ Local-only mode works with no config — it just won't sync or email.
 
 While signed in, Clocked listens for changes to projects and tracking settings.
 It checks projects every 15 minutes while connected and every minute if the live
-connection is unavailable. Picking the highlighted project confirms it as your
+connection is unavailable. The live socket connects directly. On networks that
+require a system proxy, Clocked uses the one-minute HTTP check.
+
+Picking the highlighted project confirms it as your
 latest choice, even if another device switched projects while you were offline.
 
 ### Enable syncing

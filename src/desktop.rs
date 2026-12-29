@@ -758,6 +758,8 @@ impl DesktopState {
             crate::logln!("sign-in save error: {e}");
             return vec![Effect::Notify(format!("Could not save your sign-in: {e}"))];
         }
+        crate::server_time::observe(&config, signed_in.server_offset);
+        crate::server_time::offset(&self.conn, &config);
         crate::account::save(
             &self.conn,
             &config,

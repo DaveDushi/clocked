@@ -26,6 +26,7 @@ static ATTEMPT: AtomicU64 = AtomicU64::new(0);
 pub struct SignedIn {
     pub worker_url: String,
     pub token: String,
+    pub server_offset: Option<i64>,
     pub name: String,
     pub email: String,
 }
@@ -194,6 +195,7 @@ fn exchange(endpoint: &str, code: &str, verifier: &str) -> Result<SignedIn, Stri
         .strip_suffix("/desktop/exchange")
         .unwrap_or(endpoint)
         .to_string();
+    let server_offset = crate::server_time::measure(response.headers());
     let reply: Reply = response.json().map_err(offline)?;
     if reply.token.trim().is_empty() {
         return Err("Clocked did not return a sign-in. Please try again.".into());
@@ -201,6 +203,7 @@ fn exchange(endpoint: &str, code: &str, verifier: &str) -> Result<SignedIn, Stri
     Ok(SignedIn {
         worker_url,
         token: reply.token,
+        server_offset,
         name: reply.name,
         email: reply.email,
     })

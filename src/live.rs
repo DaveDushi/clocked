@@ -34,6 +34,7 @@ const TIMING: Timing = Timing {
 enum Event {
     Wake,
     Success,
+    Unauthorized,
     Stop,
 }
 
@@ -42,7 +43,7 @@ struct State {
     socket: Mutex<Option<TcpStream>>,
     stopped: AtomicBool,
     connected: AtomicBool,
-    http_ok: AtomicBool,
+    unauthorized: AtomicBool,
 }
 
 struct Listener {
@@ -60,12 +61,27 @@ impl Listener {
     }
 
     fn allows(&self, key: &str) -> bool {
-        self.key == key && !self.state.stopped.load(Ordering::Acquire)
+        self.key == key
+    }
+
+    fn http_result(&self, status: reqwest::StatusCode, was_down: bool, from_open: bool) {
+        if status == reqwest::StatusCode::UNAUTHORIZED {
+            self.signal(Event::Unauthorized);
+        } else if status.is_success()
+            && was_down
+            && !from_open
+            && !self.state.connected.load(Ordering::Acquire)
+        {
+            self.signal(Event::Success);
+        }
     }
 
     fn signal(&self, event: Event) {
         if matches!(event, Event::Stop) {
             self.state.stopped.store(true, Ordering::Release);
+        }
+        if matches!(event, Event::Unauthorized) {
+            self.state.unauthorized.store(true, Ordering::Release);
         }
         let interrupt = !matches!(event, Event::Success);
         let _ = self.events.send(event);
@@ -75,6 +91,19 @@ impl Listener {
             }
         }
     }
+}
+
+static OPEN_REFRESH: AtomicBool = AtomicBool::new(false);
+thread_local! {
+    static FROM_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn take_open_refresh() -> bool {
+    OPEN_REFRESH.swap(false, Ordering::AcqRel)
+}
+
+pub fn mark_open_refresh(from_open: bool) {
+    FROM_OPEN.set(from_open);
 }
 
 static DESKTOP: Mutex<Option<(Notify, Listener)>> = Mutex::new(None);
@@ -131,18 +160,12 @@ pub fn send(cfg: &Config, request: RequestBuilder) -> Result<Response, Box<dyn s
         Some(remaining) => request.timeout(remaining),
         None => request,
     };
+    let was_down = !connected();
     let response = request.bearer_auth(&cfg.bearer_token).send()?;
+    crate::server_time::observe(cfg, crate::server_time::measure(response.headers()));
     if let Some((_, listener)) = DESKTOP.lock().unwrap().as_ref() {
         if listener.key == key {
-            if response.status() == 401 {
-                listener.signal(Event::Stop);
-            } else if response.status().is_success() {
-                if listener.state.connected.load(Ordering::Acquire) {
-                    listener.state.http_ok.store(true, Ordering::Release);
-                } else {
-                    listener.signal(Event::Success);
-                }
-            }
+            listener.http_result(response.status(), was_down, FROM_OPEN.get());
         }
     }
     Ok(response)
@@ -211,12 +234,9 @@ fn run(cfg: &Config, state: &State, rx: mpsc::Receiver<Event>, timing: Timing, n
         state.connected.store(false, Ordering::Release);
         state.socket.lock().unwrap().take();
         if status == Some(401) {
-            state.stopped.store(true, Ordering::Release);
-            return;
+            state.unauthorized.store(true, Ordering::Release);
         }
-        if state.http_ok.swap(false, Ordering::AcqRel)
-            || opened.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(60))
-        {
+        if opened.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(60)) {
             backoff = None;
         }
         let hourly = matches!(status, Some(403 | 404 | 426));
@@ -230,19 +250,63 @@ fn run(cfg: &Config, state: &State, rx: mpsc::Receiver<Event>, timing: Timing, n
         };
         let until = Instant::now() + delay;
         loop {
-            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            let paused = state.unauthorized.load(Ordering::Acquire);
+            let event = if paused {
+                rx.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+            } else {
+                rx.recv_timeout(until.saturating_duration_since(Instant::now()))
+            };
+            match event {
                 Err(mpsc::RecvTimeoutError::Timeout) => break,
                 Err(_) | Ok(Event::Stop) => return,
-                Ok(Event::Wake) if !hourly => break,
+                Ok(Event::Wake) if !paused && !hourly => break,
                 Ok(Event::Success) => {
                     backoff = None;
-                    if status == Some(403) {
+                    if state.unauthorized.swap(false, Ordering::AcqRel) || status == Some(403) {
                         break;
                     }
                 }
-                Ok(Event::Wake) => (),
+                Ok(Event::Wake | Event::Unauthorized) => (),
             }
         }
+    }
+}
+
+// Windows reports TimedOut where Unix reports WouldBlock. Keep the TLS
+// handshake alive across both kinds of short read timeout.
+struct Upgrade<'a> {
+    tcp: &'a TcpStream,
+    deadline: Instant,
+    state: &'a State,
+}
+
+impl std::io::Read for Upgrade<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if !self.state.connected.load(Ordering::Acquire)
+                && (Instant::now() >= self.deadline || self.state.stopped.load(Ordering::Acquire))
+            {
+                return Err(ErrorKind::TimedOut.into());
+            }
+            match self.tcp.read(buf) {
+                Err(e)
+                    if !self.state.connected.load(Ordering::Acquire)
+                        && matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) =>
+                {
+                    continue
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+impl std::io::Write for Upgrade<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.tcp.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
     }
 }
 
@@ -281,7 +345,7 @@ fn connect(
             if state.stopped.load(Ordering::Acquire) {
                 return None;
             }
-            TcpStream::connect_timeout(&addr, timing.io).ok()
+            TcpStream::connect_timeout(&addr, Duration::from_secs(5)).ok()
         })
         .ok_or("server unreachable")?;
     tcp.set_write_timeout(Some(timing.io))?;
@@ -294,23 +358,42 @@ fn connect(
         .max_message_size(Some(65536))
         .max_frame_size(Some(65536));
     // On Windows a cloned handle does not share changes to the read timeout.
-    let (mut socket, _) =
-        match tungstenite::client_tls_with_config(request, &tcp, Some(config), None) {
-            Ok(pair) => pair,
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let stream = Upgrade {
+        tcp: &tcp,
+        deadline,
+        state,
+    };
+    let mut handshake = tungstenite::client_tls_with_config(request, stream, Some(config), None);
+    let (mut socket, response) = loop {
+        match handshake {
+            Ok(pair) => break pair,
+            Err(HandshakeError::Interrupted(mid))
+                if Instant::now() < deadline && !state.stopped.load(Ordering::Acquire) =>
+            {
+                handshake = mid.handshake();
+            }
             Err(HandshakeError::Failure(Error::Http(response))) => {
                 return Ok(Some(response.status().as_u16()))
             }
             Err(_) => return Ok(None),
-        };
+        }
+    };
+    crate::server_time::observe(cfg, crate::server_time::measure(response.headers()));
     *opened = Some(Instant::now());
     state.connected.store(true, Ordering::Release);
     let mut pending = Hint::ALL;
+    let mut initial = true;
     let mut due = Instant::now() + timing.burst;
     let mut ping = Instant::now() + timing.ping;
     let mut waiting = false;
     while !state.stopped.load(Ordering::Acquire) {
         let now = Instant::now();
         if pending != Hint::default() && now >= due {
+            if initial {
+                OPEN_REFRESH.store(true, Ordering::Release);
+                initial = false;
+            }
             notify(std::mem::take(&mut pending));
         }
         if now >= ping {
@@ -356,6 +439,9 @@ fn connect(
         pending.policy |= hint.policy;
     }
     if pending != Hint::default() && !state.stopped.load(Ordering::Acquire) {
+        if initial {
+            OPEN_REFRESH.store(true, Ordering::Release);
+        }
         notify(pending);
     }
     Ok(None)
@@ -537,7 +623,7 @@ mod tests {
         server.refuse_with(401, "replacement");
         assert!(server.accept(FAST.burst * 3).is_none());
         server.listener.configure(&cfg, FAST, notify.clone());
-        assert!(!server
+        assert!(server
             .listener
             .allows(&crate::working_hours::account_key(&cfg)));
         let next = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -567,12 +653,54 @@ mod tests {
     }
 
     #[test]
-    fn revoked_token_never_reconnects() {
+    fn unauthorized_pauses_only_the_socket_until_http_recovers() {
         let server = Server::new(FAST);
         server.refuse(401);
-        server.listener.signal(Event::Success);
         assert!(server.accept(FAST.hourly + FAST.burst).is_none());
-        assert!(server.listener.state.stopped.load(Ordering::Acquire));
+        assert!(server.listener.allows(&server.listener.key));
+        server.listener.signal(Event::Wake);
+        assert!(server.accept(FAST.burst * 2).is_none());
+        server.listener.signal(Event::Success);
+        let mut peer = server.open();
+        server
+            .listener
+            .http_result(reqwest::StatusCode::UNAUTHORIZED, false, false);
+        assert!(peer.read().is_err());
+        assert!(server.accept(FAST.burst * 3).is_none());
+        server.listener.signal(Event::Success);
+        let _peer = server.open();
+    }
+
+    #[test]
+    fn only_an_independent_http_success_while_down_resets_backoff() {
+        let (events, rx) = mpsc::channel();
+        let listener = Listener {
+            key: "test".into(),
+            state: Arc::default(),
+            events,
+        };
+        let ok = reqwest::StatusCode::OK;
+        listener.state.connected.store(true, Ordering::Release);
+        listener.http_result(ok, true, false);
+        listener.state.connected.store(false, Ordering::Release);
+        listener.http_result(ok, false, false);
+        listener.http_result(ok, true, true);
+        assert!(rx.try_recv().is_err());
+        listener.http_result(ok, true, false);
+        assert!(matches!(rx.try_recv(), Ok(Event::Success)));
+    }
+
+    #[test]
+    fn slow_upgrade_survives_multiple_read_timeouts() {
+        let server = Server::new(Timing {
+            io: Duration::from_millis(40),
+            ..FAST
+        });
+        let stream = server.accept(WAIT).unwrap();
+        thread::sleep(Duration::from_millis(180));
+        let _peer = tungstenite::accept(stream).unwrap();
+        assert_eq!(server.hints.recv_timeout(WAIT).unwrap(), Hint::ALL);
+        assert!(server.accept(FAST.burst * 2).is_none());
     }
 
     #[test]

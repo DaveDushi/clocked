@@ -118,7 +118,9 @@ fn truncate(s: &str, max: usize) -> String {
 pub fn spawn(config: Config, manual: bool, done: impl FnOnce(SyncResult) + Send + 'static) {
     // Take the flags before spawning. Later hints belong to the queued run.
     let refresh = Refresh::take(manual);
+    let from_open = crate::live::take_open_refresh();
     std::thread::spawn(move || {
+        crate::live::mark_open_refresh(from_open);
         let result = std::panic::catch_unwind(|| match run(&config, DEFAULT_TIMEOUT, refresh) {
             Ok(n) => {
                 if n > 0 {
@@ -221,7 +223,6 @@ const POLICY_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 struct SyncState {
-    client: Option<reqwest::blocking::Client>,
     project_refresh: Option<(String, Instant)>,
     policy_refresh: Option<(String, Instant)>,
 }
@@ -246,7 +247,6 @@ impl SyncState {
 }
 
 static SYNC_LOCK: std::sync::Mutex<SyncState> = std::sync::Mutex::new(SyncState {
-    client: None,
     project_refresh: None,
     policy_refresh: None,
 });
@@ -305,6 +305,12 @@ pub fn before_suspend(cfg: &Config) -> Result<usize, Box<dyn std::error::Error>>
     )
 }
 
+fn sync_client(timeout: Duration) -> reqwest::Result<reqwest::blocking::Client> {
+    reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .build()
+}
+
 fn run(
     cfg: &Config,
     timeout: Duration,
@@ -315,20 +321,7 @@ fn run(
         .map_err(|_| "sync already in progress")?;
     let path = crate::paths::db_file().ok_or("no data dir")?;
     let conn = rusqlite::Connection::open(path)?;
-    let client = if timeout == DEFAULT_TIMEOUT {
-        if state.client.is_none() {
-            state.client = Some(
-                reqwest::blocking::Client::builder()
-                    .timeout(timeout)
-                    .build()?,
-            );
-        }
-        state.client.as_ref().unwrap().clone()
-    } else {
-        reqwest::blocking::Client::builder()
-            .timeout(timeout)
-            .build()?
-    };
+    let client = sync_client(timeout)?;
     if !crate::owner::is_settled(&conn, cfg)? {
         // This sync may have been started just before another account signed in.
         let key = crate::working_hours::account_key;
@@ -373,6 +366,7 @@ fn run(
     } else {
         (Ok(0), Ok(0))
     };
+    crate::server_time::offset(&conn, cfg);
     let mut total = 0usize;
     total += sessions?;
     total += policy?;
@@ -432,6 +426,32 @@ mod session_tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
+
+    #[test]
+    fn separate_syncs_open_fresh_connections() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let mut connections = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0; 1024];
+                assert!(stream.read(&mut buf).unwrap() > 0);
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                connections.push(stream);
+            }
+        });
+        for _ in 0..2 {
+            sync_client(Duration::from_secs(3))
+                .unwrap()
+                .get(&url)
+                .send()
+                .unwrap();
+        }
+        server.join().unwrap();
+    }
 
     #[test]
     fn polling_follows_the_connection_and_account() {
