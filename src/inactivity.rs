@@ -45,10 +45,8 @@ pub fn pull(
         return Ok(0);
     }
     let endpoint = cfg.effective_worker_url().trim_end_matches('/');
-    let response = client
-        .get(format!("{endpoint}/desktop/inactivity"))
-        .bearer_auth(&cfg.bearer_token)
-        .send()?;
+    let request = client.get(format!("{endpoint}/desktop/inactivity"));
+    let response = crate::live::send(cfg, request)?;
     match response.status().as_u16() {
         404 => return Ok(0),
         401 | 403 => {

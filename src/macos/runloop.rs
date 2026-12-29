@@ -1,19 +1,12 @@
 //! AppKit run loop for macOS: status-bar item, sleep/wake + lock/unlock
 //! observers, and the heartbeat/sync/update timers, all driving the shared
 //! [`super::AppState`] (whose clock decisions come from [`crate::engine`]).
-//!
-//! Threading model — the tricky part — is kept simple by touching AppKit only on
-//! the main thread. The single `AppState` lives in a main-thread-local cell; the
-//! only background work is sync, guarded by a `Send` `AtomicBool` the worker
-//! clears itself. Only the latest status message waits for the main thread.
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
 
 use super::AppState;
-use crate::config::Config;
 use crate::events::{self, Action};
 
 // All AppKit callbacks (timers, observers, menu actions, prompts) fire on the
@@ -63,49 +56,25 @@ fn take_sign_in_result() {
     super::settings::refresh_account(signed_in);
 }
 
-/// Run a sync on a worker thread; it clears the overlap guard when done.
-/// When `manual` is true (tray **Sync now**), surface a notification even if
-/// nothing was pending — otherwise the menu item looks like a no-op.
-pub(super) fn spawn_sync(config: Config, flag: Arc<AtomicBool>, manual: bool) {
-    // Clears the overlap guard on drop — including if `run_blocking` panics — so a
-    // single panic in the sync path can't strand the guard and silently disable
-    // every future background sync until the app restarts.
-    struct ClearOnDrop(Arc<AtomicBool>);
-    impl Drop for ClearOnDrop {
-        fn drop(&mut self) {
-            self.0.store(false, Ordering::SeqCst);
-        }
-    }
+pub(super) fn live_hint() {
+    dispatch2::DispatchQueue::main().exec_async(|| {
+        with_state(|app| app.start_sync(false));
+    });
+}
 
-    std::thread::spawn(move || {
-        let _guard = ClearOnDrop(flag);
-        let result = match crate::sync::run_blocking(&config, Duration::from_secs(30), manual) {
-            Ok(n) => {
-                if n > 0 {
-                    crate::logln!("synced {n} item(s)");
-                } else if manual {
-                    crate::logln!("sync complete (nothing pending)");
-                }
-                crate::sync::SyncResult {
-                    manual,
-                    ok: true,
-                    items: n,
-                    error: None,
-                }
+pub(super) fn sync_done(result: crate::sync::SyncResult) {
+    dispatch2::DispatchQueue::main().exec_async(move || {
+        with_state(|app| {
+            if result.manual {
+                notify("clocked", &result.notify_body());
             }
-            Err(e) => {
-                crate::logln!("sync error: {e}");
-                crate::sync::SyncResult {
-                    manual,
-                    ok: false,
-                    items: 0,
-                    error: Some(e.to_string()),
-                }
+            if app.sync.finish() {
+                app.start_sync(false);
             }
-        };
-        if result.manual {
-            notify("clocked", &result.notify_body());
-        }
+            app.refresh_projects();
+            super::popup::refresh(app);
+            super::panel::wake(0.);
+        });
     });
 }
 
@@ -182,6 +151,7 @@ fn tick_policy() {
     with_state(|app| app.policy_tick());
 }
 fn tick_sync() {
+    crate::sync::periodic_refresh();
     with_state(|app| app.start_sync(false));
 }
 fn tick_update() {
@@ -320,7 +290,7 @@ mod imp {
                         app.board.set_toast(&title, &body, Instant::now());
                     }
                     if super::TEAM_CHANGED.load(super::Ordering::Acquire)
-                        && !app.syncing.load(super::Ordering::Acquire)
+                        && !app.sync.running
                     {
                         super::TEAM_CHANGED.store(false, super::Ordering::Release);
                         app.start_sync(false);

@@ -87,25 +87,25 @@ pub fn toggle(
     action_msg: u32,
     anchor_rect: Option<RECT>,
     snapshot: FlyoutSnapshot,
-) {
+) -> bool {
     if with_flyout(|f| f.visible).unwrap_or(false) {
         hide();
-        return;
+        return false;
     }
     if LAST_HIDDEN_AT
         .get()
         .is_some_and(|at| at.elapsed() < REOPEN_GUARD)
     {
-        return;
+        return false;
     }
 
     let _dpi_scope = DpiScope::enter();
     let Some(hwnd) = existing_or_new_window() else {
-        return;
+        return false;
     };
     let Some((work, dpi)) = target_monitor(anchor_rect, hwnd) else {
         crate::logln!("flyout: no monitor to open on");
-        return;
+        return false;
     };
     let dark = is_dark_theme();
     let native_border = apply_chrome(hwnd, dark);
@@ -147,6 +147,7 @@ pub fn toggle(
         let _ = SetFocus(Some(hwnd));
     }
     arm_timer(hwnd);
+    true
 }
 
 /// Refresh the open flyout with new data; does nothing while it is hidden.

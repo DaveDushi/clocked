@@ -45,18 +45,19 @@ impl Actions {
                 return Ok(Change::Saved);
             }
             RailAction::Switch(project) => {
-                let Some(switched) = projects::switch(conn, project.as_deref(), now)? else {
-                    return Ok(Change::Saved);
-                };
-                start = Some(Some(self.offer_start(switched)));
+                let switched = projects::switch(conn, project.as_deref(), now)?;
+                start = Some(self.offer_start(switched));
                 None
             }
             RailAction::Choose(name) => match projects::choose(conn, &name, now)? {
                 Choice::Switched(switched) => {
-                    start = Some(Some(self.offer_start(switched)));
+                    start = Some(self.offer_start(Some(switched)));
                     None
                 }
-                Choice::AlreadyActive => return Ok(Change::Saved),
+                Choice::AlreadyActive => {
+                    start = Some(self.offer_start(None));
+                    None
+                }
                 Choice::NotAllowed | Choice::InvalidName => {
                     return Ok(Change::Denied);
                 }
@@ -95,9 +96,44 @@ impl Actions {
         Ok(Change::Projects { start, strip })
     }
     /// Let the rail correct when `switched` began.
-    fn offer_start(&mut self, switched: Switched) -> Start {
-        let start = Start::new(switched.project(), switched.previous(), switched.at());
-        self.last_switch = Some(switched);
-        start
+    fn offer_start(&mut self, switched: Option<Switched>) -> Option<Start> {
+        self.last_switch = switched;
+        let switched = self.last_switch.as_ref()?;
+        Some(Start::new(
+            switched.project(),
+            switched.previous(),
+            switched.at(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeat_syncs_and_clears_the_previous_offer() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::init_schema(&conn).unwrap();
+        let mut actions = Actions::default();
+        let choose = || RailAction::Choose("A".into());
+        assert!(matches!(
+            actions.apply(&conn, choose()).unwrap(),
+            Change::Projects {
+                start: Some(Some(_)),
+                ..
+            }
+        ));
+        let id = projects::view(&conn).unwrap().active.unwrap().id;
+        for pick in [choose(), RailAction::Switch(Some(id))] {
+            assert!(matches!(
+                actions.apply(&conn, pick).unwrap(),
+                Change::Projects {
+                    start: Some(None),
+                    strip: None
+                }
+            ));
+            assert!(actions.last_switch.is_none());
+        }
     }
 }

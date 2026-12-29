@@ -171,6 +171,11 @@ again.
 
 Local-only mode works with no config — it just won't sync or email.
 
+While signed in, Clocked listens for changes to projects and tracking settings.
+It checks projects every 15 minutes while connected and every minute if the live
+connection is unavailable. Picking the highlighted project confirms it as your
+latest choice, even if another device switched projects while you were offline.
+
 ### Enable syncing
 
 Click the tray icon and choose **Sign in** (**Sign in…** on Linux).
@@ -387,11 +392,11 @@ starts: Friday 22:00 to 06:00 includes Saturday morning. These settings control
 the after-hours prompt; tracking does not stop automatically at shift end.
 
 Updated desktop apps fetch assignments on their first sync and refresh them every
-15 minutes. Use **Sync now** to fetch a change immediately. The next tracking
-decision or heartbeat applies it without a restart. Offline computers retain
-their last assignment. Personal config.toml hours remain intact and apply again
-after an assignment ends. If a person belongs to multiple teams, their earliest
-membership supplies working hours.
+15 minutes and when the server reports a change. Use **Sync now** to fetch a
+change immediately. The next tracking decision or heartbeat applies it without
+a restart. Offline computers retain their last assignment. Personal config.toml
+hours remain intact and apply again after an assignment ends. If a person belongs
+to multiple teams, their earliest membership supplies working hours.
 
 To roll out this feature, apply D1 migration `0019_working_hours.sql`, deploy the
 Worker, and distribute the updated desktop app. Existing desktop versions keep
