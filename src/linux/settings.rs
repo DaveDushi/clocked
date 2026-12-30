@@ -34,6 +34,24 @@ unsafe extern "C" fn on_manual_toggled(button: gtk::Widget, data: *mut c_void) {
     widgets.show(gtk::checked(button));
 }
 
+/// `edited` holds what the dialog shows.
+fn edited_config(current: &Config, manual: bool, edited: Config) -> Config {
+    if !manual {
+        return Config {
+            clock_in: ClockIn::Automatic,
+            ..edited
+        };
+    }
+    // Greyed out in Manual, so kept as they were for a switch back.
+    Config {
+        clock_in: ClockIn::Manual,
+        work_start: current.work_start.clone(),
+        work_end: current.work_end.clone(),
+        work_days: current.work_days.clone(),
+        ..edited
+    }
+}
+
 /// Show the Linux equivalent of the Windows General settings page.
 ///
 /// Signing in happens from the tray menu. The token field under Advanced is
@@ -153,7 +171,7 @@ pub(super) fn show(current: &Config, autostart: bool, projects: bool) -> Option<
     let response = gtk::dialog_run_modal(dialog);
     let update = if response == gtk::RESPONSE_ACCEPT {
         let token_field = gtk::entry_text(token).trim().to_string();
-        let mut config = Config {
+        let edited = Config {
             worker_url: gtk::entry_text(worker_url).trim().to_string(),
             // A browser sign-in may have replaced the token while this was open.
             bearer_token: if token_field.is_empty() {
@@ -163,23 +181,18 @@ pub(super) fn show(current: &Config, autostart: bool, projects: bool) -> Option<
             },
             idle_timeout_secs: gtk::spin_value(idle).round() as u64 * 60,
             target_hours: gtk::spin_value(target),
-            clock_in: ClockIn::Manual,
-            ..current.clone()
-        };
-        // Greyed out in Manual, so kept as they were for a switch back.
-        if !gtk::checked(manual) {
-            config.clock_in = ClockIn::Automatic;
-            config.work_start = gtk::entry_text(work_start).trim().to_string();
-            config.work_end = gtk::entry_text(work_end).trim().to_string();
-            config.work_days = days
+            work_start: gtk::entry_text(work_start).trim().to_string(),
+            work_end: gtk::entry_text(work_end).trim().to_string(),
+            work_days: days
                 .iter()
                 .zip(DAYS)
                 .filter(|(button, _)| gtk::checked(**button))
                 .map(|(_, day)| day.to_string())
-                .collect();
-        }
+                .collect(),
+            clock_in: current.clock_in,
+        };
         Some(Update {
-            config,
+            config: edited_config(current, gtk::checked(manual), edited),
             autostart: gtk::checked(start_at_login),
             projects: gtk::checked(enable_projects),
         })
@@ -188,4 +201,48 @@ pub(super) fn show(current: &Config, autostart: bool, projects: bool) -> Option<
     };
     gtk::destroy(dialog);
     update
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manual_saves_the_choice_and_keeps_the_loaded_hours() {
+        let loaded = Config {
+            work_start: "8:30".into(),
+            work_end: "16:45".into(),
+            work_days: vec!["tue".into(), "Sun".into()],
+            ..Default::default()
+        };
+        let edited = Config {
+            worker_url: "https://x.example".into(),
+            bearer_token: "clk_new".into(),
+            idle_timeout_secs: 300,
+            target_hours: 6.5,
+            work_start: String::new(),
+            work_end: "18:00".into(),
+            work_days: vec!["Mon".into()],
+            clock_in: loaded.clock_in,
+        };
+
+        let manual = edited_config(&loaded, true, edited.clone());
+        let expected = Config {
+            clock_in: ClockIn::Manual,
+            work_start: "8:30".into(),
+            work_end: "16:45".into(),
+            work_days: vec!["tue".into(), "Sun".into()],
+            ..edited.clone()
+        };
+        assert_eq!(manual, expected);
+
+        // Back to Automatic from a saved Manual.
+        let automatic = edited_config(&manual, false, edited.clone());
+        assert_eq!(automatic, edited);
+        let still_manual = Config {
+            clock_in: ClockIn::Manual,
+            ..edited.clone()
+        };
+        assert_eq!(edited_config(&manual, false, still_manual), edited);
+    }
 }
