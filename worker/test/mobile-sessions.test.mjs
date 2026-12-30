@@ -284,3 +284,20 @@ test("original deadline closes a break or caps the resumed interval", async (t) 
     assert.equal((await sheet()).report.totalMinutes, resume ? 420 : 60);
   }
 });
+
+test("the phone's reply carries the day on every device when it names its midnight", async (t) => {
+  const { env, sqlite, start, stop } = fixture(t);
+  sqlite.exec(`INSERT INTO sessions(id,user_id,start_utc,end_utc,start_reason,end_reason)
+    VALUES('laptop','alice','2026-08-31T23:00:00.000Z','2026-09-01T07:00:00.000Z','unlock','lock')`);
+  await start(T0);
+  await stop(T0 + HOUR);
+  const midnight = Date.parse("2026-09-01T00:00:00Z");
+  const get = async (query) => (await handleMobileSessions(
+    new Request("https://clocked.test/mobile/sessions" + query), env, "alice", T0 + 2 * HOUR)).json();
+  assert.deepEqual((await get("?since=" + midnight)).today, [[midnight, midnight + 7 * HOUR], [T0, T0 + HOUR]]);
+  for (const query of ["", "?since=" + (T0 + 3 * HOUR), "?since=soon"]) {
+    const body = await get(query);
+    assert.equal(body.today, undefined);
+    assert.equal(body.sessions.length, 1);
+  }
+});

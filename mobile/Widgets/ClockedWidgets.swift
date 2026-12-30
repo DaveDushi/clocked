@@ -93,6 +93,8 @@ private struct ClockEntry: TimelineEntry {
     let session: PhoneSession?
     let hasError: Bool
     var project: ClockProject?
+    /// The day's time on every device, when it is more than this session's.
+    var today: String?
 }
 
 private struct ClockProvider: TimelineProvider {
@@ -101,9 +103,11 @@ private struct ClockProvider: TimelineProvider {
     }
 
     private func entry(at date: Date) -> ClockEntry {
-        ClockEntry(date: date, connected: SessionStore.isConnected,
-                   session: SessionStore.active(at: date), hasError: SessionStore.lastError != nil,
-                   project: SessionStore.projects?.current?.selected)
+        let session = SessionStore.active(at: date)
+        return ClockEntry(date: date, connected: SessionStore.isConnected,
+                          session: session, hasError: SessionStore.lastError != nil,
+                          project: SessionStore.projects?.current?.selected,
+                          today: SessionStore.list?.todayLabel(at: date, beside: session))
     }
 
     func getSnapshot(in context: Context, completion: @escaping (ClockEntry) -> Void) {
@@ -113,10 +117,20 @@ private struct ClockProvider: TimelineProvider {
     func getTimeline(in context: Context, completion: @escaping (Timeline<ClockEntry>) -> Void) {
         let current = entry(at: .now)
         var entries = [current]
+        // The day total is plain text, so it needs an entry whenever it changes: each minute
+        // of running work, at the 8-hour limit and at midnight.
+        var changes: [Date] = []
         if let session = current.session, session.deadline > current.date {
-            entries.append(ClockEntry(date: session.deadline, connected: current.connected,
-                                      session: nil, hasError: current.hasError))
+            if !session.paused {
+                changes += stride(from: current.date.addingTimeInterval(60), to: session.deadline, by: 60)
+            }
+            changes.append(session.deadline)
         }
+        if let midnight = Calendar.current.date(byAdding: .day, value: 1,
+                                                to: Calendar.current.startOfDay(for: current.date)) {
+            changes.append(midnight)
+        }
+        entries += changes.sorted().map(entry(at:))
         completion(Timeline(entries: entries, policy: .never))
     }
 }
@@ -211,16 +225,24 @@ private struct ClockFace: View {
             .font(.subheadline.bold()).foregroundStyle(Color.clockAmber)
         Spacer(minLength: 0)
         if let session = entry.session {
-            if let project = entry.project {
+            if entry.project != nil || entry.today != nil {
                 HStack(spacing: 5) {
-                    Circle().fill(Color.project(project.color)).frame(width: 7, height: 7)
-                    Text(project.name).font(.caption)
+                    if let project = entry.project {
+                        Circle().fill(Color.project(project.color)).frame(width: 7, height: 7)
+                        Text(project.name)
+                    }
+                    if let today = entry.today {
+                        if entry.project != nil { Spacer(minLength: 0) }
+                        Text(today).fixedSize().layoutPriority(1)
+                    }
                 }
+                .font(.caption)
             }
             WorkTime(session: session)
                 .font(.system(size: 30, weight: .medium, design: .rounded))
         } else {
             Text("Off the clock").font(.headline)
+            if let today = entry.today { Text(today).font(.caption) }
         }
         Spacer(minLength: 0)
     }
@@ -240,7 +262,7 @@ private struct ClockFace: View {
                 if entry.hasError {
                     Text("Check Clocked").font(.caption)
                 } else {
-                    Text("Clocked").font(.caption)
+                    Text(entry.today ?? "Clocked").font(.caption)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)

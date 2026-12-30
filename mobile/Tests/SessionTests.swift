@@ -38,10 +38,38 @@ struct SessionTests {
         precondition(resumed.elapsed(at: Date(timeIntervalSince1970: 11)) == 5)
         precondition(resumed.onBreak(true, atMs: 12_000).elapsed(at: deadline) == 6)
         precondition(list.sessions[0].onBreak(true, atMs: 7000) == list.sessions[0])
+        try dayTotal()
         print("Phone session tests passed")
         try ProjectTests.run()
         try HoursTests.run()
         try await LiveTests.run()
         try await SyncTests.run()
+    }
+
+    /// 2 September 2026 in UTC. A laptop worked from 23:00 the evening before until 01:00 and from
+    /// 09:00 to 12:00. The phone worked 11:00 to 13:00 and has been running since 20:00.
+    static func dayTotal() throws {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(identifier: "UTC")!
+        let midnight: Int64 = 1788307200
+        func ms(_ hours: Double) -> Int64 { (midnight + Int64(hours * 3600)) * 1000 }
+        func at(_ hours: Double) -> Date { Date(timeIntervalSince1970: Double(ms(hours)) / 1000) }
+        let running = PhoneSession(id: "now", startMs: ms(20), endMs: nil, needsReview: false)
+        let list = SessionList(sessions: [
+            running, PhoneSession(id: "done", startMs: ms(11), endMs: ms(13), needsReview: false),
+        ], today: [[ms(0), ms(1)], [ms(9), ms(13)]])
+        precondition(list.workedToday(at: at(20.5), calendar: utc) == 5.5 * 3600)
+        precondition(list.todayLabel(at: at(20.5), beside: running, calendar: utc) == "5h 30m today")
+        // The reply is from yesterday once the day changes, and only the running session is left.
+        precondition(list.workedToday(at: at(24.25), calendar: utc) == 900)
+        precondition(list.todayLabel(at: at(24.25), beside: running, calendar: utc) == nil)
+        // An older server sends no day, so the phone's own sessions are all it knows.
+        let alone = SessionList(sessions: list.sessions)
+        precondition(alone.workedToday(at: at(20.5), calendar: utc) == 2.5 * 3600)
+        var paused = running
+        paused.pausedMs = ms(20.25)
+        let onBreak = SessionList(sessions: [paused], today: list.today).onBreak(false, atMs: ms(21))
+        precondition(onBreak.today?.count == 2 && onBreak.workedToday(at: at(21.5), calendar: utc) == 5.5 * 3600)
+        precondition(SessionList(sessions: []).todayLabel(at: at(12), beside: nil, calendar: utc) == nil)
     }
 }

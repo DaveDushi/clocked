@@ -97,20 +97,25 @@ export async function handleOwnManualSession(req: Request, url: URL, env: Env, u
 }
 
 /**
- * GET /desktop/today?since=<instant>: the account's worked time on every device
- * from the start of the computer's day, so its total matches the timesheet.
+ * The account's worked time on every device from `since`, a device's local midnight
+ * in milliseconds, merged so its day total matches the timesheet. Null for an instant
+ * that cannot be today's midnight.
  */
-export async function handleDesktopToday(url: URL, env: Env, userId: string, now = Date.now()): Promise<Response> {
-  const since = Date.parse(url.searchParams.get("since") ?? "");
+export async function workedSince(env: Env, userId: string, since: number, now: number): Promise<[number, number][] | null> {
   // A local day is at most 25 hours long.
-  if (!(since <= now && now - since <= 26 * 3_600_000)) return json({ error: "invalid since" }, 400);
+  if (!(since <= now && now - since <= 26 * 3_600_000)) return null;
   const rows = await env.DB.prepare(
     "SELECT start_utc, end_utc FROM sessions WHERE user_id = ? AND end_utc IS NOT NULL AND end_utc > ?",
   ).bind(userId, new Date(since).toISOString()).all<{ start_utc: string; end_utc: string }>();
-  const spans = mergeTimeIntervals((rows.results ?? []).map((row) => ({
+  return mergeTimeIntervals((rows.results ?? []).map((row) => ({
     start: Math.max(Date.parse(row.start_utc), since), end: Date.parse(row.end_utc),
-  })));
-  return json({ spans: spans.map(({ start, end }) => [start, end]) });
+  }))).map(({ start, end }) => [start, end]);
+}
+
+/** GET /desktop/today?since=<instant> for a computer's day total. */
+export async function handleDesktopToday(url: URL, env: Env, userId: string, now = Date.now()): Promise<Response> {
+  const spans = await workedSince(env, userId, Date.parse(url.searchParams.get("since") ?? ""), now);
+  return spans ? json({ spans }) : json({ error: "invalid since" }, 400);
 }
 
 /**
