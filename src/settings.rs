@@ -37,7 +37,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::account::AccountInfo;
-use crate::config::Config;
+use crate::config::{ClockIn, Config};
 use crate::edge::{RailPrefs, RingStyle, ShowName};
 use crate::settings_model::*;
 use crate::time_picker;
@@ -166,6 +166,14 @@ impl Ctx {
         scale(logical, self.dpi.get())
     }
 
+    fn view(&self) -> View {
+        View {
+            tab: self.tab.get(),
+            clock_in: self.switches.get().clock_in,
+            team_hours: self.team_hours.get(),
+        }
+    }
+
     fn viewport(&self) -> Viewport {
         Viewport {
             client_h: self.client_h.get(),
@@ -226,7 +234,7 @@ pub fn open(main_hwnd_raw: isize, saved_msg: u32, sign_in_msg: u32) {
         let dpi = monitor_dpi(monitor).unwrap_or(96);
 
         let dark = is_dark_theme();
-        let layout = Layout::compute(Tab::default(), dpi);
+        let layout = Layout::compute(View::default(), dpi);
         let (w, h) = outer_size(layout.width, layout.height(), dpi);
         let rect = fit_window(
             work,
@@ -599,7 +607,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_GETDPISCALEDSIZE => {
             // Ask for our own layout's size instead of a linearly scaled one.
             let dpi = wp.0 as i32;
-            let layout = Layout::compute(ctx.tab.get(), dpi);
+            let layout = Layout::compute(ctx.view(), dpi);
             let (cx, cy) = outer_size(layout.width, layout.height(), dpi);
             *(lp.0 as *mut SIZE) = SIZE { cx, cy };
             LRESULT(1)
@@ -654,7 +662,7 @@ unsafe fn on_dpi_changed(hwnd: HWND, ctx: &Ctx, dpi: i32, suggested: &RECT) {
     set_child_fonts(hwnd, &assets);
     ctx.assets.replace(assets);
 
-    let layout = Layout::compute(ctx.tab.get(), dpi);
+    let layout = Layout::compute(ctx.view(), dpi);
     let (w, mut h) = outer_size(layout.width, layout.height(), dpi);
     if let Some(work) = work_area(MonitorFromRect(suggested, MONITOR_DEFAULTTONEAREST)) {
         h = h.min(work.bottom - work.top);
@@ -678,7 +686,7 @@ unsafe fn show_tab(hwnd: HWND, ctx: &Ctx, tab: Tab) {
     if ctx.tab.replace(tab) == tab {
         return;
     }
-    let layout = Layout::compute(tab, ctx.dpi.get());
+    let layout = Layout::compute(ctx.view(), ctx.dpi.get());
     let shown = |hit: Hit| layout.items.iter().any(|item| item.hit == hit);
     let blur = ctx
         .focused_child
@@ -912,12 +920,17 @@ unsafe fn activate(hwnd: HWND, ctx: &Ctx, hit: Hit) {
         | Hit::KeepRunning
         | Hit::Projects
         | Hit::Rail
+        | Hit::ClockIn(_)
         | Hit::RailRing(_)
         | Hit::RailName(_)
         | Hit::Theme(_) => {
             let mut switches = ctx.switches.get();
             switches.toggle(hit);
             ctx.switches.set(switches);
+            if matches!(hit, Hit::ClockIn(_)) {
+                ctx.layout
+                    .replace(Layout::compute(ctx.view(), ctx.dpi.get()));
+            }
             if animations_enabled() {
                 ctx.switch_anim.set(Some((hit, Instant::now())));
                 SetTimer(Some(hwnd), TIMER_ANIMATE, 10, None);
@@ -1173,6 +1186,16 @@ const FOOTER_H: i32 = 60;
 const ROW_H: i32 = 46;
 const FIELD_H: i32 = 32;
 const STEP_W: i32 = 34;
+const DAY_W: i32 = 36;
+const DAY_GAP: i32 = 4;
+
+/// What decides which elements a layout has.
+#[derive(Clone, Copy, Debug, Default)]
+struct View {
+    tab: Tab,
+    clock_in: ClockIn,
+    team_hours: bool,
+}
 
 /// Which band of the window an item belongs to. Header and footer are pinned;
 /// the content between them scrolls when the window does not fit the screen.
@@ -1245,7 +1268,6 @@ enum Caption {
     Fixed(&'static str),
     AccountStatus,
     TokenHint,
-    TeamHours,
 }
 
 /// How far the content is scrolled and how tall the window currently is.
@@ -1271,7 +1293,7 @@ struct Layout {
 }
 
 impl Layout {
-    fn compute(tab: Tab, dpi: i32) -> Self {
+    fn compute(view: View, dpi: i32) -> Self {
         let mut l = Self {
             dpi,
             width: scale(WIDTH, dpi),
@@ -1286,9 +1308,10 @@ impl Layout {
             l.item(Zone::Header, Hit::Tab(tab), Kind::Tab, label, rect);
             left += width;
         }
-        match tab {
+        match view.tab {
             Tab::General => l.general(),
-            Tab::Hours => l.hours(),
+            Tab::Hours if view.clock_in == ClockIn::Manual => l.manual_hours(),
+            Tab::Hours => l.hours(view.team_hours),
             Tab::Projects => l.projects(),
             Tab::Account => l.account(),
         }
@@ -1367,15 +1390,19 @@ impl Layout {
 
     /// The tops of `count` rows, with lines between them.
     fn rows<const N: usize>(&mut self) -> [i32; N] {
-        let tops = std::array::from_fn(|i| 4 + i as i32 * ROW_H);
+        let tops = row_tops();
         for top in &tops[1..] {
-            let line = self.rect(PAD, *top, INNER_W, 0);
-            self.dividers.push(RECT {
-                bottom: line.top + scale(1, self.dpi),
-                ..line
-            });
+            self.divider(*top);
         }
         tops
+    }
+
+    fn divider(&mut self, top: i32) {
+        let line = self.rect(PAD, top, INNER_W, 0);
+        self.dividers.push(RECT {
+            bottom: line.top + scale(1, self.dpi),
+            ..line
+        });
     }
 
     fn general(&mut self) {
@@ -1389,29 +1416,53 @@ impl Layout {
         self.choices("Colors", themes, Hit::Theme, colors);
     }
 
-    fn hours(&mut self) {
-        let [goal, hours, days] = self.rows();
-        self.label("Daily goal", goal);
-        self.field(Hit::Stepper(Amount::DailyGoal), Kind::Stepper, 0, goal, 150);
-        self.label("Work hours", hours);
+    fn hours(&mut self, by_team: bool) {
+        let [clock_in, goal, hours, days] = self.rows();
+        self.clock_in(clock_in);
+        self.daily_goal(goal);
+        let day_left = |i: usize| WIDTH - PAD + DAY_GAP - (7 - i as i32) * (DAY_W + DAY_GAP);
+        for (label, top) in [("Work hours", hours), ("Work days", days)] {
+            if by_team {
+                self.label(label, top - 9);
+                let hint = Caption::Fixed(TEAM_HINT);
+                let width = day_left(0) - DAY_GAP - PAD;
+                self.text(hint, TextStyle::Hint, PAD, top + 24, width);
+            } else {
+                self.label(label, top);
+            }
+        }
         let (width, between) = (116, 26);
         self.field(Hit::Time(0), Kind::Time, width + between, hours, width);
         let left = PAD + INNER_W - width - between;
         let to = Caption::Fixed("to");
         self.text(to, TextStyle::Centred, left, hours + 15, between);
         self.field(Hit::Time(1), Kind::Time, 0, hours, width);
-        self.label("Work days", days);
-        let hint = PAD + 90;
-        let width = INNER_W - 90;
-        self.text(Caption::TeamHours, TextStyle::Hint, hint, days + 15, width);
-        let gap = 6;
         for (i, day) in DAYS.into_iter().enumerate() {
-            let edge = |i: i32| PAD + i * (INNER_W + gap) / DAYS.len() as i32;
-            let left = edge(i as i32);
-            let width = edge(i as i32 + 1) - gap - left;
-            let rect = self.rect(left, days + 42, width, 30);
+            let rect = self.rect(day_left(i), days + 8, DAY_W, 30);
             self.item(Zone::Content, Hit::Day(i), Kind::Day, day, rect);
         }
+    }
+
+    /// Without the work hours and days, which do nothing in this mode.
+    fn manual_hours(&mut self) {
+        let [clock_in, hint, goal] = row_tops();
+        self.clock_in(clock_in);
+        for (line, top) in MANUAL_HINT.into_iter().zip([hint, hint + 18]) {
+            let line = Caption::Fixed(line);
+            self.text(line, TextStyle::Hint, PAD, top, INNER_W);
+        }
+        self.divider(goal);
+        self.daily_goal(goal);
+    }
+
+    fn clock_in(&mut self, top: i32) {
+        let options = [(CLOCK_IN[0].1, 84), (CLOCK_IN[1].1, 70)];
+        self.choices("Clock in", options, |i| Hit::ClockIn(CLOCK_IN[i].0), top);
+    }
+
+    fn daily_goal(&mut self, top: i32) {
+        self.label("Daily goal", top);
+        self.field(Hit::Stepper(Amount::DailyGoal), Kind::Stepper, 0, top, 150);
     }
 
     fn projects(&mut self) {
@@ -1531,6 +1582,10 @@ impl Layout {
                 hit => hit,
             })
     }
+}
+
+fn row_tops<const N: usize>() -> [i32; N] {
+    std::array::from_fn(|i| 4 + i as i32 * ROW_H)
 }
 
 fn offset(rect: RECT, dy: i32) -> RECT {
@@ -1668,8 +1723,6 @@ fn paint_text(
         Caption::Fixed(text) => text,
         Caption::AccountStatus => account.status,
         Caption::TokenHint => &account.token_hint,
-        Caption::TeamHours if ctx.team_hours.get() => "Your team sets hours and days",
-        Caption::TeamHours => "",
     };
     let assets = ctx.assets.borrow();
     let (font, color, align) = match style {
@@ -2062,6 +2115,7 @@ unsafe fn populate(hwnd: HWND, ctx: &Ctx) {
     let theme = crate::db::open().and_then(|conn| Theme::load(&conn));
     let theme = theme.unwrap_or_default();
     ctx.switches.set(Switches {
+        clock_in: c.clock_in,
         days: selected_days(&c),
         // The actual HKCU\...\Run registry entry and scheduled task, not config.
         autostart: crate::autostart::is_enabled(),
@@ -2092,29 +2146,46 @@ fn projects_enabled() -> bool {
         .is_ok_and(|view| view.enabled)
 }
 
+/// `existing` with the choices made in the window.
+fn edited_config(
+    existing: Config,
+    schedule: Schedule,
+    switches: Switches,
+    worker_url: &str,
+    token: &str,
+) -> Config {
+    let mut c = Config {
+        worker_url: worker_url.trim().to_string(),
+        idle_timeout_secs: schedule.idle_secs,
+        target_hours: schedule.goal_hours,
+        clock_in: switches.clock_in,
+        ..existing
+    };
+    // The saved token is never shown, so an empty box means keep it.
+    if !token.trim().is_empty() {
+        c.bearer_token = token.trim().to_string();
+    }
+    // Hidden in Manual, so kept as they were for a switch back.
+    if switches.clock_in == ClockIn::Automatic {
+        c.work_start = schedule.time_text(0);
+        c.work_end = schedule.time_text(1);
+        c.work_days = switches.work_days();
+    }
+    c
+}
+
 /// Read controls, write config.toml, tell the app to reload, then close.
 unsafe fn save_and_close(hwnd: HWND, ctx: &Ctx) {
     let schedule = ctx.schedule.get();
     let switches = ctx.switches.get();
 
-    let existing = Config::load();
-    let token_field = get_text(hwnd, ID_TOKEN).trim().to_string();
-    // Empty password field = keep existing DPAPI token (never re-displayed).
-    let bearer_token = if token_field.is_empty() {
-        existing.bearer_token
-    } else {
-        token_field
-    };
-    let cfg = Config {
-        worker_url: get_text(hwnd, ID_WORKER_URL).trim().to_string(),
-        bearer_token,
-        idle_timeout_secs: schedule.idle_secs,
-        target_hours: schedule.goal_hours,
-        work_start: schedule.time_text(0),
-        work_end: schedule.time_text(1),
-        work_days: switches.work_days(),
-        clock_in: existing.clock_in,
-    };
+    let cfg = edited_config(
+        Config::load(),
+        schedule,
+        switches,
+        &get_text(hwnd, ID_WORKER_URL),
+        &get_text(hwnd, ID_TOKEN),
+    );
 
     // Apply the "start at login" choice (registry, not config.toml).
     if switches.autostart != crate::autostart::is_enabled() {
@@ -2198,6 +2269,36 @@ mod tests {
         a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
     }
 
+    fn layout(tab: Tab, dpi: i32) -> Layout {
+        let view = View {
+            tab,
+            ..View::default()
+        };
+        Layout::compute(view, dpi)
+    }
+
+    /// Every arrangement the window can show.
+    fn views() -> Vec<View> {
+        let mut views = Tab::ALL
+            .map(|tab| View {
+                tab,
+                ..View::default()
+            })
+            .to_vec();
+        for (clock_in, team_hours) in [
+            (ClockIn::Automatic, true),
+            (ClockIn::Manual, false),
+            (ClockIn::Manual, true),
+        ] {
+            views.push(View {
+                tab: Tab::Hours,
+                clock_in,
+                team_hours,
+            });
+        }
+        views
+    }
+
     const IDLE: Hit = Hit::Stepper(Amount::IdleTimeout);
     const GOAL: Hit = Hit::Stepper(Amount::DailyGoal);
 
@@ -2208,7 +2309,7 @@ mod tests {
                 (Tab::General, Amount::IdleTimeout),
                 (Tab::Hours, Amount::DailyGoal),
             ] {
-                let layout = Layout::compute(tab, dpi);
+                let layout = layout(tab, dpi);
                 let vp = unscrolled(&layout);
                 let item = find(&layout, Hit::Stepper(amount)).unwrap();
                 let frame = layout.client_rect(item, vp);
@@ -2226,32 +2327,39 @@ mod tests {
 
     #[test]
     fn heights_scale_with_dpi() {
-        for tab in Tab::ALL {
-            let base = Layout::compute(tab, 96).height();
+        for view in views() {
+            let base = Layout::compute(view, 96).height();
+            assert_eq!(base, layout(Tab::General, 96).height(), "{view:?}");
             for dpi in [120, 144, 192] {
-                let scaled = Layout::compute(tab, dpi).height();
-                assert!((scaled - base * dpi / 96).abs() <= 2, "{tab:?} at {dpi}");
+                let scaled = Layout::compute(view, dpi).height();
+                assert!((scaled - base * dpi / 96).abs() <= 2, "{view:?} at {dpi}");
             }
         }
     }
 
     #[test]
     fn every_tab_fits_the_content() {
-        for tab in Tab::ALL {
-            let layout = Layout::compute(tab, 96);
+        for view in views() {
+            let layout = Layout::compute(view, 96);
             let items = layout.items.iter().filter(|i| i.zone == Zone::Content);
             let texts = layout.texts.iter().map(|(_, _, rect)| rect.bottom);
             let last = items.map(|i| i.rect.bottom).chain(texts).max().unwrap();
             let gap = layout.content - last;
-            assert!((4..=36).contains(&gap), "{tab:?}: {gap}");
+            // Manual hides two rows, and the window keeps its size.
+            let most = if view.clock_in == ClockIn::Manual {
+                2 * ROW_H
+            } else {
+                36
+            };
+            assert!((4..=most).contains(&gap), "{view:?}: {gap}");
         }
     }
 
     #[test]
     fn items_stay_in_the_window_and_never_overlap() {
-        for tab in Tab::ALL {
+        for view in views() {
             for dpi in [96, 120, 144, 192] {
-                let layout = Layout::compute(tab, dpi);
+                let layout = Layout::compute(view, dpi);
                 let vp = unscrolled(&layout);
                 let rects: Vec<RECT> = layout
                     .items
@@ -2263,7 +2371,7 @@ mod tests {
                     assert!(a.top >= 0 && a.bottom <= layout.height());
                     for (j, b) in rects.iter().enumerate().skip(i + 1) {
                         let pair = (layout.items[i].hit, layout.items[j].hit);
-                        assert!(!overlaps(*a, *b), "{tab:?} at {dpi}: {pair:?}");
+                        assert!(!overlaps(*a, *b), "{view:?} at {dpi}: {pair:?}");
                     }
                 }
             }
@@ -2272,8 +2380,8 @@ mod tests {
 
     #[test]
     fn every_item_is_hit_at_its_centre() {
-        for tab in Tab::ALL {
-            let layout = Layout::compute(tab, 144);
+        for view in views() {
+            let layout = Layout::compute(view, 144);
             let vp = unscrolled(&layout);
             for item in &layout.items {
                 let pt = centre(layout.client_rect(item, vp));
@@ -2285,10 +2393,11 @@ mod tests {
 
     #[test]
     fn every_setting_is_on_exactly_one_tab() {
-        let tabs = Tab::ALL.map(|tab| Layout::compute(tab, 96));
+        let tabs = Tab::ALL.map(|tab| layout(tab, 96));
         let mut hits = vec![IDLE, GOAL, Hit::Time(0), Hit::Time(1), Hit::SignIn];
         hits.extend([Hit::Autostart, Hit::KeepRunning, Hit::Projects]);
         hits.push(Hit::Rail);
+        hits.extend(CLOCK_IN.map(|(mode, _)| Hit::ClockIn(mode)));
         hits.extend((0..RingStyle::ALL.len()).map(Hit::RailRing));
         hits.extend(CHILDREN.iter().map(|id| Hit::Child(*id)));
         hits.extend((0..DAYS.len()).map(Hit::Day));
@@ -2301,6 +2410,102 @@ mod tests {
     }
 
     #[test]
+    fn hours_tab_goes_through_the_choice_first() {
+        let stops = |clock_in| -> Vec<Hit> {
+            let view = View {
+                tab: Tab::Hours,
+                clock_in,
+                team_hours: false,
+            };
+            let items = Layout::compute(view, 96).items;
+            let content = items.iter().filter(|i| i.zone == Zone::Content);
+            content.map(|i| i.hit).collect()
+        };
+        let choice = CLOCK_IN.map(|(mode, _)| Hit::ClockIn(mode));
+        let mut expected = choice.to_vec();
+        expected.push(GOAL);
+        assert_eq!(stops(ClockIn::Manual), expected);
+        expected.extend([Hit::Time(0), Hit::Time(1)]);
+        expected.extend((0..DAYS.len()).map(Hit::Day));
+        assert_eq!(stops(ClockIn::Automatic), expected);
+    }
+
+    #[test]
+    fn text_does_not_run_under_the_controls() {
+        for view in views() {
+            for dpi in [96, 120, 144, 192] {
+                let layout = Layout::compute(view, dpi);
+                let assets = Assets::new(dpi);
+                let canvas = Canvas::new(1, 1).unwrap();
+                for (caption, style, rect) in &layout.texts {
+                    let Caption::Fixed(text) = caption else {
+                        continue;
+                    };
+                    let font = match style {
+                        TextStyle::Hint => assets.small,
+                        _ => assets.body,
+                    };
+                    let width = text_width(canvas.dc, font, text);
+                    assert!(width <= rect.right - rect.left, "{text} at {dpi}");
+                    if *style == TextStyle::Centred {
+                        continue;
+                    }
+                    let written = RECT {
+                        right: rect.left + width,
+                        ..*rect
+                    };
+                    let content = layout.items.iter().filter(|i| i.zone == Zone::Content);
+                    for item in content {
+                        assert!(!overlaps(written, item.rect), "{text} at {dpi}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn manual_saves_the_choice_and_keeps_the_loaded_hours() {
+        let loaded = Config {
+            bearer_token: "clk_saved".into(),
+            work_start: "8:30".into(),
+            work_end: "16:45".into(),
+            work_days: vec!["tue".into(), "Sun".into()],
+            ..Default::default()
+        };
+        let mut schedule = Schedule::from_config(&loaded);
+        schedule.goal_hours = 6.5;
+        schedule.turn_off(Hit::Time(0));
+        let mut switches = Switches {
+            clock_in: loaded.clock_in,
+            days: selected_days(&loaded),
+            ..Default::default()
+        };
+        switches.toggle(Hit::Day(0));
+        let save = |switches, token| {
+            let url = " https://x.example ";
+            edited_config(loaded.clone(), schedule, switches, url, token)
+        };
+
+        switches.toggle(Hit::ClockIn(ClockIn::Manual));
+        let manual = save(switches, " ");
+        let expected = Config {
+            worker_url: "https://x.example".into(),
+            target_hours: 6.5,
+            clock_in: ClockIn::Manual,
+            ..loaded.clone()
+        };
+        assert_eq!(manual, expected);
+
+        switches.toggle(Hit::ClockIn(ClockIn::Automatic));
+        let automatic = save(switches, " clk_new ");
+        assert_eq!(automatic.clock_in, ClockIn::Automatic);
+        assert_eq!(automatic.bearer_token, "clk_new");
+        assert_eq!(automatic.work_start, "");
+        assert_eq!(automatic.work_end, "16:45");
+        assert_eq!(automatic.work_days, ["Mon", "Tue", "Sun"]);
+    }
+
+    #[test]
     fn tabs_go_round_both_ways() {
         assert_eq!(Tab::General.next(false), Tab::Hours);
         assert_eq!(Tab::General.next(true), Tab::Account);
@@ -2309,7 +2514,7 @@ mod tests {
 
     #[test]
     fn a_short_window_scrolls_under_pinned_header_and_footer() {
-        let layout = Layout::compute(Tab::Account, 96);
+        let layout = layout(Tab::Account, 96);
         let client_h = 260;
         let max = layout.max_scroll(client_h);
         assert_eq!(max, layout.height() - client_h);
@@ -2341,7 +2546,7 @@ mod tests {
 
     #[test]
     fn scroll_thumb_spans_the_track() {
-        let layout = Layout::compute(Tab::Account, 96);
+        let layout = layout(Tab::Account, 96);
         assert!(layout.scroll_thumb(unscrolled(&layout)).is_none());
 
         let client_h = 260;
@@ -2411,8 +2616,8 @@ mod tests {
 
     #[test]
     fn every_painted_switch_is_backed_by_state() {
-        for tab in Tab::ALL {
-            for item in Layout::compute(tab, 96).items {
+        for view in views() {
+            for item in Layout::compute(view, 96).items {
                 let is_switch = matches!(item.kind, Kind::Switch(_) | Kind::Day);
                 let state = Switches::default().get(item.hit);
                 assert_eq!(state.is_some(), is_switch, "{:?}", item.hit);

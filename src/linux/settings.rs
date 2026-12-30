@@ -1,7 +1,8 @@
 //! Native GTK settings panel for the Linux tray app.
 
 use super::gtk;
-use crate::config::Config;
+use crate::config::{ClockIn, Config};
+use std::ffi::c_void;
 
 const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
@@ -9,6 +10,28 @@ pub(super) struct Update {
     pub config: Config,
     pub autostart: bool,
     pub projects: bool,
+}
+
+/// What the clock-in choice changes in the dialog.
+struct ModeWidgets {
+    /// They do nothing in Manual.
+    automatic: Vec<gtk::Widget>,
+    manual_hint: gtk::Widget,
+}
+
+impl ModeWidgets {
+    fn show(&self, manual: bool) {
+        for widget in &self.automatic {
+            gtk::set_sensitive(*widget, !manual);
+        }
+        gtk::set_visible(self.manual_hint, manual);
+    }
+}
+
+/// `data` is the `ModeWidgets`, which outlives the dialog.
+unsafe extern "C" fn on_manual_toggled(button: gtk::Widget, data: *mut c_void) {
+    let widgets = unsafe { &*data.cast::<ModeWidgets>() };
+    widgets.show(gtk::checked(button));
 }
 
 /// Show the Linux equivalent of the Windows General settings page.
@@ -43,20 +66,29 @@ pub(super) fn show(current: &Config, autostart: bool, projects: bool) -> Option<
     gtk::grid_attach(form, idle, 0, 3, 1);
     gtk::grid_attach(form, target, 1, 3, 1);
 
-    gtk::grid_attach(form, gtk::label("Personal work start (HH:MM)"), 0, 4, 1);
-    gtk::grid_attach(form, gtk::label("Personal work end (HH:MM)"), 1, 4, 1);
+    let mode_row = gtk::box_layout(true, 10);
+    gtk::pack(mode_row, gtk::label("Clock in"), false);
+    let was_manual = current.clock_in == ClockIn::Manual;
+    let automatic = gtk::radio("Automatic", None, !was_manual);
+    let manual = gtk::radio("Manual", Some(automatic), was_manual);
+    gtk::pack(mode_row, automatic, false);
+    gtk::pack(mode_row, manual, false);
+    gtk::grid_attach(form, mode_row, 0, 4, 2);
+    let manual_hint = gtk::wrapping_label("Nothing is tracked until you click Clock in. Locking, sleep and inactivity still stop the clock.");
+    gtk::skip_show_all(manual_hint);
+    gtk::grid_attach(form, manual_hint, 0, 5, 2);
+
+    let start_label = gtk::label("Personal work start (HH:MM)");
+    let end_label = gtk::label("Personal work end (HH:MM)");
+    gtk::grid_attach(form, start_label, 0, 6, 1);
+    gtk::grid_attach(form, end_label, 1, 6, 1);
     let work_start = gtk::entry(&current.work_start, "09:00", false);
     let work_end = gtk::entry(&current.work_end, "17:00", false);
-    gtk::grid_attach(form, work_start, 0, 5, 1);
-    gtk::grid_attach(form, work_end, 1, 5, 1);
+    gtk::grid_attach(form, work_start, 0, 7, 1);
+    gtk::grid_attach(form, work_end, 1, 7, 1);
 
-    gtk::grid_attach(
-        form,
-        gtk::label("Work days (none disables the after-hours prompt)"),
-        0,
-        6,
-        2,
-    );
+    let days_label = gtk::label("Work days (none disables the after-hours prompt)");
+    gtk::grid_attach(form, days_label, 0, 8, 2);
     let day_row = gtk::box_layout(true, 10);
     let days: Vec<_> = DAYS
         .iter()
@@ -70,12 +102,30 @@ pub(super) fn show(current: &Config, autostart: bool, projects: bool) -> Option<
             button
         })
         .collect();
-    gtk::grid_attach(form, day_row, 0, 7, 2);
+    gtk::grid_attach(form, day_row, 0, 9, 2);
+
+    let mode_widgets = ModeWidgets {
+        automatic: vec![
+            start_label,
+            end_label,
+            work_start,
+            work_end,
+            days_label,
+            day_row,
+        ],
+        manual_hint,
+    };
+    mode_widgets.show(was_manual);
+    gtk::on_toggled(
+        manual,
+        on_manual_toggled,
+        std::ptr::from_ref(&mode_widgets).cast_mut().cast(),
+    );
 
     let start_at_login = gtk::checkbox("Start clocked automatically at login", autostart);
-    gtk::grid_attach(form, start_at_login, 0, 8, 2);
+    gtk::grid_attach(form, start_at_login, 0, 10, 2);
     let enable_projects = gtk::checkbox("Enable projects", projects);
-    gtk::grid_attach(form, enable_projects, 0, 9, 2);
+    gtk::grid_attach(form, enable_projects, 0, 11, 2);
 
     let advanced = gtk::grid(8, 12);
     gtk::grid_attach(advanced, gtk::label("Worker URL"), 0, 0, 1);
@@ -103,27 +153,33 @@ pub(super) fn show(current: &Config, autostart: bool, projects: bool) -> Option<
     let response = gtk::dialog_run_modal(dialog);
     let update = if response == gtk::RESPONSE_ACCEPT {
         let token_field = gtk::entry_text(token).trim().to_string();
-        Some(Update {
-            config: Config {
-                worker_url: gtk::entry_text(worker_url).trim().to_string(),
-                // A browser sign-in may have replaced the token while this was open.
-                bearer_token: if token_field.is_empty() {
-                    Config::load().bearer_token
-                } else {
-                    token_field
-                },
-                idle_timeout_secs: gtk::spin_value(idle).round() as u64 * 60,
-                target_hours: gtk::spin_value(target),
-                work_start: gtk::entry_text(work_start).trim().to_string(),
-                work_end: gtk::entry_text(work_end).trim().to_string(),
-                work_days: days
-                    .iter()
-                    .zip(DAYS)
-                    .filter(|(button, _)| gtk::checked(**button))
-                    .map(|(_, day)| day.to_string())
-                    .collect(),
-                clock_in: current.clock_in,
+        let mut config = Config {
+            worker_url: gtk::entry_text(worker_url).trim().to_string(),
+            // A browser sign-in may have replaced the token while this was open.
+            bearer_token: if token_field.is_empty() {
+                Config::load().bearer_token
+            } else {
+                token_field
             },
+            idle_timeout_secs: gtk::spin_value(idle).round() as u64 * 60,
+            target_hours: gtk::spin_value(target),
+            clock_in: ClockIn::Manual,
+            ..current.clone()
+        };
+        // Greyed out in Manual, so kept as they were for a switch back.
+        if !gtk::checked(manual) {
+            config.clock_in = ClockIn::Automatic;
+            config.work_start = gtk::entry_text(work_start).trim().to_string();
+            config.work_end = gtk::entry_text(work_end).trim().to_string();
+            config.work_days = days
+                .iter()
+                .zip(DAYS)
+                .filter(|(button, _)| gtk::checked(**button))
+                .map(|(_, day)| day.to_string())
+                .collect();
+        }
+        Some(Update {
+            config,
             autostart: gtk::checked(start_at_login),
             projects: gtk::checked(enable_projects),
         })

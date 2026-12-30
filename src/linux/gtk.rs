@@ -40,6 +40,7 @@ unsafe extern "C" {
     fn gtk_widget_show_all(widget: Widget);
     fn gtk_widget_set_sensitive(widget: Widget, sensitive: c_int);
     fn gtk_widget_set_visible(widget: Widget, visible: c_int);
+    fn gtk_widget_set_no_show_all(widget: Widget, no_show_all: c_int);
     fn gtk_menu_item_set_submenu(item: Widget, submenu: Widget);
     fn gtk_menu_item_set_label(item: Widget, label: *const c_char);
 
@@ -88,6 +89,7 @@ unsafe extern "C" {
     fn gtk_entry_set_activates_default(entry: Widget, setting: c_int);
     fn gtk_entry_get_text(entry: Widget) -> *const c_char;
     fn gtk_check_button_new_with_label(label: *const c_char) -> Widget;
+    fn gtk_radio_button_new_with_label_from_widget(group: Widget, label: *const c_char) -> Widget;
     fn gtk_toggle_button_set_active(button: Widget, active: c_int);
     fn gtk_toggle_button_get_active(button: Widget) -> c_int;
     fn gtk_spin_button_new_with_range(min: f64, max: f64, step: f64) -> Widget;
@@ -260,6 +262,11 @@ pub fn set_visible(widget: Widget, visible: bool) {
     unsafe { gtk_widget_set_visible(widget, visible as c_int) }
 }
 
+/// Leave `widget` out when its window shows everything in it.
+pub fn skip_show_all(widget: Widget) {
+    unsafe { gtk_widget_set_no_show_all(widget, 1) }
+}
+
 pub fn set_label(widget: Widget, label: &str) {
     let label = c(label);
     unsafe { gtk_menu_item_set_label(widget, label.as_ptr()) }
@@ -381,6 +388,32 @@ pub fn checkbox(label: &str, active: bool) -> Widget {
         let button = gtk_check_button_new_with_label(label.as_ptr());
         gtk_toggle_button_set_active(button, active as c_int);
         button
+    }
+}
+
+/// One of a set of choices. The first has no `group`; the others name it.
+pub fn radio(label: &str, group: Option<Widget>, active: bool) -> Widget {
+    let label = c(label);
+    let group = group.unwrap_or(ptr::null_mut());
+    unsafe {
+        let button = gtk_radio_button_new_with_label_from_widget(group, label.as_ptr());
+        if active {
+            gtk_toggle_button_set_active(button, 1);
+        }
+        button
+    }
+}
+
+pub fn on_toggled(button: Widget, callback: Callback, data: *mut c_void) {
+    unsafe {
+        g_signal_connect_data(
+            button,
+            c"toggled".as_ptr(),
+            callback as *const () as *const c_void,
+            data,
+            ptr::null(),
+            0,
+        );
     }
 }
 
