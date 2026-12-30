@@ -78,6 +78,8 @@ when the clock starts.
     **Clock out** stops it. They replace Pause and Resume.
   - Locking, sleep and the idle timeout also stop the clock. With the idle timeout
     off, a computer left awake and unlocked keeps counting until you clock out.
+  - A computer that wakes by itself doesn't count as you coming back. You are back
+    when you unlock it, or use the keyboard or mouse after it wakes.
   - When you come back after one of those stopped a running clock, what happens
     depends on how long you were away:
     - Under 3 minutes, the clock resumes and leaves the time away out.
@@ -88,12 +90,13 @@ when the clock starts.
     - After more than 4 hours you are clocked out. Click **Clock in** to start again.
   - Clicking **Clock in** while that question is open starts the clock from now and
     closes the question. On Windows and macOS, clocked then asks about the time you
-    skipped, for example "Were you working 12:00 PM-12:30 PM?", with **Count it** or
-    **Leave it out**. Linux leaves it out.
+    were away and the time since you got back, for example "Were you working 12:00
+    to 12:30 PM?", each with **Count it** or **Leave it out**. A stretch under a
+    minute is skipped. Linux leaves that time out.
   - If you use the computer and leave again without answering, the question closes and
-    clocked asks a new one when you return, however short the absence. Windows and
-    macOS also ask "Were you working ...?" about the earlier time. If nobody touched the
-    computer, for example because it woke by itself, the question just goes away.
+    clocked asks a new one when you return, however short the absence. After more
+    than 4 hours you are clocked out instead. Windows and macOS also ask "Were you
+    working ...?" about the earlier time.
   - Before you clock in and after you clock out, clocked never asks whether you're
     working.
   - Work hours are ignored, including hours a manager assigned. A team's inactivity
