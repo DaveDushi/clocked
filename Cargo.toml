@@ -1,6 +1,6 @@
 [package]
 name = "clocked"
-version = "0.1.32"
+version = "0.1.33"
 edition = "2021"
 description = "Automatic time tracker driven by power/session events"
 license = "MIT"
