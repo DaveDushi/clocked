@@ -90,20 +90,42 @@ export async function handleOwnManualSession(req: Request, url: URL, env: Env, u
   return handleManualSession(req, url, env, user.id, user.id, schedule.timezone, workScope(work.changes, target.selected || null), announce);
 }
 
+/** The same limit as MOBILE_SESSION_CAP_MS. Importing it would be circular. */
+const PHONE_LIMIT_MS = 8 * 60 * 60 * 1000;
+const CLOSED_SINCE = "SELECT start_utc, end_utc FROM sessions WHERE user_id = ?1 AND end_utc IS NOT NULL AND end_utc > ?2";
+/** Written as mobile_session_closed writes it, so a span keeps its start when the session closes. */
+const utcText = (ms: string) => `strftime('%Y-%m-%dT%H:%M:%fZ', (${ms}) / 1000.0, 'unixepoch')`;
+const WITH_RUNNING_PHONE = `${CLOSED_SINCE}
+  UNION ALL SELECT ${utcText("start_ms")}, ${utcText(`min(COALESCE(paused_ms, ?3), COALESCE(shift_start_ms, start_ms) + ${PHONE_LIMIT_MS})`)}
+    FROM mobile_session WHERE user_id = ?1 AND end_ms IS NULL`;
+
 /**
  * The account's worked time on every device from `since`, a device's local midnight
- * in milliseconds, merged so its day total matches the timesheet. Null for an instant
- * that cannot be today's midnight.
+ * in milliseconds, merged so each moment counts once. Null for an instant that cannot
+ * be today's midnight. `runningPhone` adds the open phone session up to its pause, its
+ * limit or `now`. The timesheet counts that session only once it has closed.
  */
-export async function workedSince(env: Env, userId: string, since: number, now: number): Promise<[number, number][] | null> {
+export function workedSinceQuery(
+  env: Env, userId: string, since: number, now: number, { runningPhone = false } = {},
+): D1PreparedStatement | null {
   // A local day is at most 25 hours long.
   if (!(since <= now && now - since <= 26 * 3_600_000)) return null;
-  const rows = await env.DB.prepare(
-    "SELECT start_utc, end_utc FROM sessions WHERE user_id = ? AND end_utc IS NOT NULL AND end_utc > ?",
-  ).bind(userId, new Date(since).toISOString()).all<{ start_utc: string; end_utc: string }>();
-  return mergeTimeIntervals((rows.results ?? []).map((row) => ({
+  const from = new Date(since).toISOString();
+  return runningPhone ? env.DB.prepare(WITH_RUNNING_PHONE).bind(userId, from, now) : env.DB.prepare(CLOSED_SINCE).bind(userId, from);
+}
+
+/** The rows of `workedSinceQuery`, merged and cut at `since`. */
+export function workedSpans(rows: readonly { start_utc: string; end_utc: string }[], since: number): [number, number][] {
+  return mergeTimeIntervals(rows.map((row) => ({
     start: Math.max(Date.parse(row.start_utc), since), end: Date.parse(row.end_utc),
   }))).map(({ start, end }) => [start, end]);
+}
+
+export async function workedSince(
+  env: Env, userId: string, since: number, now: number, options: { runningPhone?: boolean } = {},
+): Promise<[number, number][] | null> {
+  const query = workedSinceQuery(env, userId, since, now, options);
+  return query && workedSpans((await query.all<{ start_utc: string; end_utc: string }>()).results ?? [], since);
 }
 
 /**
@@ -115,7 +137,7 @@ export async function uploadedToday(url: URL, env: Env, userId: string, now = Da
   const since = url.searchParams.get("since");
   if (!since) return {};
   try {
-    const today = await workedSince(env, userId, Date.parse(since), now);
+    const today = await workedSince(env, userId, Date.parse(since), now, { runningPhone: true });
     return today ? { today } : {};
   } catch (e) {
     console.error("day total after upload failed:", String((e as Error)?.message ?? e));
@@ -125,7 +147,7 @@ export async function uploadedToday(url: URL, env: Env, userId: string, now = Da
 
 /** GET /desktop/today?since=<instant> for a computer's day total. */
 export async function handleDesktopToday(url: URL, env: Env, userId: string, now = Date.now()): Promise<Response> {
-  const spans = await workedSince(env, userId, Date.parse(url.searchParams.get("since") ?? ""), now);
+  const spans = await workedSince(env, userId, Date.parse(url.searchParams.get("since") ?? ""), now, { runningPhone: true });
   return spans ? json({ spans }) : json({ error: "invalid since" }, 400);
 }
 

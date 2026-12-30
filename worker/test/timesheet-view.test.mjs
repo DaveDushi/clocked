@@ -50,6 +50,20 @@ async function loaded(f, next) {
   await load;
 }
 
+test("a month already known stays usable while its answer is on the way", async () => {
+  const f = fixture();
+  await loaded(f, target());
+  f.view.select("2026-09-01");
+  const next = f.view.load(target("alice", "2026-10"), month(30, "2026-10"));
+  assert.ok(f.visible.data, "the page is told it need not show a loading state");
+  assert.deepEqual([f.visible.busy, f.visible.day], [false, ""]);
+  f.view.select("2026-10-01");
+  assert.equal(f.visible.day, "2026-10-01");
+  f.requests.at(-1).respond(month(120, "2026-10"));
+  await next;
+  assert.deepEqual([f.visible.data.totalMinutes, f.visible.day], [120, "2026-10-01"]);
+});
+
 test("month and account navigation only render the latest response", async () => {
   const f = fixture();
   const old = f.view.load(target());

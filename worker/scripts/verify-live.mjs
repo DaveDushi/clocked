@@ -17,12 +17,12 @@ const cli = resolve(root, "node_modules/wrangler/bin/wrangler.js");
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
 const listen = (server) => new Promise((done) => server.listen(0, "127.0.0.1", () => done(server.address().port)));
 
-// Stands in for Apple.
-const pushes = [];
+// Stands in for Apple. Background pushes to the app are kept apart from Lock Screen updates.
+const pushes = [], wakes = [];
 const apple = createServer(async (req, res) => {
   let body = "";
   for await (const chunk of req) body += chunk;
-  pushes.push({ path: req.url, headers: req.headers, aps: JSON.parse(body).aps });
+  (req.headers["apns-push-type"] === "background" ? wakes : pushes).push({ path: req.url, headers: req.headers, aps: JSON.parse(body).aps });
   res.writeHead(200).end();
 });
 const applePort = await listen(apple);
@@ -214,6 +214,24 @@ try {
   const stamps = pushes.map((push) => push.aps.timestamp);
   assert.ok(stamps.every((stamp, i) => !i || stamp > stamps[i - 1]), "timestamps increase");
 
+  // A finished computer session reaches the other devices and wakes the phone's closed app, once in twenty minutes.
+  await send("phone", "/mobile/push", { token: "cd".repeat(32), environment: "sandbox" });
+  const ended = Date.now(), upload = (end_reason, minutes) => send("laptop", "/sessions", { sessions: [{ id: "laptop-session-1", end_reason,
+    start_utc: new Date(ended - 3600e3).toISOString(), end_utc: new Date(ended - minutes * 60e3).toISOString() }] });
+  await upload("checkpoint", 1);
+  await upload("lock", 0);
+  assert.equal(await phone.next(), hint("sessions"));
+  for (let i = 0; i < 100 && !wakes.length; i++) await delay(20);
+  assert.deepEqual([wakes[0].path, wakes[0].headers["apns-topic"], wakes[0].aps],
+    ["/3/device/" + "cd".repeat(32), "com.easytomanage.clocked", { "content-available": 1 }]);
+  await upload("lock", 0);
+  await send("laptop", "/desktop/projects/switch", { scope: "", projectId: "research" });
+  assert.equal(await phone.next(), hint("projects"));
+  assert.equal(await laptop.next(), hint("projects"), "the laptop hears nothing about its own session");
+  await delay(300);
+  assert.equal(wakes.length, 1);
+  assert.deepEqual([phone.messages, laptop.messages], [[], []]);
+
   // A new team is announced once, after it has become a team.
   const operator = await connect("console", "/desktop/live");
   const created = await fetch(base + "/api/team/create", { method: "POST", body: JSON.stringify({ name: "Crew" }),
@@ -257,7 +275,7 @@ try {
   assert.equal(await phoneClose(), 4001);
   assert.notEqual(phone.ws.readyState, WebSocket.OPEN);
   for (const { token } of Object.values(devices)) assert.ok(!log.includes(token), "device token in the log");
-  assert.ok(!log.includes("ab".repeat(40)), "push token in the log");
+  for (const token of ["ab".repeat(40), "cd".repeat(32)]) assert.ok(!log.includes(token), "push token in the log");
   console.log(`PASS: live sync through the real Worker entry. Cross-device hint in ${elapsed} ms.`);
 } catch (error) {
   console.error(log);

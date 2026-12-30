@@ -5,7 +5,7 @@ import { testDatabase } from "./helpers/database.mjs";
 import { background, fakeLive } from "./helpers/live.mjs";
 
 const tables = [
-  "api_token", "live_activity", "project_change", "project_override", "projects", "tzav8", "tzav8_document",
+  "api_token", "live_activity", "device_push", "project_change", "project_override", "projects", "tzav8", "tzav8_document",
   "tzav8_part", "mobile_session", "sessions", "user_settings", "settings", "session_deletions", "activity_day",
 ];
 
@@ -18,6 +18,7 @@ function fixture(t) {
     sqlite.exec(`INSERT INTO user(id,name,email,emailVerified,createdAt,updatedAt) VALUES('${id}','${id}','${id}@example.test',1,1,1);
       INSERT INTO api_token(token,id,userId,createdAt) VALUES('token-${id}','${id}','${id}','now');
       INSERT INTO live_activity VALUES('${id}','shift','${id}','ab','sandbox',1);
+      INSERT INTO device_push VALUES('${id}','${id}','ab','sandbox',1);
       INSERT INTO projects(id,owner_user_id,name,created_by,created_at) VALUES('${id}','${id}','Project','${id}',1);
       INSERT INTO project_change(id,user_id,at_ms,project_id,created_at) VALUES('${id}','${id}',1,'${id}',1);
       INSERT INTO project_override VALUES('${id}','${id}',NULL,1,2,'${id}','${id}',1);

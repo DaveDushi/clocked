@@ -10,12 +10,13 @@ export function background() {
   };
 }
 
-/** Records what each account's object was asked to do. `push` can stand in for the real sender. */
-export function fakeLive(push = async () => {}) {
+/** Records what each account's object was asked to do. `push` and `wake` can stand in for the real senders. */
+export function fakeLive(push = async () => {}, wake = async () => {}) {
   const calls = [];
   const get = (user) => ({
-    notify: async (what) => { calls.push({ user, what }); },
+    notify: async (what, except) => { calls.push({ user, what, ...(except && { except }) }); },
     push: async (id, except, urgent) => { calls.push({ user: id, push: { except, urgent } }); return push(id, except, urgent); },
+    wake: async (id, except) => { calls.push({ user: id, wake: { except } }); return wake(id, except); },
     close: async (device) => { calls.push({ user, close: device }); },
     fetch: async (_url, init) => { calls.push({ user, connect: init.headers }); return new Response("connected"); },
   });

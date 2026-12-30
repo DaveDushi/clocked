@@ -1,4 +1,4 @@
-import { isKnownTimeZone, localYMD, wallToUtc } from "./time.js";
+import { isKnownTimeZone, localYMD, tzOffsetMs, wallToUtc } from "./time.js";
 import { createWorkspaceModel } from "./workspace-model.js";
 
 const calendar = createWorkspaceModel();
@@ -43,8 +43,9 @@ export function isValidTimeZone(value: unknown): value is string {
 
 /**
  * True only for the one cron minute represented by `now` in the schedule timezone.
- * Converting the configured wall time to UTC gives DST gaps/repeats one stable
- * instant: a skipped spring time rolls forward, and a repeated fall time occurs once.
+ * A send time that exists goes out at that time. A time a clock change skips goes out once,
+ * an hour later west of UTC and an hour earlier east of it. A repeated time goes out once,
+ * at its first occurrence.
  */
 export function isScheduleDue(schedule: SendSchedule, now: Date): boolean {
   if (schedule.day === 0) return false;
@@ -52,7 +53,14 @@ export function isScheduleDue(schedule: SendSchedule, now: Date): boolean {
   if (!calendar.matchesDelivery(date, schedule)) return false;
   const [y, m, d] = date.split("-").map(Number);
   const [hour, minute] = schedule.time.split(":").map(Number);
-  const due = wallToUtc(y, m, d, hour, minute, 0, schedule.timezone);
+  const wall = Date.UTC(y, m - 1, d, hour, minute);
+  const reads = (t: Date) => t.getTime() + tzOffsetMs(t, schedule.timezone) === wall;
+  let due = wallToUtc(y, m, d, hour, minute, 0, schedule.timezone);
+  // Beside a clock change a time near midnight can land on the neighbouring date, where this schedule
+  // is not due, so the report would never go out. Later in the day the first answer can be on the
+  // right date but an hour off. In both cases the offset found there gives the time meant.
+  const other = new Date(wall - tzOffsetMs(due, schedule.timezone));
+  if (deliveryDate(due, schedule.timezone) !== date || (!reads(due) && reads(other))) due = other;
   return Math.floor(due.getTime() / 60_000) === Math.floor(now.getTime() / 60_000);
 }
 

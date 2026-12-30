@@ -7,7 +7,7 @@ const MINUTE_MS = 60_000;
 export const MAX_UNKNOWN_TOKENS = 120;
 
 export interface DeviceRules {
-  /** Requests a minute from one address, counted before the token is read. */
+  /** Requests a minute from one address. A refusal here comes before any answer about the token. */
   ipLimit?: { key: string; max: number };
   /** Requests a minute from one account, counted before approval is checked. */
   userLimit?: { key: string; max: number };
@@ -34,11 +34,18 @@ export async function requireDevice(
 ): Promise<TokenOwner | Response> {
   const ip = clientIp(req);
   const allow = (key: string, max: number) => rateLimitAllowDurable(env.DB, key, max, MINUTE_MS);
-  if (ipLimit && !(await allow(ipLimit.key + ip, ipLimit.max))) return refuse("too many requests", 429);
-
   const token = bearerToken(req) ?? (bareToken ? req.headers.get("authorization") : null);
-  if (!token || token.length < MIN_TOKEN_LENGTH) return refuse("unauthorized", 401);
-  const owner = await tokenOwner(env, token);
+  const usable = token && token.length >= MIN_TOKEN_LENGTH ? token : null;
+  // Neither needs the other's answer, so they share one wait. The refusals keep their order,
+  // and a lookup that failed only counts once the address is allowed.
+  const lookup = usable ? tokenOwner(env, usable) : Promise.resolve(null);
+  const [addressAllowed] = await Promise.all([
+    ipLimit ? allow(ipLimit.key + ip, ipLimit.max) : true,
+    lookup.catch(() => null),
+  ]);
+  if (!addressAllowed) return refuse("too many requests", 429);
+  if (!usable) return refuse("unauthorized", 401);
+  const owner = await lookup;
   if (!owner) {
     // Counted after the lookup, so a signed-in device never pays for another one at its address.
     const allowed = ipLimit || await allow("unknown-token:" + ip, MAX_UNKNOWN_TOKENS);

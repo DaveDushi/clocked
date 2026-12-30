@@ -36,6 +36,7 @@ import {
 import { buildAndSendReport, buildTeamReport, sendScheduledReports } from "./email";
 import { handleActivityIngest } from "./activity";
 import { handleMobileActivity } from "./activity-push";
+import { handleMobilePush } from "./device-push";
 import { handleIngest } from "./ingest";
 import { announcer, closeLive, pushActivities, type Background } from "./live";
 import { handleLive } from "./live-connect";
@@ -657,7 +658,7 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
   if (req.method === "POST" && url.pathname === "/desktop/exchange") return handleDesktopExchange(req, env);
   if (req.method === "POST" && url.pathname === "/mobile/exchange") return handleMobileExchange(req, env);
   if (req.method === "POST" && url.pathname === "/mobile/disconnect") return handleMobileDisconnect(req, env, ctx);
-  if (url.pathname === "/mobile/sessions" || url.pathname === "/mobile/activity" || url.pathname === "/mobile/manual-session" || (url.pathname === "/mobile/hours" && req.method === "GET")) {
+  if (url.pathname === "/mobile/sessions" || url.pathname === "/mobile/activity" || url.pathname === "/mobile/push" || url.pathname === "/mobile/manual-session" || (url.pathname === "/mobile/hours" && req.method === "GET")) {
     const owner = await requireDevice(req, env, {
       bareToken: true, ipLimit: { key: "mobile:", max: 120 }, userLimit: { key: "mobile:user:", max: 120 },
     });
@@ -668,6 +669,7 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
       // The state may have changed before the server could reach this activity.
       return handleMobileActivity(req, env, owner, () => pushActivities(env, ctx, userId));
     }
+    if (url.pathname === "/mobile/push") return handleMobilePush(req, env, owner);
     if (url.pathname === "/mobile/manual-session") {
       const row = await env.DB.prepare("SELECT email FROM user WHERE id = ?").bind(userId).first<{ email: string }>();
       if (!row) return json({ error: "unauthorized" }, 401);
@@ -685,10 +687,11 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
       const legacy = owner.status === 401 && legacyBearerEnabled(env) && checkAuth(req, env);
       return legacy ? handleIngest(req, env, null) : owner;
     }
-    const { userId } = owner;
+    const { userId, deviceId } = owner;
     // Looking up the token recorded this device as connected, so only the switch can stop tracking.
     if (await getSetting(env, `user:${userId}:tracking`) === "off") return json({ error: "Tracking is turned off. Resume tracking in the dashboard to sync." }, 409);
-    return handleIngest(req, env, userId, () => uploadedToday(url, env, userId));
+    return handleIngest(req, env, userId, () => uploadedToday(url, env, userId),
+      () => announcer(env, ctx, deviceId)([userId], ["sessions"], { push: false, echo: false, wake: userId }));
   }
 
   // Daily app/project aggregates — per-account tokens only (no legacy unattributed path).

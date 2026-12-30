@@ -12,6 +12,23 @@ const between = (start, end) => {
   assert.ok(from >= 0 && to > from, "missing slice: " + start);
   return script.slice(from, to);
 };
+test("redrawing the page keeps the caret in the roster search box", () => {
+  const input = (value) => ({ dataset: { role: "search" }, value, selectionStart: 0, selectionEnd: 0, focused: false,
+    focus() { this.focused = true; document.activeElement = this; },
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; } });
+  const before = Object.assign(input("an"), { selectionStart: 2, selectionEnd: 2 });
+  let current = before;
+  const document = { title: "", activeElement: before, querySelectorAll: () => [] };
+  const main = { contains: (el) => el === current, querySelector: () => null, querySelectorAll: () => [current], focus() {},
+    set innerHTML(_) { current = input("an"); }, get innerHTML() { return ""; } };
+  runInNewContext(between("function wsRender()", "// Team timesheets") + "\nwsRender();", { document, Array,
+    window: { scrollY: 0, scrollTo() {} }, $: () => main, ws: { page: "timesheets", overview: null },
+    wsIsTeam: () => true, wsTeamHtml: () => "", wsStatsHtml: () => "", wsPersonalHtml: () => "", wsRenderRoster() {} });
+  assert.notEqual(current, before);
+  assert.equal(current.focused, true);
+  assert.deepEqual([current.selectionStart, current.selectionEnd], [2, 2]);
+});
+
 const minute = 60_000;
 const settle = async () => { for (let i = 0; i < 5; i++) await new Promise((done) => setImmediate(done)); };
 
@@ -40,6 +57,7 @@ function harness({ mode = "team", page = "timesheets", range = "2026" } = {}) {
       overview: null, overviewVersion: 0, personal: null, day: null, edit: null },
     wsDialogs: [], location: { search: "" }, console,
     document: { hidden: false, addEventListener(name, run) { listeners[name] = run; }, querySelector: () => null, querySelectorAll: () => [] },
+    setInterval(run) { h.tick = run; },
     MutationObserver: class { observe() {} }, wsInvalidateSettings() {}, wsLoadDelivery() {}, wsLoadPolicy() {},
     wsToday: () => ({ y: 2026, m: 10, d: 22 }), wsFeedback: () => true, wsSyncBusy() {}, wsRefreshDay() {}, wsRefreshSheet() {}, wsToast() {},
     wsShowMonth() {}, wsSyncUrl() {}, wsOpenDialog() {}, wsDialogHead: () => "", wsEsc: String, wsCanEdit: () => true, wsCanAdd: () => true, wsEditOverlap: () => null,
@@ -137,6 +155,34 @@ for (const mode of ["team", "worker"]) {
     await h.open("stats");
     assert.deepEqual(h.take(), []);
     assert.deepEqual([h.shown.at(-1), h.total()], [90, 90]);
+  });
+}
+
+for (const mode of ["team", "worker"]) {
+  test(`${mode}: a month seen in the last hour shows at once and is still asked for again`, async () => {
+    const h = harness({ mode });
+    const data = () => mode === "team" ? h.ws.overview : h.ws.personal;
+    const minutes = () => (data().members ? data().members[0].days : data().days).reduce((sum, day) => sum + day.minutes, 0);
+    const show = (period) => { h.ws.period = period; if (mode === "team") h.ws.overview = null; return h.context.wsLoadPage(); };
+    await h.open("timesheets");
+    h.worked.set("2026-09-10", 30);
+    await show("2026-09");
+    assert.deepEqual(h.take(), ["2026-10", "2026-09"]);
+    h.clock += 10 * minute;
+    h.worked.set("2026-10-05", 90);
+    let release;
+    h.hold = new Promise((done) => { release = done; });
+    const back = show("2026-10");
+    assert.deepEqual([data().period, minutes()], ["2026-10", 60], "the kept month is on screen before the answer");
+    assert.deepEqual(h.take(), ["2026-10"], "and the request has still been sent");
+    h.hold = null; release(); await back; await settle();
+    assert.equal(minutes(), 90);
+    h.clock += 61 * minute;
+    h.hold = new Promise((done) => { release = done; });
+    const old = show("2026-09");
+    assert.ok(!data() || data().period !== "2026-09", "a month kept for over an hour is not shown");
+    h.hold = null; release(); await old; await settle();
+    assert.deepEqual([data().period, minutes()], ["2026-09", 30]);
   });
 }
 
@@ -243,6 +289,66 @@ test("coming back to a tab reloads recent months, and all of them after an hour"
   assert.deepEqual(await back(60), year);
   h.context.document.hidden = true;
   assert.deepEqual(await back(60), [], "leaving the tab");
+});
+
+for (const mode of ["team", "worker"]) {
+  test(`${mode}: a timesheet left on screen reloads every five minutes, and only while nobody is working in it`, async () => {
+    const h = harness({ mode });
+    await h.open("timesheets");
+    h.take();
+    const tick = async (minutes) => { h.clock += minutes * minute; h.shown.length = 0; h.tick(); await settle(); return h.take(); };
+    assert.deepEqual(await tick(4), [], "too soon");
+    h.worked.set("2026-10-05", 90);
+    assert.deepEqual(await tick(1), ["2026-10"]);
+    assert.ok(!h.shown.includes("loading"));
+    assert.deepEqual(await tick(1), [], "counted from the last load");
+    h.context.document.activeElement = { tagName: "SELECT" };
+    for (const name of ["keydown", "input", "pointerdown"]) {
+      h.clock += 5 * minute;
+      h.listeners[name]();
+      assert.deepEqual(await tick(0), [], "someone just used the page");
+      assert.deepEqual(await tick(1), ["2026-10"], "a field that merely kept focus");
+    }
+    h.clock += 4 * minute;
+    h.context.wsDialogs.push({ id: "dlgDay" });
+    assert.deepEqual(await tick(1), [], "a dialog is open");
+    h.context.wsDialogs.length = 0;
+    h.context.document.hidden = true;
+    assert.deepEqual(await tick(1), [], "the tab is hidden");
+    h.context.document.hidden = false;
+    h.ws.period = "2026-09"; h.context.location.search = "?month=2026-09";
+    assert.deepEqual(await tick(1), [], "a past month does not change by itself");
+    h.ws.period = "2026-10"; h.context.location.search = "";
+    h.ws.page = "stats";
+    assert.deepEqual(await tick(1), [], "Stats is left alone");
+    h.ws.page = "timesheets";
+    assert.deepEqual(await tick(1), ["2026-10"]);
+    h.clock = Date.parse("2026-11-01T12:00:00Z");
+    h.context.wsToday = () => ({ y: 2026, m: 11, d: 1 });
+    assert.deepEqual(await tick(0), ["2026-11"], "the month turned over while it was open");
+  });
+}
+
+test("a timesheet that failed to load is tried again by itself", async () => {
+  const own = harness({ mode: "worker" });
+  own.offline = true;
+  await own.open("timesheets");
+  own.offline = false;
+  own.take();
+  own.clock += 5 * minute;
+  own.tick();
+  await settle();
+  assert.deepEqual(own.take(), ["2026-10"]);
+  assert.equal(own.ws.personal?.period, "2026-10");
+
+  const team = harness();
+  await team.open("timesheets");
+  team.take();
+  team.ws.busy = true; // As a member's month that failed to load leaves it.
+  team.clock += 5 * minute;
+  team.tick();
+  await settle();
+  assert.deepEqual(team.take(), ["2026-10"]);
 });
 
 test("Stats does not reuse a timesheet that has been open for a while", async () => {

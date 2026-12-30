@@ -1,6 +1,6 @@
 ﻿import { changesFor, scopedRows, workScope } from "./team-scope.js";
 import { unionMinutes } from "./session-intervals.js";
-import { wallToUtc } from "./time.js";
+import { localDayStartUtc } from "./time.js";
 import type { Env } from "./types";
 import { silent, type Announce } from "./live.js";
 import { isManagerRole } from "./memberships.js";
@@ -51,7 +51,7 @@ export async function handleWork(req: Request, env: Env, userId: string, desktop
   const [y,m,d] = body.date.split("-").map(Number);
   if (y < 2000 || new Date(Date.UTC(y,m-1,d)).toISOString().slice(0,10) !== body.date) return error("Invalid date.");
   let at: number;
-  try { at = wallToUtc(y,m,d,0,0,0,body.zone).getTime(); }
+  try { at = localDayStartUtc(body.date,body.zone).getTime(); }
   catch { return error("Invalid time zone."); }
   if (at > now) return error("Choose today or an earlier date.");
   const from = body.from || null;

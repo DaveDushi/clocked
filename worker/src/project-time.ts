@@ -1,4 +1,4 @@
-import { formatHM } from "./time.js";
+import { formatHM, localDateString } from "./time.js";
 import type { Env } from "./types";
 import { changesFor, scopedRows, workScope } from "./team-scope.js";
 
@@ -70,7 +70,9 @@ function summarize(pieces:Piece[], metadata:Map<string,Metadata>, recordedMinute
   const projectSpans = pieces.map(p => {
     const start = formatHM(new Date(p.start),p.startTimezone), end = formatHM(new Date(p.end),p.endTimezone);
     const {name,color} = label(p.projectId);
-    return { date:p.date, startMs:p.start,endMs:p.end,start,end,startMin:wallMinute(start),endMin:wallMinute(end)||1440,
+    // Where a clock change skips midnight, the day ends at what reads as 01:00.
+    const endMin = localDateString(new Date(p.end),p.endTimezone) !== p.date ? 1440 : wallMinute(end)||1440;
+    return { date:p.date, startMs:p.start,endMs:p.end,start,end,startMin:wallMinute(start),endMin,
       minutes:minutes.get(p)!,projectId:p.projectId,projectName:name,color,scope:p.scope ?? "", timezone:p.startTimezone };
   });
   return {projects,projectSpans};
@@ -122,9 +124,10 @@ export async function loadProjectTime(env:Env,user:string,org:string|undefined,a
     }
     for (const row of rows) metadata.set(row.id,row);
     const from = Math.min(...intervals.map(w => w.start)), to = Math.max(...intervals.map(w => w.end));
-    const changes = await db.prepare(`SELECT * FROM project_change WHERE user_id=? AND organization_id IS ? AND at_ms<? AND
-      (at_ms>=? OR at_ms=(SELECT max(at_ms) FROM project_change WHERE user_id=? AND organization_id IS ? AND at_ms<?))`)
-      .bind(user,scope || null,to,from,user,scope || null,from).all<Switch>();
+    // Starts at the last switch before the interval, which decides the project it opens with.
+    const changes = await db.prepare(`SELECT * FROM project_change WHERE user_id=?1 AND organization_id IS ?2 AND at_ms<?3 AND
+      at_ms>=coalesce((SELECT max(at_ms) FROM project_change WHERE user_id=?1 AND organization_id IS ?2 AND at_ms<?4),?4)`)
+      .bind(user,scope || null,to,from).all<Switch>();
     const overrides = await db.prepare("SELECT * FROM project_override WHERE user_id=? AND organization_id IS ? AND start_ms<? AND end_ms>?")
       .bind(user,scope || null,to,from).all<Override>();
     pieces.push(...partition(intervals,changes.results,overrides.results));

@@ -143,7 +143,7 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
     }
     if (writes.length) {
       const wrote = (await db.batch(writes)).map(result => result.meta.changes > 0);
-      if (wrote.includes(true)) announce([userId],["projects"],{urgent:true});
+      if (wrote.includes(true)) announce([userId],["projects"],{urgent:true,wake:userId});
       if (wrote.includes(false)) {
         // Someone saved one of these ids since the check above. Our own retry is fine.
         const stored = await savedSwitches(accepted);
@@ -197,8 +197,9 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
       .bind(id,scope ? null : userId,scope || null,project.name,project.color,userId,now)];
   if (!patch && !scope) writes.push(toggle(true));
   if (!patch && activate) writes.push(change(changeId,scope,id,atMs,b.atMs === undefined ? undefined : sentAtMs,afterId ?? undefined));
-  if (patch && archived && await current(scope) === id) writes.push(change(crypto.randomUUID(),scope,null,now));
+  const cleared = patch && archived && await current(scope) === id;
+  if (cleared) writes.push(change(crypto.randomUUID(),scope,null,now));
   await db.batch(writes);
-  announce(affected(scope),["projects"],{urgent:patch ? archived !== undefined : activate});
+  announce(affected(scope),["projects"],{urgent:patch ? archived !== undefined : activate,wake:cleared || (!patch && activate) ? userId : undefined});
   return Response.json({ project, reopened:!patch && !!match, activeProjectId:await current(scope) });
 }

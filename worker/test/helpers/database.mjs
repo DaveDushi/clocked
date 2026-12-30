@@ -36,7 +36,7 @@ export function testDatabase({ beforeMigration } = {}) {
           return { results, meta };
         },
         // D1 returns rows from run() and batch() too, but node:sqlite drops them.
-        async run() { return /\bRETURNING\b/.test(sql) ? this.all() : { meta: statement.run(...values) }; },
+        async run() { return /\bRETURNING\b/.test(sql) || /^\s*(SELECT|WITH)\b/i.test(sql) ? this.all() : { meta: statement.run(...values) }; },
       };
     },
   };
@@ -49,6 +49,33 @@ export function recordQueries(t, DB) {
   const prepare = DB.prepare;
   t.mock.method(DB, "prepare", (sql) => { queries.push(sql); return prepare(sql); });
   return queries;
+}
+
+/** Counts D1 round trips, one for each batch and each statement run alone, and the most that were open at once. */
+export function countTrips(t, DB) {
+  const counts = { trips: 0, together: 0 };
+  let inBatch = false, open = 0;
+  const { prepare, batch } = DB;
+  const enter = async (work) => {
+    counts.trips++;
+    counts.together = Math.max(counts.together, ++open);
+    // A short wait stands in for the network, so statements issued together overlap.
+    await new Promise((done) => setTimeout(done, 5));
+    try { return await work(); } finally { open--; }
+  };
+  t.mock.method(DB, "batch", (statements) => enter(async () => {
+    inBatch = true;
+    try { return await batch(statements); } finally { inBatch = false; }
+  }));
+  t.mock.method(DB, "prepare", (sql) => {
+    const statement = prepare(sql);
+    for (const method of ["first", "all", "run"]) {
+      const call = statement[method].bind(statement);
+      statement[method] = () => inBatch ? call() : enter(call);
+    }
+    return statement;
+  });
+  return counts;
 }
 
 /** The query plan, one step per line. */

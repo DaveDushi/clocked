@@ -41,11 +41,52 @@ export function isKnownTimeZone(tz: string): boolean {
   }
 }
 
-/** Offset (local - UTC) in ms for the given instant in `tz`. */
-export function tzOffsetMs(date: Date, tz: string): number {
+function intlOffsetMs(date: Date, tz: string): number {
   const p = Object.fromEntries(formatter("offset", tz).formatToParts(date).map((x) => [x.type, x.value]));
   const asUTC = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
   return asUTC - date.getTime();
+}
+
+// Asking Intl about every session is most of the cost of a report. A zone keeps
+// one offset for nearly every UTC day, so a day whose two ends agree is asked once.
+const DAY_MS = 86_400_000;
+const MAX_ZONE_DAYS = 50_000;
+/** Offset by zone and UTC day. Null for a day that holds a change. */
+const zoneDays = new Map<string, Map<number, number | null>>();
+let zoneDayCount = 0;
+
+/** Outside these years, and for an invalid date, Intl answers directly. */
+const usesDays = (ms: number) => ms >= 0 && ms < Date.UTC(2100, 0, 1);
+
+/** Offset of the whole second that holds `ms`. */
+function secondOffsetMs(ms: number, tz: string): number {
+  const day = Math.floor(ms / DAY_MS);
+  let known = zoneDays.get(tz)?.get(day);
+  if (known === undefined) {
+    // Asked before anything is stored, so an unknown zone throws every time.
+    const start = intlOffsetMs(new Date(day * DAY_MS), tz);
+    known = start === intlOffsetMs(new Date((day + 1) * DAY_MS), tz) ? start : null;
+    if (zoneDayCount >= MAX_ZONE_DAYS) {
+      zoneDays.clear();
+      zoneDayCount = 0;
+    }
+    const days = zoneDays.get(tz) ?? new Map<number, number | null>();
+    zoneDays.set(tz, days.set(day, known));
+    zoneDayCount++;
+  }
+  return known ?? intlOffsetMs(new Date(Math.floor(ms / 1000) * 1000), tz);
+}
+
+/** The instant moved by its zone offset, so its UTC fields read as the local wall clock. */
+function wallClock(date: Date, tz: string): Date {
+  return new Date(date.getTime() + secondOffsetMs(date.getTime(), tz));
+}
+
+/** Offset (local - UTC) in ms for the given instant in `tz`. */
+export function tzOffsetMs(date: Date, tz: string): number {
+  const ms = date.getTime();
+  // Intl reports whole seconds, so the instant's milliseconds have always come off the offset.
+  return usesDays(ms) ? secondOffsetMs(ms, tz) - ms % 1000 : intlOffsetMs(date, tz);
 }
 
 /** Convert a wall-clock time in `tz` to the corresponding UTC instant. */
@@ -64,6 +105,10 @@ export function wallToUtc(
 }
 
 export function localYMD(date: Date, tz: string): { y: number; m: number; d: number } {
+  if (usesDays(date.getTime())) {
+    const local = wallClock(date, tz);
+    return { y: local.getUTCFullYear(), m: local.getUTCMonth() + 1, d: local.getUTCDate() };
+  }
   const p = Object.fromEntries(formatter("ymd", tz).formatToParts(date).map((x) => [x.type, x.value]));
   return { y: +p.year, m: +p.month, d: +p.day };
 }
@@ -81,22 +126,52 @@ export function previousMonthPeriod(date: Date, tz: string): string {
   return `${py}-${String(pm).padStart(2, "0")}`;
 }
 
-/** The next local midnight (as a UTC instant) strictly after `date`. */
+/** The first instant of the local day after `date`'s. That is 01:00 where a clock change skips midnight. */
 export function nextLocalMidnightUtc(date: Date, tz: string): Date {
   const { y, m, d } = localYMD(date, tz);
-  const guess = Date.UTC(y, m - 1, d + 1, 0, 0, 0); // Date.UTC rolls over month/year
-  const off = tzOffsetMs(new Date(guess), tz);
-  return new Date(guess - off);
+  const sameDay = (ms: number) => {
+    const day = localYMD(new Date(ms), tz);
+    return day.y === y && day.m === m && day.d === d;
+  };
+  const startsNextDay = (ms: number) => ms > date.getTime() && !sameDay(ms) && sameDay(ms - 1);
+  const wall = Date.UTC(y, m - 1, d + 1); // Date.UTC rolls over month/year
+  // A clock change near midnight can give the first guess the wrong side's offset.
+  const first = wall - tzOffsetMs(new Date(wall), tz);
+  if (startsNextDay(first)) return new Date(first);
+  const second = wall - tzOffsetMs(new Date(first), tz);
+  if (startsNextDay(second)) return new Date(second);
+  let before = date.getTime(), after = before + 48 * 3_600_000;
+  while (after - before > 1) {
+    const middle = Math.floor((before + after) / 2);
+    if (sameDay(middle)) before = middle;
+    else after = middle;
+  }
+  return new Date(after);
 }
+
+/** The first instant of a calendar date ("YYYY-MM-DD") in `tz`, the same start of day that sessions are split at. */
+export function localDayStartUtc(date: string, tz: string): Date {
+  const [y, m, d] = date.split("-").map(Number);
+  // No clock change moves midday into another date.
+  return nextLocalMidnightUtc(wallToUtc(y, m, d - 1, 12, 0, 0, tz), tz);
+}
+
+const WEEKDAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September",
+  "October", "November", "December"];
 
 /** e.g. "Monday, June 29, 2026" */
 export function formatDateLabel(date: Date, tz: string): string {
-  return formatter("label", tz).format(date);
+  if (!usesDays(date.getTime())) return formatter("label", tz).format(date);
+  const local = wallClock(date, tz);
+  return `${WEEKDAYS[local.getUTCDay()]}, ${MONTHS[local.getUTCMonth()]} ${local.getUTCDate()}, ${local.getUTCFullYear()}`;
 }
 
 /** e.g. "10:00" (24-hour) */
 export function formatHM(date: Date, tz: string): string {
-  return formatter("hm", tz).format(date);
+  if (!usesDays(date.getTime())) return formatter("hm", tz).format(date);
+  const local = wallClock(date, tz);
+  return `${String(local.getUTCHours()).padStart(2, "0")}:${String(local.getUTCMinutes()).padStart(2, "0")}`;
 }
 
 export type ReportPeriod = {
@@ -141,9 +216,5 @@ export function reportPeriodTitle(period: string): string {
 
 export function reportBoundsUtc(period: string, timezone: string): { start: Date; end: Date } {
   const dates = reportDateBounds(period);
-  const convert = (date: string) => {
-    const [y, m, d] = date.split("-").map(Number);
-    return wallToUtc(y, m, d, 0, 0, 0, timezone);
-  };
-  return { start: convert(dates.start), end: convert(dates.end) };
+  return { start: localDayStartUtc(dates.start, timezone), end: localDayStartUtc(dates.end, timezone) };
 }

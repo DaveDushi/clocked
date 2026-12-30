@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { handleDesktopToday, uploadedToday } from "../.tmp-test/hours.js";
 import { handleIngest } from "../.tmp-test/ingest.js";
 import { handleManualSession } from "../.tmp-test/manual-session.js";
 import { MOBILE_SESSION_CAP_MS as CAP, capMobileSessions, handleMobileSessions } from "../.tmp-test/mobile-sessions.js";
 import { buildTimesheet } from "../.tmp-test/report.js";
-import { queryPlan, recordQueries, testDatabase } from "./helpers/database.mjs";
+import { countTrips, queryPlan, recordQueries, testDatabase } from "./helpers/database.mjs";
 
 const HOUR = 3600000;
 const T0 = Date.parse("2026-09-01T08:00:00.123Z");
@@ -53,6 +54,28 @@ test("start and stop use server time and retries change nothing", async (t) => {
   assert.deepEqual((await start(T0 + 2 * HOUR)).sessions, [done]);
   assert.deepEqual((await call(T0 + 2 * HOUR)).sessions, [done]);
   assert.equal((await sheet()).report.totalMinutes, 60);
+});
+
+test("each phone session request is one D1 round trip, except an edit", async (t) => {
+  const { env, sqlite } = fixture(t);
+  const counts = countTrips(t, env.DB);
+  let now = T0;
+  const request = async (action, id = A) => {
+    counts.trips = 0;
+    now += 60_000;
+    const { status } = await handleMobileSessions(new Request("https://clocked.test/mobile/sessions?since=" + (now - HOUR),
+      action ? { method: "POST", body: JSON.stringify({ action, id }) } : {}), env, "alice", now);
+    return [status, counts.trips];
+  };
+  assert.deepEqual(await request(), [200, 1]);
+  for (const action of ["start", "start", "pause", "resume"]) assert.deepEqual(await request(action), [200, 1], action);
+  const open = () => sqlite.prepare("SELECT id FROM mobile_session WHERE end_ms IS NULL").get()?.id;
+  assert.notEqual(open(), A, "resuming opened a new row");
+  assert.deepEqual(await request("stop", open()), [200, 1]);
+  assert.equal(open(), undefined);
+  sqlite.exec("INSERT INTO settings(key,value) VALUES('user:alice:tracking','off')");
+  assert.deepEqual(await request("start", B), [409, 1]);
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM mobile_session WHERE id = ?").get(B).n, 0);
 });
 
 test("the reply lists running, recent and unreviewed sessions without reading every old one", async (t) => {
@@ -304,6 +327,39 @@ test("original deadline closes a break or caps the resumed interval", async (t) 
     assert.equal(latest.needsReview, resume);
     assert.equal((await sheet()).report.totalMinutes, resume ? 420 : 60);
   }
+});
+
+test("a computer's day counts a running phone session up to now, its pause or the limit", async (t) => {
+  const { env, sqlite } = fixture(t);
+  const midnight = Date.parse("2026-09-01T00:00:00Z");
+  const since = new Date(midnight).toISOString();
+  const phone = async (now, body, user = "alice") => (await handleMobileSessions(
+    new Request("https://clocked.test/mobile/sessions?since=" + midnight, body ? { method: "POST", body: JSON.stringify(body) } : {}), env, user, now)).json();
+  const today = async (now, user = "alice") =>
+    (await (await handleDesktopToday(new URL("https://clocked.test/desktop/today?since=" + since), env, user, now)).json()).spans;
+
+  await phone(T0, { action: "start", id: A });
+  await phone(T0 + HOUR / 2, { action: "start", id: B }, "bob");
+  assert.deepEqual(await today(T0 + HOUR), [[T0, T0 + HOUR]]);
+  const upload = new URL("https://clocked.test/sessions?since=" + since);
+  assert.deepEqual((await uploadedToday(upload, env, "alice", T0 + HOUR)).today, [[T0, T0 + HOUR]]);
+  assert.deepEqual((await phone(T0 + HOUR)).today, [], "the phone adds its own running session");
+
+  await phone(T0 + HOUR, { action: "pause", id: A });
+  assert.deepEqual(await today(T0 + 2 * HOUR), [[T0, T0 + HOUR]]);
+  await phone(T0 + 2 * HOUR, { action: "resume", id: A });
+  assert.deepEqual(await today(T0 + 3 * HOUR), [[T0, T0 + HOUR], [T0 + 2 * HOUR, T0 + 3 * HOUR]]);
+
+  // Nothing has closed these sessions at their limit yet.
+  assert.deepEqual(await today(T0 + CAP + HOUR), [[T0, T0 + HOUR], [T0 + 2 * HOUR, T0 + CAP]]);
+  assert.deepEqual(await today(T0 + CAP + HOUR, "bob"), [[T0 + HOUR / 2, T0 + HOUR / 2 + CAP]]);
+
+  const queries = recordQueries(t, env.DB);
+  await today(T0 + 3 * HOUR);
+  assert.equal(queries.length, 1);
+  const plan = queryPlan(sqlite, queries[0]);
+  assert.match(plan, /COVERING INDEX idx_sessions_user_end \(user_id=\? AND end_utc>\?\)/);
+  assert.match(plan, /SEARCH mobile_session USING INDEX mobile_session_active \(user_id=\?\)/);
 });
 
 test("the phone's reply carries the day on every device when it names its midnight", async (t) => {

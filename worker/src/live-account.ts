@@ -1,13 +1,15 @@
 import { DurableObject } from "cloudflare:workers";
 import { ActivityPusher } from "./activity-push.js";
+import { PhoneWaker } from "./device-push.js";
 import { DEVICE_HEADER, type Part } from "./live.js";
 import type { Env } from "./types";
 
 const MAX_SOCKETS = 32;
 
-/** One per user. Holds the live sockets and sends that user's Lock Screen updates in order. */
+/** One per user. Holds the live sockets and sends that user's Lock Screen updates and background pushes. */
 export class LiveAccount extends DurableObject<Env> {
   private readonly activities = new ActivityPusher(this.env);
+  private readonly phones = new PhoneWaker(this.env, this.ctx.storage);
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -32,9 +34,10 @@ export class LiveAccount extends DurableObject<Env> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  notify(what: Part[]): void {
+  notify(what: Part[], exceptDeviceId: string | null = null): void {
     const hint = JSON.stringify({ type: "changed", what });
     for (const ws of this.open()) {
+      if (exceptDeviceId && this.ctx.getTags(ws).includes(exceptDeviceId)) continue;
       try { ws.send(hint); } catch { /* It dropped; the client reconnects and refreshes. */ }
     }
   }
@@ -45,6 +48,14 @@ export class LiveAccount extends DurableObject<Env> {
 
   push(userId: string, exceptDeviceId: string | null, urgent: boolean): Promise<void> {
     return this.activities.push(userId, exceptDeviceId, urgent);
+  }
+
+  wake(userId: string, exceptDeviceId: string | null): Promise<void> {
+    return this.phones.wake(userId, exceptDeviceId);
+  }
+
+  alarm(): Promise<void> {
+    return this.phones.due();
   }
 
   webSocketMessage(ws: WebSocket): void {

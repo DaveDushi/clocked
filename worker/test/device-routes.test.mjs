@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { runnerImport } from "vite";
-import { MAX_UNKNOWN_TOKENS } from "../.tmp-test/device-auth.js";
+import { MAX_UNKNOWN_TOKENS, requireDevice } from "../.tmp-test/device-auth.js";
 import { mintToken, revokeToken } from "../.tmp-test/tokens.js";
-import { queryPlan, recordQueries, testDatabase } from "./helpers/database.mjs";
+import { countTrips, queryPlan, recordQueries, testDatabase } from "./helpers/database.mjs";
 import { background, fakeLive } from "./helpers/live.mjs";
 
 const { module: { default: worker } } = await runnerImport("./src/index.ts", { configFile: false });
@@ -111,6 +111,24 @@ test("each device route limits addresses before it reads the token and accounts 
       assert.equal(await answer(route, "Bearer " + pending.token), limited, name + " limited before approval is checked");
     }
   }
+});
+
+test("the address limit and the token lookup share one round trip", async (t) => {
+  const { env, ann } = await fixture(t);
+  const check = () => requireDevice(new Request(base, { headers: { authorization: "Bearer " + ann.token, "cf-connecting-ip": ip } }), env,
+    { ipLimit: { key: "mobile:", max: 120 }, userLimit: { key: "mobile:user:", max: 120 } });
+  // The first request also records that the device was seen.
+  await check();
+  const counts = countTrips(t, env.DB);
+  assert.equal((await check()).userId, "ann");
+  assert.deepEqual(counts, { trips: 3, together: 2 });
+});
+
+test("when the database is down a route with an address limit still answers 429", async (t) => {
+  const { env, ann, answer } = await fixture(t);
+  t.mock.method(console, "error", () => {});
+  t.mock.method(env.DB, "prepare", () => { throw new Error("D1 is down"); });
+  for (const route of routes.filter((route) => route.ip)) assert.equal(await answer(route, "Bearer " + ann.token), limited, title(route));
 });
 
 test("the old shared token only uploads sessions, and only when it is turned on", async (t) => {

@@ -11,6 +11,7 @@ import { handleMobileHours } from "../.tmp-test/hours.js";
 import { handleWork } from "../.tmp-test/work-teams.js";
 import { changesFor, workScope } from "../.tmp-test/team-scope.js";
 import { getSelfEditPermission } from "../.tmp-test/worker-permissions.js";
+import { buildYearRecap } from "../.tmp-test/year-recap.js";
 
 const at = Date.parse("2025-01-02T09:00:00Z");
 const minute = 60000;
@@ -163,6 +164,54 @@ test("a move masks destination switches and overrides only for transferred work"
   assert.equal((await call("api/work",{...move,action:"apply",revision:preview.revision})).status,200);
   assert.deepEqual((await sheet("")).projects.map(p=>[p.name,p.minutes]),[["Shared",90]]);
   assert.deepEqual((await sheet("team")).projects,[]);
+});
+
+test("the timesheet, its CSV, the week, the overview and the year agree on a month that starts as the clocks change", async t => {
+  const zone = "Australia/Sydney", scope = {kind:"personal"};
+  for (const [months,start,end,minutes,monday] of [
+    [["2029-03","2029-04"],"2029-03-31T10:00:00Z","2029-03-31T16:00:00Z",[180,180],"2029-03-26"],
+    [["2028-09","2028-10"],"2028-09-30T12:00:00Z","2028-09-30T16:00:00Z",[120,120],"2028-09-25"],
+  ]) {
+    const {env,sqlite} = fixture(t);
+    sqlite.exec("DELETE FROM sessions; DELETE FROM org_time_policy; UPDATE work_change SET at_ms=0 WHERE user_id='u'");
+    const add = sqlite.prepare("INSERT INTO sessions(id,user_id,start_utc,end_utc,timezone) VALUES(?,'u',?,?,?)");
+    add.run("night",start,end,zone);
+    for (const [i,month] of months.entries()) {
+      const now = new Date(i ? months[1] + "-02T00:00:00Z" : end);
+      const sheet = await buildTimesheet({env,userId:"u",period:month,timezone:zone,now,scope,weekOf:monday});
+      const visible = sheet.report.days.reduce((sum,day) => sum + day.minutes,0);
+      assert.deepEqual([visible,sheet.report.totalMinutes,sheet.weekMinutes],[minutes[i],minutes[i],minutes[0] + minutes[1]],month);
+      assert.match(sheet.csv,new RegExp(`Total,${minutes[i] / 60}:00`),month);
+      const {members} = await buildTeamOverview(env,"team",month,zone,now);
+      assert.deepEqual(members.find(m => m.id === "u").days.map(d => d.minutes),[minutes[i]],month);
+    }
+    // A recap needs more days than one night, so ordinary ones are added a month earlier.
+    for (let day = 1; day <= 28; day++) for (const month of ["01","02"]) {
+      const date = months[0].slice(0,5) + month + "-" + String(day).padStart(2,"0");
+      add.run(date,date + "T01:00:00Z",date + "T02:00:00Z",zone);
+    }
+    const year = await buildYearRecap(env,"u",Number(months[0].slice(0,4)),zone,new Date("2030-01-01T00:00:00Z"));
+    assert.deepEqual(months.map(month => year.months[Number(month.slice(5)) - 1]),minutes);
+  }
+});
+
+test("hours moved from a day the clocks change split where that day starts", async t => {
+  for (const [zone,date,start,end,before,after] of [
+    ["Asia/Jerusalem","2025-10-26","2025-10-25T19:00:00Z","2025-10-26T02:00:00Z",120,300],
+    ["Australia/Sydney","2025-10-05","2025-10-04T12:00:00Z","2025-10-04T18:00:00Z",120,240],
+  ]) {
+    const {call,env,sqlite} = fixture(t);
+    sqlite.exec("DELETE FROM sessions; DELETE FROM work_change");
+    sqlite.prepare("INSERT INTO sessions(id,user_id,start_utc,end_utc,timezone) VALUES('night','u',?,?,?)").run(start,end,zone);
+    const move = {from:"",to:"team",zone,date};
+    const preview = await call("api/work",{...move,action:"preview"});
+    assert.equal(preview.minutes,after,zone);
+    assert.equal((await call("api/work",{...move,action:"apply",revision:preview.revision})).status,200);
+    const days = async org => (await buildTimesheet({env,userId:"u",period:"2025-10",timezone:zone,organizationId:org || undefined,
+      scope:workScope(await changesFor(env,"u"),org || null)})).recordedDays.map(d => [d.date,d.recordedMinutes ?? d.minutes]);
+    assert.deepEqual(await days(""),[[new Date(Date.parse(date) - 86400000).toISOString().slice(0,10),before]],zone);
+    assert.deepEqual(await days("team"),[[date,after]],zone);
+  }
 });
 
 test("moving hours brings their projects along, matched by name", async t => {

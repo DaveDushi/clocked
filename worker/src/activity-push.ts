@@ -8,6 +8,7 @@ import type { Env } from "./types";
 
 const TOPIC = "com.easytomanage.clocked.push-type.liveactivity";
 const HOSTS = { production: "https://api.push.apple.com", sandbox: "https://api.sandbox.push.apple.com" };
+export type ApnsHost = keyof typeof HOSTS;
 /** Swift's JSONDecoder counts dates in seconds from 2001-01-01. */
 const SWIFT_EPOCH = 978307200;
 const SIGNIN_KEY = "apns:signin";
@@ -25,7 +26,7 @@ interface ContentState {
   scope?: string;
 }
 
-interface ActivityRow { device_id: string; shift_id: string; token: string; environment: keyof typeof HOSTS }
+interface ActivityRow { device_id: string; shift_id: string; token: string; environment: ApnsHost }
 interface Signin { fingerprint: string; iat: number; jwt: string }
 
 const base64url = (bytes: Uint8Array) =>
@@ -60,6 +61,22 @@ export async function apnsSignin(env: Env, nowSeconds: number): Promise<string |
     WHERE json_extract(settings.value, '$.iat') <= ?3 OR json_extract(settings.value, '$.fingerprint') <> ?4`)
     .bind(SIGNIN_KEY, JSON.stringify(signin), nowSeconds - SIGNIN_SECONDS, fingerprint).run();
   return await usable() ?? signin.jwt;
+}
+
+/** Sends one push. `dead` means Apple no longer knows the token. Rejects when Apple cannot be reached. */
+export async function postApns(
+  env: Env, { token, environment }: { token: string; environment: ApnsHost }, signin: string, headers: Record<string, string>, body: unknown,
+): Promise<{ ok: boolean; dead: boolean }> {
+  const response = await fetch(`${env.APNS_HOST || HOSTS[environment]}/3/device/${token}`, {
+    method: "POST",
+    headers: { authorization: "bearer " + signin, "content-type": "application/json", ...headers },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const reply = await response.json<{ reason?: unknown }>().catch(() => null);
+  const reason = typeof reply?.reason === "string" ? reply.reason.slice(0, 64) : "";
+  if (!response.ok) console.error("apns rejected a push:", response.status, reason);
+  return { ok: response.ok, dead: !response.ok && (response.status === 410 || reason === "BadDeviceToken") };
 }
 
 async function contentState(env: Env, userId: string, shiftId: string, projects: ContentState, now: number): Promise<ContentState> {
@@ -163,19 +180,10 @@ export class ActivityPusher {
         : { "stale-date": Math.floor(((current.shiftStartMs ?? current.startMs) + MOBILE_SESSION_CAP_MS) / 1000) }),
       "content-state": state,
     };
-    const response = await fetch(`${this.env.APNS_HOST || HOSTS[row.environment]}/3/device/${row.token}`, {
-      method: "POST",
-      headers: {
-        authorization: "bearer " + signin, "content-type": "application/json",
-        "apns-push-type": "liveactivity", "apns-topic": TOPIC, "apns-priority": urgent || ended ? "10" : "5",
-      },
-      body: JSON.stringify({ aps }),
-      signal: AbortSignal.timeout(10_000),
-    });
-    const reply = await response.json<{ reason?: unknown }>().catch(() => null);
-    const reason = typeof reply?.reason === "string" ? reply.reason.slice(0, 64) : "";
-    if (!response.ok) console.error("apns rejected a push:", response.status, reason);
-    if (response.ok ? ended : response.status === 410 || reason === "BadDeviceToken") {
+    const { ok, dead } = await postApns(this.env, row, signin, {
+      "apns-push-type": "liveactivity", "apns-topic": TOPIC, "apns-priority": urgent || ended ? "10" : "5",
+    }, { aps });
+    if (ok ? ended : dead) {
       // The phone may have uploaded a newer token meanwhile. Only forget the one just used.
       await this.env.DB.prepare("DELETE FROM live_activity WHERE device_id = ? AND shift_id = ? AND token = ?")
         .bind(row.device_id, row.shift_id, row.token).run();

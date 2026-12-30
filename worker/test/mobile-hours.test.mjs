@@ -107,6 +107,18 @@ test("the week total comes from the same read and leaves the month as it was", a
   assert.deepEqual([count("FROM sessions"), count(primary), count("FROM work_member"), count("FROM work_change")], [1, 0, 1, 1]);
 });
 
+test("a month opens with the project picked last before it, and reads no older switch", async (t) => {
+  const { env, sqlite } = fixture(t);
+  sqlite.exec(`INSERT INTO projects(id,owner_user_id,name,created_by,created_at) VALUES('old','alice','Old','alice',1),('eve','alice','Eve','alice',1),('new','alice','New','alice',1)`);
+  const pick = sqlite.prepare("INSERT INTO project_change(id,user_id,at_ms,project_id,created_at) VALUES(?,'alice',?,?,1)");
+  for (const [project, at] of [["old", "2026-03-01T08:00:00Z"], ["eve", "2026-08-31T08:00:00Z"], ["new", "2026-09-01T10:00:00Z"]]) pick.run(project, Date.parse(at), project);
+  const queries = recordQueries(t, env.DB);
+  const { projects } = await buildTimesheet({ env, period: "2026-09", userId: "alice", timezone: "UTC", now: NOW, scope: { kind: "personal" } });
+  assert.deepEqual(projects.map((p) => [p.name, p.minutes]).sort(), [["Eve", 60], ["New", 240]]);
+  const plan = queryPlan(sqlite, queries.find((sql) => sql.startsWith("SELECT * FROM project_change")));
+  assert.match(plan, /project_change_time \(user_id=\? AND organization_id=\? AND at_ms>\? AND at_ms<\?\)/);
+});
+
 test("the selected team's sent date takes precedence over primary membership and still includes personal sends", async t => {
   const { env, sqlite, get, url } = fixture(t);
   sqlite.exec(`INSERT INTO organization(id,name,slug,metadata,createdAt) VALUES

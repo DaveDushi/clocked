@@ -144,7 +144,8 @@ function splitSessions(
       const startTime = formatHM(segStart, tz);
       const endTime = formatHM(segEnd, tz);
       const startMin = minutesFromMidnight(startTime);
-      const endMin = minutesFromMidnight(endTime) || 1440;
+      // Where a clock change skips midnight, the day ends at what reads as 01:00.
+      const endMin = segEnd.getTime() === midnight.getTime() ? 1440 : minutesFromMidnight(endTime) || 1440;
       sessions.push({
         id: row.id,
         date,

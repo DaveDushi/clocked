@@ -35,7 +35,7 @@ writeFileSync(config, JSON.stringify({
 }));
 function wrangler(args) {
   const result = spawnSync(process.execPath, [cli, ...args, "--config", config, "--persist-to", state], {
-    cwd: directory, encoding: "utf8", env: { ...process.env, WRANGLER_SEND_METRICS: "false" }, timeout: 60_000,
+    cwd: directory, encoding: "utf8", env: { ...process.env, WRANGLER_SEND_METRICS: "false" }, timeout: 180_000,
   });
   if (result.status !== 0) throw new Error(result.stdout + result.stderr);
 }
@@ -62,9 +62,10 @@ process.on("SIGINT", () => process.exit(0));
 process.on("SIGTERM", () => process.exit(0));
 const delay = (ms) => new Promise((done) => setTimeout(done, ms));
 const cookies = {};
+// No kept-alive connections: wrangler() blocks this process long enough for the server to close an idle one.
 async function api(actor, path, body) {
   return fetch(base + path, { method: body === undefined ? "GET" : "POST", headers: {
-    cookie: cookies[actor] || "", origin: base, "content-type": "application/json",
+    cookie: cookies[actor] || "", origin: base, "content-type": "application/json", connection: "close",
   }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
 }
 async function login(actor, email) {

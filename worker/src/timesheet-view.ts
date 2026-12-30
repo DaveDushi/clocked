@@ -39,11 +39,12 @@ export function createTimesheetView(options: Options) {
       options.selection(day, data);
     },
 
-    async load(next: Target): Promise<void> {
+    /** `known` is an earlier answer for a new target, shown until its own answer arrives. */
+    async load(next: Target, known: ViewData | null = null): Promise<void> {
       const same = target?.key === next.key;
       target = next;
       if (!same) {
-        data = null;
+        data = known;
         day = "";
         options.selection("", null);
       }

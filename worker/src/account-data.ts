@@ -45,6 +45,7 @@ export async function deleteUserClockedData(env: Env, userId: string, ctx?: Back
     forgetSeen(env, "userId = ?", userId),
     env.DB.prepare("DELETE FROM api_token WHERE userId = ?").bind(userId),
     env.DB.prepare("DELETE FROM live_activity WHERE user_id = ?").bind(userId),
+    env.DB.prepare("DELETE FROM device_push WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM project_change WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM project_override WHERE user_id = ?").bind(userId),
     env.DB.prepare("DELETE FROM projects WHERE owner_user_id = ?").bind(userId),

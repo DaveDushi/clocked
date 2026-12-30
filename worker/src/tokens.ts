@@ -156,7 +156,8 @@ export async function mintToken(env: Env, userId: string, name: string): Promise
  */
 export async function forgetActivities(env: Env, userId: string, deviceId: string | null): Promise<void> {
   try {
-    await env.DB.prepare("DELETE FROM live_activity WHERE user_id = ?1 AND (?2 IS NULL OR device_id = ?2)").bind(userId, deviceId).run();
+    await env.DB.batch(["live_activity", "device_push"].map((table) =>
+      env.DB.prepare(`DELETE FROM ${table} WHERE user_id = ?1 AND (?2 IS NULL OR device_id = ?2)`).bind(userId, deviceId)));
   } catch (e) {
     console.error("activity cleanup failed:", String((e as Error)?.message ?? e));
   }

@@ -256,11 +256,17 @@ $("workMove").onsubmit = event => {
 function wsLoadPage() {
   ws.loadedAt = Date.now();
   if (ws.page === "stats") return wsLoadYear();
-  if (wsIsTeam()) return wsLoadOverview(!!ws.overview && ws.overview.period === ws.period);
+  // A month seen in the last hour of this visit is shown at once, then replaced by the answer.
+  const seen = wsMonthCache().get(ws.period), kept = seen && Date.now() - seen.at < 3600000 ? seen.data : null;
+  if (wsIsTeam()) {
+    if (kept && ws.overview?.period !== ws.period) { ws.overview = kept; ws.overviewError = ""; wsRender(); }
+    return wsLoadOverview(!!ws.overview && ws.overview.period === ws.period);
+  }
+  if (kept && ws.personal?.period !== ws.period) { ws.personal = kept; ws.personalError = ""; wsRender(); }
   return personalView.load({
     key: ws.me.user.id + ":" + ws.period, period: ws.period, label: ws.me.user.email,
     hoursUrl: "/api/hours?period=" + ws.period + workQuery("&"), editUrl: "/api/manual-session" + workQuery("?")
-  });
+  }, kept);
 }
 /** Load every month the selected Stats dates touch. Months already loaded, here or for the timesheet, are reused. */
 async function wsLoadYear(force) {
@@ -465,6 +471,7 @@ function wsRender() {
   const oldWindow = oldChart ? oldChart.dataset.window : "", oldLeft = oldChart ? oldChart.scrollLeft : 0;
   const scrollY = window.scrollY;
   const focusKey = document.activeElement && main.contains(document.activeElement) ? document.activeElement.dataset.key || document.activeElement.dataset.role || "" : "";
+  const caret = focusKey === "search" ? [document.activeElement.selectionStart, document.activeElement.selectionEnd] : null;
   main.innerHTML = ws.page === "stats" ? wsStatsHtml() : wsIsTeam() ? wsTeamHtml() : wsPersonalHtml();
   if (ws.page === "timesheets" && wsIsTeam() && ws.overview) wsRenderRoster();
   const chart = main.querySelector(".ws-chart-scroll");
@@ -473,6 +480,7 @@ function wsRender() {
   if (focusKey) {
     const again = Array.from(main.querySelectorAll("[data-key], [data-role]")).find((el) => (el.dataset.key === focusKey || el.dataset.role === focusKey) && !el.disabled);
     (again || main).focus({ preventScroll: true });
+    if (again && caret && caret[0] != null) again.setSelectionRange(caret[0], caret[1]);
   }
 }
 
@@ -1993,11 +2001,21 @@ window.addEventListener("popstate", () => {
   wsRender(); wsLoadPage();
 });
 // A tab left open overnight should not show yesterday as today.
-document.addEventListener("visibilitychange", () => {
+document.addEventListener("visibilitychange", () => wsStaleCheck(false));
+// A timesheet that stays on screen follows the day too, while nobody is working in it.
+setInterval(() => wsStaleCheck(true), 60000);
+let wsTouched = 0;
+for (const name of ["keydown", "input", "pointerdown"]) document.addEventListener(name, () => { wsTouched = Date.now(); }, true);
+function wsStaleCheck(timer) {
   if (document.hidden || !ws.me || wsDialogs.length || $("workspace").classList.contains("hidden") || Date.now() - ws.loadedAt < 300000) return;
-  if (!new URLSearchParams(location.search).get("month")) ws.period = wsCurrentPeriod();
+  // Stats blanks while it reloads, and a redraw would move the caret or close an open list. A field
+  // keeps focus long after it was used, so only recent input counts. A save runs inside a dialog.
+  if (timer && (ws.page !== "timesheets" || Date.now() - wsTouched < 60000)) return;
+  const period = new URLSearchParams(location.search).get("month") ? ws.period : wsCurrentPeriod();
+  if (timer && period !== wsCurrentPeriod()) return;
+  ws.period = period;
   wsLoadPage();
-});
+}
 
 ` + PROJECT_SCRIPT + String.raw`
 function wsWorkspaceMemberships(me) {

@@ -138,7 +138,7 @@ test("every announced change reaches exactly the accounts it affects", async (t)
   assert.deepEqual(await hints(app("ann", "/mobile/sessions", { action: "stop", id })), []);
   assert.deepEqual(await hints(app("ann", "/mobile/sessions")), []);
   assert.deepEqual(await hints(app("ann", "/sessions", { sessions: [{ id: "desktop-session-1",
-    start_utc: "2026-09-13T09:00:00Z", end_utc: "2026-09-13T10:00:00Z" }] })), [], "desktop uploads run every minute");
+    start_utc: "2026-09-13T09:00:00Z", end_utc: "2026-09-13T10:00:00Z" }] })), [], "an old session is not news");
 
   // Active team and membership
   const all = ["ann:projects,sessions,policy"];
@@ -347,7 +347,7 @@ test("device routes keep their own refusal for a wrong token and for an account 
     ["/desktop/projects", 401], ["/mobile/projects", 401], ["/desktop/work", 401],
     ["/desktop/me", 403], ["/desktop/working-hours", 403], ["/desktop/inactivity", 403],
     ["/desktop/today?since=" + new Date(Date.now() - 3_600_000).toISOString(), 403],
-    ["/mobile/sessions", 403], ["/mobile/hours", 403], ["/mobile/manual-session", 403], ["/mobile/activity", 403],
+    ["/mobile/sessions", 403], ["/mobile/hours", 403], ["/mobile/manual-session", 403], ["/mobile/activity", 403], ["/mobile/push", 403],
     ["/sessions", 403, session], ["/activity", 403, { days: [] }],
   ];
   const request = (path, body) => app("ann", path, body);
@@ -399,9 +399,34 @@ test("an upload that names its day gets that day's total back", async (t) => {
   assert.equal(errors.mock.callCount(), 1);
 });
 
-test("one uploaded session costs six D1 round trips", async (t) => {
+test("a finished computer session is announced once, and never to the computer that sent it", async (t) => {
+  const { env, live, tokens, app, hints } = await fixture(t);
+  const now = Date.now(), hour = 3_600_000;
+  const session = (id, end, end_reason, start = end - hour) =>
+    ({ id, start_utc: new Date(start).toISOString(), end_utc: new Date(end).toISOString(), end_reason });
+  const upload = (...sessions) => hints(app("ann", "/sessions", { sessions }));
+  const start = now - 2 * hour;
+  assert.deepEqual(await upload(session("computer-1", now - 120_000, "checkpoint", start)), []);
+  assert.deepEqual(await upload(session("computer-1", now - 60_000, "checkpoint", start)), [], "a running session uploads every minute");
+  const closed = session("computer-1", now, "lock", start);
+  live.take();
+  assert.equal((await app("ann", "/sessions", { sessions: [closed] })).status, 200);
+  assert.deepEqual(live.take(), [{ user: "ann", what: ["sessions"], except: tokens.ann.id }]);
+  assert.deepEqual(await upload(closed), [], "a retried upload");
+  assert.deepEqual(await upload(session("computer-1", now - 60_000, "lock", start)), ["ann:sessions"], "its end moved");
+  assert.deepEqual(await upload(session("computer-old", now - 48 * hour, "lock")), [], "a history sent again");
+  assert.deepEqual(await upload(session("computer-2", now, undefined)), ["ann:sessions"], "older desktops gave no reason");
+  assert.deepEqual(await upload(session("computer-3", now, "checkpoint"), session("computer-4", now, "idle"), session("computer-5", now, "quit")), ["ann:sessions"]);
+
+  await env.DB.prepare("INSERT INTO session_deletions VALUES('computer-gone','ann','2026')").run();
+  assert.deepEqual(await upload(session("computer-gone", now, "lock")), [], "nothing was stored");
+  assert.equal((await app("boss", "/sessions", { sessions: [closed] })).status, 409);
+  assert.deepEqual(live.take(), [], "someone else's session");
+});
+
+test("one uploaded checkpoint costs six D1 round trips", async (t) => {
   const { env, app } = await fixture(t);
-  const upload = (id) => app("ann", "/sessions", { sessions: [{ id, start_utc: new Date(Date.now() - 7_200_000).toISOString(), end_utc: new Date().toISOString() }] });
+  const upload = (id) => app("ann", "/sessions", { sessions: [{ id, start_utc: new Date(Date.now() - 7_200_000).toISOString(), end_utc: new Date().toISOString(), end_reason: "checkpoint" }] });
   assert.equal((await upload("round-trip-1")).status, 200);
   let trips = 0;
   const { prepare, batch } = env.DB;

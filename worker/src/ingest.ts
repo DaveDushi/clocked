@@ -6,6 +6,8 @@ import type { Env, SessionIn } from "./types";
 export const MAX_SESSIONS_PER_REQUEST = 500;
 /** Reject sessions that claim to start more than this far in the future. */
 const MAX_FUTURE_MS = 24 * 60 * 60 * 1000;
+/** Only a session that ended this recently is worth telling the account's other devices about. */
+const RECENT_MS = 24 * 60 * 60 * 1000;
 /** Reject sessions older than this (bad client clocks / junk). */
 const MAX_AGE_MS = 3 * 365 * 24 * 60 * 60 * 1000;
 
@@ -19,12 +21,14 @@ const MAX_AGE_MS = 3 * 365 * 24 * 60 * 60 * 1000;
  *
  * Returns `accepted` ids so the desktop client only marks those as synced.
  * `extra` adds fields to a 200 reply and runs once the sessions are stored.
+ * `finished` runs once they are stored if one of an account's recent sessions has just ended.
  */
 export async function handleIngest(
   req: Request,
   env: Env,
   userId: string | null,
   extra: () => Promise<Record<string, unknown>> = async () => ({}),
+  finished: () => void = () => {},
 ): Promise<Response> {
   let body: unknown;
   try {
@@ -50,22 +54,27 @@ export async function handleIngest(
     return json({ error: "no valid sessions", accepted: [] as string[], upserted: 0 }, 400);
   }
 
-  // Who owns each id already, and which ids were deleted by a manager or the user.
+  // Who owns each id already and how it ended, and which ids were deleted by a manager or the user.
   const ownerById = new Map<string, string | null>();
+  const endById = new Map<string, { end: number; reason: string | null }>();
   const deletedIds = new Set<string>();
   const known = await env.DB.prepare(
-    `SELECT id, user_id, 0 AS gone FROM sessions WHERE id IN (SELECT value FROM json_each(?1))
-     UNION ALL SELECT id, NULL, 1 FROM session_deletions WHERE id IN (SELECT value FROM json_each(?1))`,
+    `SELECT id, user_id, end_utc, end_reason, 0 AS gone FROM sessions WHERE id IN (SELECT value FROM json_each(?1))
+     UNION ALL SELECT id, NULL, NULL, NULL, 1 FROM session_deletions WHERE id IN (SELECT value FROM json_each(?1))`,
   )
     .bind(JSON.stringify(valid.map((s) => s.id)))
-    .all<{ id: string; user_id: string | null; gone: number }>();
+    .all<{ id: string; user_id: string | null; end_utc: string | null; end_reason: string | null; gone: number }>();
   for (const row of known.results ?? []) {
     if (row.gone) deletedIds.add(row.id);
-    else ownerById.set(row.id, row.user_id);
+    else {
+      ownerById.set(row.id, row.user_id);
+      endById.set(row.id, { end: Date.parse(row.end_utc ?? ""), reason: row.end_reason });
+    }
   }
 
   const accepted: string[] = [];
   const stmts: D1PreparedStatement[] = [];
+  let ended = false;
 
   for (const s of valid) {
     if (deletedIds.has(s.id)) {
@@ -79,6 +88,10 @@ export async function handleIngest(
       if (owner != null && userId != null && owner !== userId) continue;
       if (owner != null && userId == null) continue; // legacy global token cannot steal
     }
+
+    // A running session uploads a "checkpoint" every minute. Retries and an old history sent again are not news either.
+    const endReason = sanitizeSessionReason(s.end_reason), end = Date.parse(s.end_utc), before = endById.get(s.id);
+    ended ||= endReason !== "checkpoint" && end > Date.now() - RECENT_MS && !(before?.end === end && before.reason === endReason);
 
     // Checked again here so a deletion that lands after the lookup is not undone.
     stmts.push(
@@ -98,7 +111,7 @@ export async function handleIngest(
         s.start_utc,
         s.end_utc,
         sanitizeSessionReason(s.start_reason),
-        sanitizeSessionReason(s.end_reason),
+        endReason,
         isValidTimeZone(s.timezone) ? s.timezone : null,
         userId,
       ),
@@ -115,6 +128,7 @@ export async function handleIngest(
   }
 
   await env.DB.batch(stmts);
+  if (ended && userId != null) finished();
 
   return json({ ok: true, upserted: stmts.length, accepted, ...await extra() });
 }
