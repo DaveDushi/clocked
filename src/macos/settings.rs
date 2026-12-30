@@ -1,12 +1,12 @@
 use super::{
     drawing::{color, rect, text},
     runloop::{self, with_state},
-    AppState,
+    AppState, THEMES,
 };
 use crate::{
     account, clock,
-    config::{ClockIn, Config},
-    edge::{RingStyle, ShowName},
+    config::ClockIn,
+    edge::{RailPrefs, RingStyle, ShowName},
     palette::{AMBER, INK},
     projects,
     settings_model::*,
@@ -31,7 +31,7 @@ struct Form {
     tab: Cell<Tab>,
     schedule: Cell<Schedule>,
     switches: Cell<Switches>,
-    projects_before: bool,
+    projects_before: Cell<bool>,
     managed: Cell<bool>,
     times: [Retained<NSTextField>; 2],
     server: Retained<NSTextField>,
@@ -62,24 +62,6 @@ fn time_value(input: &str) -> Result<String, &'static str> {
     Ok(format_hhmm(minutes))
 }
 
-/// Put the clock-in choice in `cfg`, and the personal hours where they apply.
-fn set_hours(
-    cfg: &mut Config,
-    switches: Switches,
-    managed: bool,
-    times: &[String; 2],
-) -> Result<(), &'static str> {
-    cfg.clock_in = switches.clock_in;
-    // Hidden in Manual, so kept as they were for a switch back.
-    if managed || switches.clock_in == ClockIn::Manual {
-        return Ok(());
-    }
-    cfg.work_start = time_value(&times[0])?;
-    cfg.work_end = time_value(&times[1])?;
-    cfg.work_days = switches.work_days();
-    Ok(())
-}
-
 impl Form {
     fn new(app: &AppState, mtm: MainThreadMarker) -> Self {
         let c = &app.core.config;
@@ -98,18 +80,17 @@ impl Form {
                 .iter()
                 .position(|n| *n == prefs.name)
                 .unwrap_or_default(),
-            theme: match app.theme.as_str() {
-                "light" => 1,
-                "dark" => 2,
-                _ => 0,
-            },
+            theme: THEMES
+                .iter()
+                .position(|theme| *theme == app.theme)
+                .unwrap_or_default(),
             days: selected_days(c),
         };
         let form = Self {
             tab: Cell::new(Tab::General),
             schedule: Cell::new(Schedule::from_config(c)),
             switches: Cell::new(switches),
-            projects_before: projects,
+            projects_before: Cell::new(projects),
             managed: Cell::new(false),
             times: std::array::from_fn(|_| NSTextField::new(mtm)),
             server: NSTextField::new(mtm),
@@ -125,6 +106,7 @@ impl Form {
             std::thread::spawn(move || {
                 account::fetch_and_cache(&config);
                 IDENTITY_READY.store(true, Ordering::Release);
+                dispatch2::DispatchQueue::main().exec_async(|| refresh_account(None));
             });
         }
         form
@@ -179,68 +161,52 @@ impl Form {
     }
 
     fn endpoint(&self) -> Result<String, &'static str> {
-        let s = self.server.stringValue().to_string();
-        let raw = s.trim();
-        if !raw.is_empty()
-            && (!raw.contains("://")
-                || !reqwest::Url::parse(raw).is_ok_and(|u| {
-                    matches!(u.scheme(), "http" | "https")
-                        && u.has_host()
-                        && u.username().is_empty()
-                        && u.password().is_none()
-                        && u.query().is_none()
-                        && u.fragment().is_none()
-                })
-                || raw.chars().any(char::is_whitespace))
-        {
-            self.tab.set(Tab::Account);
-            return Err("Enter a valid server URL.");
-        }
-        Ok(Config {
-            worker_url: raw.into(),
-            ..Default::default()
-        }
-        .effective_worker_url()
-        .into())
+        server_url(&self.server.stringValue().to_string())
+            .inspect_err(|_| self.tab.set(Tab::Account))
     }
 
     fn save(&self, app: &mut AppState) -> Result<(), &'static str> {
-        let mut cfg = app.core.config.clone();
-        cfg.worker_url = self.endpoint()?;
-        let token = self.token.stringValue().to_string();
-        if !token.trim().is_empty() {
-            cfg.bearer_token = token.trim().into();
-        }
         let switches = self.switches.get();
-        let schedule = self.schedule.get();
-        cfg.idle_timeout_secs = schedule.idle_secs;
-        cfg.target_hours = schedule.goal_hours;
-        let times = self.times.each_ref().map(|f| f.stringValue().to_string());
-        set_hours(&mut cfg, switches, self.managed.get(), &times)
-            .inspect_err(|_| self.tab.set(Tab::Hours))?;
-        let failed = "Couldn’t save settings.";
+        let cfg = edited_config(
+            app.core.config.clone(),
+            self.schedule.get(),
+            switches,
+            &self.endpoint()?,
+            &self.token.stringValue().to_string(),
+            self.managed.get(),
+            || {
+                let times = self.times.each_ref().map(|f| f.stringValue().to_string());
+                Ok([time_value(&times[0])?, time_value(&times[1])?])
+            },
+        )
+        .inspect_err(|_| self.tab.set(Tab::Hours))?;
         cfg.save().map_err(|e| {
             crate::logln!("settings save: {e}");
-            failed
+            "Couldn’t save settings."
         })?;
         let effects = app.core.reload();
         app.apply_effects(effects);
-        let prefs = app.board.rail.prefs;
-        if switches.rail == prefs.hidden {
-            app.setting(2).map_err(|_| failed)?;
-        }
-        if prefs.ring != RingStyle::ALL[switches.rail_ring] {
-            app.setting(10 + switches.rail_ring as isize)
-                .map_err(|_| failed)?;
-        }
-        if prefs.name != ShowName::ALL[switches.rail_name] {
-            app.setting(4 + switches.rail_name as isize)
-                .map_err(|_| failed)?;
-        }
-        app.setting(7 + switches.theme as isize)
-            .map_err(|_| failed)?;
-        if switches.projects != self.projects_before {
-            projects::set_enabled(&app.core.conn, switches.projects).map_err(|_| failed)?;
+        // The main settings are saved and live, so nothing below may stop the rest.
+        let mut all_saved = true;
+        let mut check = |what, result: rusqlite::Result<()>| {
+            if let Err(e) = result {
+                crate::logln!("settings save, {what}: {e}");
+                all_saved = false;
+            }
+        };
+        let prefs = RailPrefs {
+            hidden: !switches.rail,
+            ring: RingStyle::ALL[switches.rail_ring],
+            name: ShowName::ALL[switches.rail_name],
+        };
+        check("side rail", app.set_rail_prefs(prefs));
+        check("theme", app.set_theme(switches.theme));
+        if switches.projects != self.projects_before.get() {
+            let result = projects::set_enabled(&app.core.conn, switches.projects);
+            if result.is_ok() {
+                self.projects_before.set(switches.projects);
+            }
+            check("projects", result);
         }
         app.refresh_projects();
         app.start_sync(false);
@@ -248,6 +214,9 @@ impl Form {
             && app.set_start_at_login(switches.autostart) != switches.autostart
         {
             return Err("Couldn’t update login item.");
+        }
+        if !all_saved {
+            return Err("Some options weren’t saved.");
         }
         Ok(())
     }
@@ -488,53 +457,15 @@ mod tests {
             ("12:15 am", "00:15"),
             ("12:30PM", "12:30"),
             ("6:00 PM", "18:00"),
+            ("9:00 am", "09:00"),
             ("23:59", "23:59"),
             ("Off", ""),
             ("", ""),
         ] {
             assert_eq!(time_value(s).unwrap(), expected);
         }
-        for s in ["24:01", "13:00 pm", "00:00 am", "noon", "12:60"] {
+        for s in ["9", "24:01", "13:00 pm", "00:00 am", "noon", "12:60"] {
             assert!(time_value(s).is_err())
         }
-    }
-
-    #[test]
-    fn manual_saves_the_choice_and_keeps_the_loaded_hours() {
-        let loaded = Config {
-            work_start: "8:30".into(),
-            work_end: "16:45".into(),
-            work_days: vec!["tue".into()],
-            ..Default::default()
-        };
-        let mut switches = Switches {
-            days: selected_days(&loaded),
-            ..Default::default()
-        };
-        switches.toggle(Hit::Day(0));
-        let save = |mode, managed, times: [&str; 2]| {
-            let mut switches = switches;
-            switches.toggle(Hit::ClockIn(mode));
-            let mut cfg = loaded.clone();
-            set_hours(&mut cfg, switches, managed, &times.map(String::from)).map(|()| cfg)
-        };
-        let manual = Config {
-            clock_in: ClockIn::Manual,
-            ..loaded.clone()
-        };
-        // A time left half typed must not block a Save that ignores it.
-        for (managed, times) in [(false, ["9", "Off"]), (true, ["10:00", "18:00"])] {
-            assert_eq!(save(ClockIn::Manual, managed, times), Ok(manual.clone()));
-        }
-        assert!(save(ClockIn::Automatic, false, ["9", "Off"]).is_err());
-        let edited = save(ClockIn::Automatic, false, ["9:00 am", "Off"]).unwrap();
-        assert_eq!(edited.clock_in, ClockIn::Automatic);
-        assert_eq!(
-            (edited.work_start, edited.work_end),
-            ("09:00".into(), String::new())
-        );
-        assert_eq!(edited.work_days, ["Mon", "Tue"]);
-        let managed = save(ClockIn::Automatic, true, ["9", "Off"]);
-        assert_eq!(managed, Ok(loaded.clone()));
     }
 }

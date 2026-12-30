@@ -133,3 +133,6 @@ winresource = "0.1"
 opt-level = "z"
 lto = true
 strip = true
+
+[profile.release.package.clocked]
+opt-level = 3

@@ -40,6 +40,7 @@ use crate::ui::window::{invalidate, monitor_dpi, set_dwm_attribute, work_area, D
 
 const CLASS: PCWSTR = w!("ClockedFlyoutWindow");
 const TIMER_TICK: usize = 1;
+const LOGO: i32 = 20;
 
 /// Clicking the tray icon while the flyout is open deactivates it before the
 /// click reaches `toggle`, so a toggle this soon after hiding means "close".
@@ -80,6 +81,10 @@ fn with_flyout<R>(f: impl FnOnce(&mut Flyout) -> R) -> Option<R> {
     FLYOUT.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
 }
 
+pub fn is_visible() -> bool {
+    with_flyout(|f| f.visible).unwrap_or(false)
+}
+
 /// Open the flyout, or close it if it is open (or was dismissed by this click).
 /// `anchor_rect` is in physical screen pixels, as `tray::icon_rect` returns.
 pub fn toggle(
@@ -88,7 +93,7 @@ pub fn toggle(
     anchor_rect: Option<RECT>,
     snapshot: FlyoutSnapshot,
 ) -> bool {
-    if with_flyout(|f| f.visible).unwrap_or(false) {
+    if is_visible() {
         hide();
         return false;
     }
@@ -371,7 +376,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_ERASEBKGND => LRESULT(1),
         WM_TIMER if wp.0 == TIMER_TICK => {
-            if with_flyout(|f| f.visible).unwrap_or(false) {
+            if is_visible() {
                 arm_timer(hwnd);
                 invalidate(hwnd);
             }
@@ -492,6 +497,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 // ---------------------------------------------------------------------------
 
 struct Fonts {
+    logo: Vec<u8>,
     hero: HFONT,
     brand: HFONT,
     button: HFONT,
@@ -507,6 +513,7 @@ impl Fonts {
         let regular = "Segoe UI";
         let semibold = "Segoe UI Semibold";
         Self {
+            logo: crate::icon::render_icon_bgra(scale(LOGO, dpi) as usize, None),
             hero: create_font(regular, 30, 700, dpi),
             brand: create_font(regular, 15, 700, dpi),
             button: create_font(semibold, 13, 600, dpi),
@@ -697,14 +704,9 @@ impl Flyout {
 
     fn paint_header(&self, canvas: &mut Canvas, palette: &Palette) {
         let header = self.layout.header;
-        let logo = self.px(20);
+        let logo = self.px(LOGO);
         let logo_top = header.top + (header.bottom - header.top - logo) / 2;
-        canvas.draw_bgra(
-            header.left,
-            logo_top,
-            logo,
-            &crate::icon::render_icon_bgra(logo as usize, None),
-        );
+        canvas.draw_bgra(header.left, logo_top, logo, &self.fonts.logo);
         let title = RECT {
             left: header.left + logo + self.px(8),
             bottom: header.bottom - self.px(1),

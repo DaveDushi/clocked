@@ -7,6 +7,34 @@ use crate::db::{meta_get, meta_set};
 const HIDDEN: &str = "rail_hidden";
 const RING: &str = "rail_ring";
 const NAME: &str = "rail_name";
+pub const META_RAIL_POSITION: &str = "rail_position";
+pub const META_RAIL_PINNED: &str = "rail_pinned";
+
+#[cfg(any(windows, test))]
+#[derive(Default)]
+pub struct Placement {
+    pub anchor: Option<(i32, i32)>,
+    pub pinned: bool,
+}
+
+#[cfg(any(windows, test))]
+impl Placement {
+    pub fn load(conn: &Connection, prefs: RailPrefs) -> rusqlite::Result<Self> {
+        let anchor = meta_get(conn, META_RAIL_POSITION)?.and_then(|raw| {
+            let (x, y) = raw.split_once(',')?;
+            Some((x.parse().ok()?, y.parse().ok()?))
+        });
+        let pinned = meta_get(conn, META_RAIL_PINNED)?.as_deref() == Some("1");
+        if pinned && prefs.hidden {
+            // Older versions hid the rail without clearing the saved pin.
+            meta_set(conn, META_RAIL_PINNED, "0")?;
+        }
+        Ok(Self {
+            anchor,
+            pinned: pinned && !prefs.hidden,
+        })
+    }
+}
 
 /// When the closed rail shows the project's name.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -82,13 +110,61 @@ impl RailPrefs {
     pub fn save(self, conn: &Connection) -> rusqlite::Result<()> {
         meta_set(conn, HIDDEN, if self.hidden { "1" } else { "0" })?;
         meta_set(conn, RING, self.ring.key())?;
-        meta_set(conn, NAME, self.name.key())
+        meta_set(conn, NAME, self.name.key())?;
+        if self.hidden {
+            meta_set(conn, META_RAIL_PINNED, "0")?;
+        }
+        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::edge::{actions::Actions, RailAction};
+
+    #[test]
+    fn hiding_unpins_and_keeps_the_position_when_shown_again() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::init_schema(&conn).unwrap();
+        let mut actions = Actions::default();
+        actions.apply(&conn, RailAction::Moved(-1920, 400)).unwrap();
+        actions.apply(&conn, RailAction::Pinned(true)).unwrap();
+        let load = || Placement::load(&conn, RailPrefs::load(&conn).unwrap()).unwrap();
+        assert!(load().pinned);
+        for hidden in [true, false] {
+            RailPrefs {
+                hidden,
+                ..Default::default()
+            }
+            .save(&conn)
+            .unwrap();
+            assert_eq!(
+                meta_get(&conn, META_RAIL_PINNED).unwrap().as_deref(),
+                Some("0")
+            );
+            let placement = load();
+            assert!(!placement.pinned);
+            assert_eq!(placement.anchor, Some((-1920, 400)));
+        }
+    }
+
+    #[test]
+    fn startup_clears_a_stale_pin_on_a_hidden_rail() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::db::init_schema(&conn).unwrap();
+        meta_set(&conn, HIDDEN, "1").unwrap();
+        meta_set(&conn, META_RAIL_PINNED, "1").unwrap();
+        meta_set(&conn, META_RAIL_POSITION, "invalid,400").unwrap();
+        let prefs = RailPrefs::load(&conn).unwrap();
+        let placement = Placement::load(&conn, prefs).unwrap();
+        assert!(!placement.pinned);
+        assert_eq!(placement.anchor, None);
+        assert_eq!(
+            meta_get(&conn, META_RAIL_PINNED).unwrap().as_deref(),
+            Some("0")
+        );
+    }
 
     #[test]
     fn choices_are_remembered() {

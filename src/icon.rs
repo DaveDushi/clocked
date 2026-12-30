@@ -15,18 +15,16 @@ pub enum TrayState {
 
 impl TrayState {
     pub fn of(core: &DesktopState) -> Self {
-        if core.is_manual() {
-            if core.is_clocked_in() {
-                Self::ClockedIn
-            } else {
-                Self::ClockedOut
-            }
-        } else if core.is_paused() {
-            Self::Paused
-        } else if core.is_clocked_in() {
-            Self::Tracking
-        } else {
-            Self::Idle
+        Self::from_flags(core.is_manual(), core.is_paused(), core.is_clocked_in())
+    }
+
+    pub fn from_flags(manual: bool, paused: bool, clocked_in: bool) -> Self {
+        match (manual, paused, clocked_in) {
+            (true, _, true) => Self::ClockedIn,
+            (true, _, false) => Self::ClockedOut,
+            (false, true, _) => Self::Paused,
+            (false, false, true) => Self::Tracking,
+            (false, false, false) => Self::Idle,
         }
     }
 
@@ -152,6 +150,20 @@ fn seg_dist(px: f32, py: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_follows_the_flags() {
+        for (manual, paused, clocked_in, state) in [
+            (false, false, true, TrayState::Tracking),
+            (false, false, false, TrayState::Idle),
+            (false, true, true, TrayState::Paused),
+            (false, true, false, TrayState::Paused),
+            (true, false, true, TrayState::ClockedIn),
+            (true, false, false, TrayState::ClockedOut),
+        ] {
+            assert_eq!(TrayState::from_flags(manual, paused, clocked_in), state);
+        }
+    }
 
     #[test]
     fn icon_is_coloured_only_while_tracking() {

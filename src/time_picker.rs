@@ -11,34 +11,30 @@
 use crate::settings_model::format_hhmm;
 use crate::settings_model::step_to_multiple;
 
-use core::ffi::c_void;
+use crate::ui::gdi::{create_font, delete_fonts, scale, Canvas};
+use crate::ui::pointer::{client_cursor_pos, point_from, track_leave};
+use crate::ui::theme::{blend, colorref, AMBER, INK};
+use crate::ui::window::{
+    animations_enabled, invalidate, monitor_dpi, progress, set_dwm_attribute, wide, work_area,
+    DpiScope,
+};
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-use windows::core::{w, BOOL, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::core::{w, PCWSTR};
+use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DWMWINDOWATTRIBUTE,
+    DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateEllipticRgn,
-    CreateFontIndirectW, DeleteDC, DeleteObject, DrawTextW, EndPaint, GdiFlush, GetMonitorInfoW,
-    InvalidateRect, MonitorFromRect, ScreenToClient, SelectClipRgn, SelectObject, SetBkMode,
-    SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLEARTYPE_QUALITY,
-    DIB_RGB_COLORS, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, HBITMAP, HDC, HFONT,
-    HGDIOBJ, LOGFONTW, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
+    BeginPaint, CreateEllipticRgn, DeleteObject, EndPaint, MonitorFromRect, SelectClipRgn,
+    UpdateWindow, DT_CENTER, DT_VCENTER, HFONT, HGDIOBJ, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::{
-    GetDpiForMonitor, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT,
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
-};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_A, VK_BACK, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_LEFT, VK_P, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_TAB, VK_UP,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_A, VK_BACK, VK_DELETE, VK_DOWN,
+    VK_ESCAPE, VK_LEFT, VK_P, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -443,10 +439,9 @@ struct Picker {
 
 impl Picker {
     fn swing_progress(&self) -> f32 {
-        self.swing.get().map_or(1.0, |(start, _)| {
-            let t = (start.elapsed().as_secs_f32() / SWING_TIME.as_secs_f32()).min(1.0);
-            1.0 - (1.0 - t).powi(3)
-        })
+        self.swing
+            .get()
+            .map_or(1.0, |(start, _)| progress(start, SWING_TIME))
     }
 
     /// The time whose number the hand points at. A twelve-hour dial only has the
@@ -473,7 +468,7 @@ impl Picker {
     }
 
     /// Point the hand at the mouse. `fine` picks single minutes.
-    fn point_at(&self, pt: POINT, fine: bool) {
+    fn point_at(&self, pt: POINT, fine: bool) -> bool {
         let (dx, dy) = self.layout.get().centre_offset(pt);
         let time = self.time.get();
         let picked = match self.mode.get() {
@@ -486,11 +481,10 @@ impl Picker {
                 minute_at(dx, dy, if fine { 1 } else { 5 }).map(|minute| time / 60 * 60 + minute)
             }
         };
-        if let Some(time) = picked {
-            self.time.set(time);
-            self.picked.set(true);
-            self.swing.set(None);
-        }
+        let Some(time) = picked else { return false };
+        self.picked.set(true);
+        let changed = self.time.replace(time) != time;
+        self.swing.take().is_some() || changed
     }
 }
 
@@ -501,20 +495,9 @@ unsafe fn picker_ref<'a>(hwnd: HWND) -> Option<&'a Picker> {
 /// Size the popup for the monitor its anchor is on and move it there.
 unsafe fn place(hwnd: HWND, picker: &Picker) {
     let monitor = MonitorFromRect(&picker.anchor, MONITOR_DEFAULTTONEAREST);
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    let work = if GetMonitorInfoW(monitor, &mut info).as_bool() {
-        info.rcWork
-    } else {
-        picker.anchor
-    };
-    let (mut dpi, mut dpi_y) = (0u32, 0u32);
-    if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y).is_err() || dpi == 0 {
-        dpi = 96;
-    }
-    let layout = Layout::compute(dpi as i32, picker.twelve);
+    let work = work_area(monitor).unwrap_or(picker.anchor);
+    let dpi = monitor_dpi(monitor).unwrap_or(96);
+    let layout = Layout::compute(dpi, picker.twelve);
     picker.fonts.replace(Fonts::new(layout.dpi));
     picker.layout.set(layout);
     let (x, y) = popup_origin(
@@ -535,26 +518,6 @@ unsafe fn place(hwnd: HWND, picker: &Picker) {
     invalidate(hwnd);
 }
 
-/// Makes the current thread per-monitor DPI aware until dropped.
-struct DpiScope(DPI_AWARENESS_CONTEXT);
-
-impl DpiScope {
-    fn enter() -> Self {
-        Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
-    }
-}
-
-impl Drop for DpiScope {
-    fn drop(&mut self) {
-        // Null means the switch failed, so there is nothing to restore.
-        if !self.0 .0.is_null() {
-            unsafe {
-                SetThreadDpiAwarenessContext(self.0);
-            }
-        }
-    }
-}
-
 fn ensure_class(hinst: HINSTANCE) {
     use std::sync::Once;
     static REGISTER: Once = Once::new();
@@ -573,41 +536,13 @@ fn ensure_class(hinst: HINSTANCE) {
 
 /// Apply Windows 11 corners and border. Returns whether DWM draws the border.
 fn apply_chrome(hwnd: HWND, dark: bool) -> bool {
-    fn set<T>(hwnd: HWND, attr: DWMWINDOWATTRIBUTE, value: T) -> bool {
-        unsafe {
-            DwmSetWindowAttribute(
-                hwnd,
-                attr,
-                &value as *const T as *const c_void,
-                std::mem::size_of::<T>() as u32,
-            )
-            .is_ok()
-        }
-    }
-    set(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
-    set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as i32);
-    set(
+    set_dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND);
+    set_dwm_attribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark as i32);
+    set_dwm_attribute(
         hwnd,
         DWMWA_BORDER_COLOR,
         colorref(Palette::new(dark).border),
     )
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
-fn invalidate(hwnd: HWND) {
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
-}
-
-fn point_from(lp: LPARAM) -> POINT {
-    POINT {
-        x: (lp.0 & 0xFFFF) as i16 as i32,
-        y: ((lp.0 >> 16) & 0xFFFF) as i16 as i32,
-    }
 }
 
 fn shift_held() -> bool {
@@ -629,14 +564,7 @@ unsafe fn set_mode(hwnd: HWND, picker: &Picker, mode: Mode) {
     if picker.mode.replace(mode) == mode {
         return;
     }
-    let mut animate = BOOL(1);
-    let _ = SystemParametersInfoW(
-        SPI_GETCLIENTAREAANIMATION,
-        0,
-        Some(&mut animate as *mut BOOL as *mut c_void),
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-    );
-    if animate.as_bool() {
+    if animations_enabled() {
         picker.swing.set(Some((Instant::now(), from)));
         SetTimer(Some(hwnd), TIMER_ANIMATE, 10, None);
     } else {
@@ -699,7 +627,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let Layout { width, height, .. } = picker.layout.get();
             if let Some(mut canvas) = Canvas::new(width, height) {
                 paint(picker, &mut canvas);
-                let _ = BitBlt(hdc, 0, 0, width, height, Some(canvas.dc), 0, 0, SRCCOPY);
+                canvas.copy_to(hdc, 0, 0);
             }
             let _ = EndPaint(hwnd, &ps);
             LRESULT(0)
@@ -715,8 +643,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_MOUSEMOVE => {
             let pt = point_from(lp);
-            if picker.pressed.get() == Some(Hit::Dial) {
-                picker.point_at(pt, shift_held());
+            if picker.pressed.get() == Some(Hit::Dial) && picker.point_at(pt, shift_held()) {
                 invalidate(hwnd);
             }
             let hit = picker.layout.get().hit(pt);
@@ -724,13 +651,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 invalidate(hwnd);
             }
             if !picker.tracking_mouse.replace(true) {
-                let mut event = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: hwnd,
-                    dwHoverTime: 0,
-                };
-                let _ = TrackMouseEvent(&mut event);
+                track_leave(hwnd);
             }
             LRESULT(0)
         }
@@ -787,10 +708,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }
         WM_SETCURSOR if (lp.0 & 0xFFFF) as u32 == HTCLIENT => {
             // Sent before WM_MOUSEMOVE updates `hover`, so test the live position.
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = ScreenToClient(hwnd, &mut pt);
-            let over_target = picker.layout.get().hit(pt).is_some();
+            let over_target = picker.layout.get().hit(client_cursor_pos(hwnd)).is_some();
             let shape = if over_target { IDC_HAND } else { IDC_ARROW };
             SetCursor(LoadCursorW(None, shape).ok());
             LRESULT(1)
@@ -834,25 +752,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 // Theme
 // ---------------------------------------------------------------------------
 
-// Colours are 0xRRGGBB, which is also the DIB's native pixel layout.
-const AMBER: u32 = 0xF5A63C;
-/// Text on amber.
-const INK: u32 = 0x111216;
-
-fn colorref(rgb: u32) -> COLORREF {
-    COLORREF((rgb & 0xFF) << 16 | (rgb & 0xFF00) | (rgb >> 16) & 0xFF)
-}
-
-/// Mix `over` onto `under` with `alpha` in 0..=1.
-fn blend(under: u32, over: u32, alpha: f32) -> u32 {
-    let channel = |shift: u32| {
-        let a = ((under >> shift) & 0xFF) as f32;
-        let b = ((over >> shift) & 0xFF) as f32;
-        ((a + (b - a) * alpha).round() as u32) << shift
-    };
-    channel(16) | channel(8) | channel(0)
-}
-
 struct Palette {
     surface: u32,
     border: u32,
@@ -894,10 +793,6 @@ impl Palette {
 // Drawing
 // ---------------------------------------------------------------------------
 
-fn scale(logical: i32, dpi: i32) -> i32 {
-    (logical * dpi + 48) / 96
-}
-
 struct Fonts {
     readout: HFONT,
     /// Buttons and the selected ring's numbers.
@@ -921,155 +816,7 @@ impl Fonts {
 
 impl Drop for Fonts {
     fn drop(&mut self) {
-        for font in [self.readout, self.strong, self.outer, self.small] {
-            unsafe {
-                let _ = DeleteObject(HGDIOBJ(font.0));
-            }
-        }
-    }
-}
-
-fn create_font(face: &str, size: i32, weight: i32, dpi: i32) -> HFONT {
-    let mut lf = LOGFONTW {
-        lfHeight: -scale(size, dpi),
-        lfWeight: weight,
-        lfQuality: CLEARTYPE_QUALITY,
-        ..Default::default()
-    };
-    for (dst, src) in lf.lfFaceName.iter_mut().zip(face.encode_utf16()) {
-        *dst = src;
-    }
-    unsafe { CreateFontIndirectW(&lf) }
-}
-
-/// Off-screen 32-bit top-down surface. GDI draws the text; shapes are written
-/// straight to the pixels because GDI's own shapes are not anti-aliased.
-struct Canvas {
-    dc: HDC,
-    bitmap: HBITMAP,
-    old_bitmap: HGDIOBJ,
-    bits: *mut u32,
-    width: i32,
-    height: i32,
-}
-
-impl Canvas {
-    fn new(width: i32, height: i32) -> Option<Self> {
-        if width <= 0 || height <= 0 {
-            return None;
-        }
-        let info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: width,
-                biHeight: -height,
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        unsafe {
-            let mut bits: *mut c_void = std::ptr::null_mut();
-            let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
-            let dc = CreateCompatibleDC(None);
-            if dc.is_invalid() || bits.is_null() {
-                let _ = DeleteDC(dc);
-                let _ = DeleteObject(HGDIOBJ(bitmap.0));
-                return None;
-            }
-            let old_bitmap = SelectObject(dc, HGDIOBJ(bitmap.0));
-            SetBkMode(dc, TRANSPARENT);
-            Some(Self {
-                dc,
-                bitmap,
-                old_bitmap,
-                bits: bits as *mut u32,
-                width,
-                height,
-            })
-        }
-    }
-
-    fn pixels(&mut self) -> &mut [u32] {
-        unsafe {
-            // GDI batches drawing; finish it before touching the memory.
-            let _ = GdiFlush();
-            std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize)
-        }
-    }
-
-    /// Fill the shape where `distance` (signed, in pixels) is negative,
-    /// anti-aliasing its edge.
-    fn fill_shape(&mut self, bounds: RECT, color: u32, distance: impl Fn(f32, f32) -> f32) {
-        let (width, height) = (self.width, self.height);
-        let pixels = self.pixels();
-        for y in bounds.top.max(0)..bounds.bottom.min(height) {
-            for x in bounds.left.max(0)..bounds.right.min(width) {
-                let coverage = (0.5 - distance(x as f32 + 0.5, y as f32 + 0.5)).clamp(0.0, 1.0);
-                if coverage > 0.0 {
-                    let px = &mut pixels[(y * width + x) as usize];
-                    *px = blend(*px, color, coverage);
-                }
-            }
-        }
-    }
-
-    fn fill_rounded(&mut self, rect: RECT, radius: f32, color: u32) {
-        let half_w = (rect.right - rect.left) as f32 / 2.0;
-        let half_h = (rect.bottom - rect.top) as f32 / 2.0;
-        let (cx, cy) = (rect.left as f32 + half_w, rect.top as f32 + half_h);
-        self.fill_shape(rect, color, |x, y| {
-            let dx = (x - cx).abs() - (half_w - radius);
-            let dy = (y - cy).abs() - (half_h - radius);
-            dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - radius
-        });
-    }
-
-    fn fill_circle(&mut self, centre: (f32, f32), radius: f32, color: u32) {
-        self.fill_line(centre, centre, 2.0 * radius, color);
-    }
-
-    /// A line with round ends.
-    fn fill_line(&mut self, from: (f32, f32), to: (f32, f32), thickness: f32, color: u32) {
-        let radius = thickness / 2.0;
-        let bounds = RECT {
-            left: (from.0.min(to.0) - radius).floor() as i32 - 1,
-            top: (from.1.min(to.1) - radius).floor() as i32 - 1,
-            right: (from.0.max(to.0) + radius).ceil() as i32 + 1,
-            bottom: (from.1.max(to.1) + radius).ceil() as i32 + 1,
-        };
-        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-        let length_sq = (dx * dx + dy * dy).max(f32::EPSILON);
-        self.fill_shape(bounds, color, |x, y| {
-            let (px, py) = (x - from.0, y - from.1);
-            let t = ((px * dx + py * dy) / length_sq).clamp(0.0, 1.0);
-            (px - dx * t).hypot(py - dy * t) - radius
-        });
-    }
-
-    /// One line of text centred in `rect`.
-    fn text(&self, text: &str, rect: RECT, font: HFONT, color: u32) {
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        let mut rect = rect;
-        unsafe {
-            let old = SelectObject(self.dc, HGDIOBJ(font.0));
-            SetTextColor(self.dc, colorref(color));
-            let format = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-            DrawTextW(self.dc, &mut wide, &mut rect, format);
-            SelectObject(self.dc, old);
-        }
-    }
-}
-
-impl Drop for Canvas {
-    fn drop(&mut self) {
-        unsafe {
-            SelectObject(self.dc, self.old_bitmap);
-            let _ = DeleteDC(self.dc);
-            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
-        }
+        delete_fonts(&[self.readout, self.strong, self.outer, self.small]);
     }
 }
 
@@ -1084,9 +831,9 @@ fn paint(picker: &Picker, canvas: &mut Canvas) {
         bottom: layout.height,
         ..Default::default()
     };
-    canvas.pixels().fill(palette.surface);
+    canvas.clear(palette.surface);
     if !picker.native_border {
-        canvas.pixels().fill(palette.border);
+        canvas.clear(palette.border);
         let line = px(1);
         let inside = RECT {
             left: line,
@@ -1094,9 +841,15 @@ fn paint(picker: &Picker, canvas: &mut Canvas) {
             right: full.right - line,
             bottom: full.bottom - line,
         };
-        canvas.fill_rounded(inside, 0.0, palette.surface);
+        canvas.fill_rect(inside, palette.surface);
     }
-    canvas.text(picker.title, layout.title, fonts.small, palette.text_dim);
+    canvas.text(
+        picker.title,
+        layout.title,
+        fonts.small,
+        palette.text_dim,
+        DT_CENTER | DT_VCENTER,
+    );
     // Text sits a little high so it looks centred despite its descenders.
     let raised = |rect: RECT, by: i32| RECT {
         bottom: rect.bottom - px(by),
@@ -1107,6 +860,7 @@ fn paint(picker: &Picker, canvas: &mut Canvas) {
         raised(layout.colon, 6),
         fonts.readout,
         palette.text_dim,
+        DT_CENTER | DT_VCENTER,
     );
 
     let time = picker.time.get();
@@ -1121,7 +875,13 @@ fn paint(picker: &Picker, canvas: &mut Canvas) {
         let radius = px(if matches!(hit, Hit::Readout(_)) { 8 } else { 6 }) as f32;
         let mut button = |label: &str, font, (fill, text), rise| {
             canvas.fill_rounded(rect, radius, blend(fill, palette.text, shade));
-            canvas.text(label, raised(rect, rise), font, text);
+            canvas.text(
+                label,
+                raised(rect, rise),
+                font,
+                text,
+                DT_CENTER | DT_VCENTER,
+            );
         };
         let plain = (palette.button, palette.text);
         match hit {
@@ -1162,15 +922,15 @@ fn paint_dial(
     let unit = layout.dpi as f32 / 96.0;
     let centre = layout.dial_centre;
     let at = |(dx, dy): (f32, f32)| (centre.0 + dx * unit, centre.1 + dy * unit);
-    canvas.fill_circle(centre, DIAL_R * unit, palette.border);
-    canvas.fill_circle(centre, (DIAL_R - 1.0) * unit, palette.dial);
+    canvas.fill_circle(centre.0, centre.1, DIAL_R * unit, palette.border);
+    canvas.fill_circle(centre.0, centre.1, (DIAL_R - 1.0) * unit, palette.dial);
 
     // Under the numbers, so the inner ones stay readable when it crosses them.
     let hand = picker.hand();
     let tip = at(hand.offset());
     let radius = hand.disc_r() * unit;
     canvas.fill_line(centre, tip, 2.0 * unit, AMBER);
-    canvas.fill_circle(centre, HUB_R * unit, AMBER);
+    canvas.fill_circle(centre.0, centre.1, HUB_R * unit, AMBER);
 
     // While the mode changes, one set of numbers fades into the other.
     let mode = picker.mode.get();
@@ -1198,15 +958,21 @@ fn paint_dial(
                     bottom: (y + half - 0.5 * unit).round() as i32,
                 };
                 let color = blend(background, color, alpha);
-                canvas.text(&mark_label(mark, mode), rect, font, color);
+                canvas.text(
+                    &mark_label(mark, mode),
+                    rect,
+                    font,
+                    color,
+                    DT_CENTER | DT_VCENTER,
+                );
             }
         }
     };
     print(canvas, palette.dial, false);
 
-    canvas.fill_circle(tip, radius, AMBER);
+    canvas.fill_circle(tip.0, tip.1, radius, AMBER);
     if shown >= 1.0 && mode == Mode::Minutes && !picker.time.get().is_multiple_of(5) {
-        canvas.fill_circle(tip, 2.5 * unit, INK);
+        canvas.fill_circle(tip.0, tip.1, 2.5 * unit, INK);
     }
     // Reprint whatever the disc covers in dark ink.
     unsafe {
@@ -1288,6 +1054,51 @@ mod tests {
             assert_eq!(at(minute as f32, 1), Some(minute));
         }
         assert_eq!(at(59.6, 1), Some(0));
+    }
+
+    #[test]
+    fn dragging_only_redraws_for_a_new_time_or_interrupted_swing() {
+        let layout = Layout::compute(96, false);
+        let picker = Picker {
+            owner: HWND::default(),
+            reply_msg: 0,
+            field: 0,
+            anchor: RECT::default(),
+            title: "",
+            dark: false,
+            native_border: false,
+            twelve: false,
+            fonts: RefCell::new(Fonts::new(96)),
+            layout: Cell::new(layout),
+            time: Cell::new(0),
+            mode: Cell::new(Mode::Hours),
+            swing: Cell::new(None),
+            hover: Cell::new(None),
+            pressed: Cell::new(Some(Hit::Dial)),
+            picked: Cell::new(false),
+            tracking_mouse: Cell::new(true),
+            wheel_rest: Cell::new(0),
+        };
+        let hub = POINT {
+            x: layout.dial_centre.0 as i32,
+            y: layout.dial_centre.1 as i32,
+        };
+        assert!(!picker.point_at(hub, false));
+        assert!(!picker.picked.get());
+        let three = POINT {
+            x: hub.x + 87,
+            ..hub
+        };
+        assert!(picker.point_at(three, false));
+        assert_eq!(picker.time.get(), 180);
+        picker.picked.set(false);
+        assert!(!picker.point_at(three, false));
+        assert!(picker.picked.get());
+        picker
+            .swing
+            .set(Some((Instant::now(), Hand::at(0, Mode::Minutes))));
+        assert!(picker.point_at(three, false));
+        assert!(picker.swing.get().is_none());
     }
 
     #[test]

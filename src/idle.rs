@@ -81,9 +81,11 @@ mod linux_impl {
     use std::time::Duration;
 
     static START: Once = Once::new();
+    static LOGGED: Once = Once::new();
 
     unsafe extern "C" {
         fn clocked_idle_start() -> i32;
+        fn clocked_idle_unavailable() -> i32;
         fn clocked_idle_millis() -> u64;
     }
 
@@ -96,6 +98,14 @@ mod linux_impl {
                 );
             }
         });
+        // The monitor finds out on its own thread, so a later call sees it.
+        if unsafe { clocked_idle_unavailable() } != 0 {
+            LOGGED.call_once(|| {
+                crate::logln!(
+                    "Wayland idle monitor unavailable (no Wayland display or ext-idle-notify-v1); idle timeout disabled"
+                );
+            });
+        }
         Duration::from_millis(unsafe { clocked_idle_millis() })
     }
 }

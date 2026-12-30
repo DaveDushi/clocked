@@ -2,9 +2,8 @@
 
 use super::gtk;
 use crate::config::{ClockIn, Config};
+use crate::settings_model::{edited_config, Schedule, Switches, DAYS};
 use std::ffi::c_void;
-
-const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 pub(super) struct Update {
     pub config: Config,
@@ -34,21 +33,14 @@ unsafe extern "C" fn on_manual_toggled(button: gtk::Widget, data: *mut c_void) {
     widgets.show(gtk::checked(button));
 }
 
-/// `edited` holds what the dialog shows.
-fn edited_config(current: &Config, manual: bool, edited: Config) -> Config {
-    if !manual {
-        return Config {
-            clock_in: ClockIn::Automatic,
-            ..edited
-        };
-    }
-    // Greyed out in Manual, so kept as they were for a switch back.
-    Config {
-        clock_in: ClockIn::Manual,
-        work_start: current.work_start.clone(),
-        work_end: current.work_end.clone(),
-        work_days: current.work_days.clone(),
-        ..edited
+/// The dialog edits whole minutes, so seconds written by hand are kept until the
+/// number changes.
+fn idle_secs(current: u64, shown_minutes: f64, minutes: f64) -> u64 {
+    let (shown, minutes) = (shown_minutes.round() as u64, minutes.round() as u64);
+    if minutes == shown {
+        current
+    } else {
+        minutes * 60
     }
 }
 
@@ -79,7 +71,9 @@ pub(super) fn show(current: &Config, autostart: bool, projects: bool) -> Option<
 
     gtk::grid_attach(form, gtk::label("Idle timeout (minutes; 0 = off)"), 0, 2, 1);
     gtk::grid_attach(form, gtk::label("Daily goal (hours; 0 = hide)"), 1, 2, 1);
-    let idle = gtk::spin(0.0, 1440.0, 1.0, (current.idle_timeout_secs / 60) as f64, 0);
+    let idle_minutes = current.idle_timeout_secs.div_ceil(60) as f64;
+    let idle = gtk::spin(0.0, 1440.0, 1.0, idle_minutes, 0);
+    let shown_idle = gtk::spin_value(idle);
     let target = gtk::spin(0.0, 24.0, 0.25, current.target_hours, 2);
     gtk::grid_attach(form, idle, 0, 3, 1);
     gtk::grid_attach(form, target, 1, 3, 1);
@@ -110,11 +104,8 @@ pub(super) fn show(current: &Config, autostart: bool, projects: bool) -> Option<
     let day_row = gtk::box_layout(true, 10);
     let days: Vec<_> = DAYS
         .iter()
-        .map(|day| {
-            let active = current
-                .work_days
-                .iter()
-                .any(|configured| configured.eq_ignore_ascii_case(day));
+        .zip(current.selected_days())
+        .map(|(day, active)| {
             let button = gtk::checkbox(day, active);
             gtk::pack(day_row, button, false);
             button
@@ -170,29 +161,38 @@ pub(super) fn show(current: &Config, autostart: bool, projects: bool) -> Option<
 
     let response = gtk::dialog_run_modal(dialog);
     let update = if response == gtk::RESPONSE_ACCEPT {
-        let token_field = gtk::entry_text(token).trim().to_string();
-        let edited = Config {
-            worker_url: gtk::entry_text(worker_url).trim().to_string(),
+        let token_field = gtk::entry_text(token);
+        let mut existing = current.clone();
+        if token_field.trim().is_empty() {
             // A browser sign-in may have replaced the token while this was open.
-            bearer_token: if token_field.is_empty() {
-                Config::load().bearer_token
-            } else {
-                token_field
-            },
-            idle_timeout_secs: gtk::spin_value(idle).round() as u64 * 60,
-            target_hours: gtk::spin_value(target),
-            work_start: gtk::entry_text(work_start).trim().to_string(),
-            work_end: gtk::entry_text(work_end).trim().to_string(),
-            work_days: days
-                .iter()
-                .zip(DAYS)
-                .filter(|(button, _)| gtk::checked(**button))
-                .map(|(_, day)| day.to_string())
-                .collect(),
-            clock_in: current.clock_in,
+            existing.bearer_token = Config::load().bearer_token;
+        }
+        let schedule = Schedule {
+            idle_secs: idle_secs(current.idle_timeout_secs, shown_idle, gtk::spin_value(idle)),
+            goal_hours: gtk::spin_value(target),
+            ..Default::default()
         };
+        let switches = Switches {
+            clock_in: if gtk::checked(manual) {
+                ClockIn::Manual
+            } else {
+                ClockIn::Automatic
+            },
+            days: std::array::from_fn(|i| gtk::checked(days[i])),
+            ..Default::default()
+        };
+        let config = edited_config(
+            existing,
+            schedule,
+            switches,
+            &gtk::entry_text(worker_url),
+            &token_field,
+            false,
+            || Ok([work_start, work_end].map(|field| gtk::entry_text(field).trim().to_string())),
+        )
+        .expect("GTK saves the entered times as text");
         Some(Update {
-            config: edited_config(current, gtk::checked(manual), edited),
+            config,
             autostart: gtk::checked(start_at_login),
             projects: gtk::checked(enable_projects),
         })
@@ -208,41 +208,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manual_saves_the_choice_and_keeps_the_loaded_hours() {
-        let loaded = Config {
-            work_start: "8:30".into(),
-            work_end: "16:45".into(),
-            work_days: vec!["tue".into(), "Sun".into()],
-            ..Default::default()
-        };
-        let edited = Config {
-            worker_url: "https://x.example".into(),
-            bearer_token: "clk_new".into(),
-            idle_timeout_secs: 300,
-            target_hours: 6.5,
-            work_start: String::new(),
-            work_end: "18:00".into(),
-            work_days: vec!["Mon".into()],
-            clock_in: loaded.clock_in,
-        };
-
-        let manual = edited_config(&loaded, true, edited.clone());
-        let expected = Config {
-            clock_in: ClockIn::Manual,
-            work_start: "8:30".into(),
-            work_end: "16:45".into(),
-            work_days: vec!["tue".into(), "Sun".into()],
-            ..edited.clone()
-        };
-        assert_eq!(manual, expected);
-
-        // Back to Automatic from a saved Manual.
-        let automatic = edited_config(&manual, false, edited.clone());
-        assert_eq!(automatic, edited);
-        let still_manual = Config {
-            clock_in: ClockIn::Manual,
-            ..edited.clone()
-        };
-        assert_eq!(edited_config(&manual, false, still_manual), edited);
+    fn an_untouched_idle_timeout_keeps_its_seconds() {
+        assert_eq!(idle_secs(90, 2.0, 2.0), 90);
+        assert_eq!(idle_secs(45, 1.0, 1.0), 45);
+        assert_eq!(idle_secs(90, 2.0, 1.0), 60);
+        assert_eq!(idle_secs(90, 2.0, 0.0), 0);
+        // More than the field allows.
+        assert_eq!(idle_secs(90_000, 1440.0, 1440.0), 90_000);
     }
 }

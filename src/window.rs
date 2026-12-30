@@ -25,9 +25,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::{ShellExecuteW, NOTIFYICONDATAW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::desktop::{idle_warning_text, Effect};
-use crate::edge::actions::{Actions, Change, META_RAIL_PINNED, META_RAIL_POSITION};
-use crate::edge::{RailAction, RailPrefs};
+use crate::desktop::{idle_warning_text, Effect, POLICY_INTERVAL};
+use crate::edge::actions::{Actions, Change};
+use crate::edge::{Placement, RailAction, RailPrefs};
 use crate::events::{map_power, map_session, Action};
 use crate::flyout_model::{FlyoutAction, FlyoutSnapshot};
 use crate::icon::TrayState;
@@ -35,7 +35,7 @@ use crate::projects;
 use crate::tray::TrayIcons;
 use crate::ui::task_dialog;
 use crate::ui::theme::Theme;
-use crate::ui::window::{screen_reader_active, wide};
+use crate::ui::window::{screen_reader_active, wide, DpiScope};
 
 const CLASS_NAME: PCWSTR = w!("ClockedHiddenWindow");
 
@@ -65,13 +65,6 @@ const TIMER_SYNC: usize = 2;
 const TIMER_UPDATE_CHECK: usize = 3;
 /// Working hours starting, going idle and coming back.
 const TIMER_POLICY: usize = 4;
-const POLICY_INTERVAL_MS: u32 = 5_000;
-/// While the idle countdown is up, so that input takes it down promptly.
-const COUNTDOWN_INTERVAL_MS: u32 = 1_000;
-
-// Blocking-sync budget on shutdown/quit. Windows only guarantees a few seconds
-// after `WM_QUERYENDSESSION`, so keep this well under that.
-const SHUTDOWN_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 
 // How long a successful "up to date" result keeps showing before the tray menu
 // offers a manual re-check again.
@@ -93,6 +86,7 @@ struct AppState {
     core: crate::desktop::DesktopState,
     hwnd: HWND,
     nid: NOTIFYICONDATAW,
+    tray_current: bool,
     icons: TrayIcons,
     taskbar_created: u32,
     sync: crate::sync::Queue,
@@ -136,7 +130,9 @@ impl AppState {
         if std::mem::replace(&mut self.projects_in_use, in_use) != in_use {
             // Only taken from other apps while there is something to open.
             let works = unsafe {
-                if in_use {
+                if crate::paths::isolated() {
+                    false
+                } else if in_use {
                     let modifiers = MOD_CONTROL | MOD_ALT | MOD_NOREPEAT;
                     RegisterHotKey(Some(self.hwnd), HOTKEY_PROJECTS, modifiers, 'P' as u32)
                         .map_err(|e| crate::logln!("Ctrl+Alt+P is taken: {e}"))
@@ -148,10 +144,14 @@ impl AppState {
             };
             crate::edge::set_rail_hotkey(works);
         }
-        let today = projects::today(&self.core.conn, Utc::now()).unwrap_or_else(|e| {
-            crate::logln!("projects error: {e}");
+        let today = if in_use {
+            projects::today(&self.core.conn, Utc::now()).unwrap_or_else(|e| {
+                crate::logln!("projects error: {e}");
+                projects::Today::default()
+            })
+        } else {
             projects::Today::default()
-        });
+        };
         let tracking = self.core.is_clocked_in();
         let paused = self.core.is_paused();
         let goal = self.core.goal_minutes();
@@ -253,12 +253,24 @@ impl AppState {
     }
 
     fn update_tooltip(&mut self) {
-        let snapshot = self.flyout_snapshot();
-        self.nid.hIcon = self.icons.for_state(snapshot.state);
-        let tip = snapshot.state.tip(snapshot.today_secs);
-        crate::tray::set_tip(&mut self.nid, &tip);
-        crate::tray::modify(&self.nid);
-        crate::flyout::update_if_visible(snapshot);
+        let snapshot = crate::flyout::is_visible().then(|| self.flyout_snapshot());
+        let (state, today) = match &snapshot {
+            Some(s) => (s.state, s.today_secs),
+            None => (
+                TrayState::of(&self.core),
+                crate::db::today_total_secs(&self.core.conn, Utc::now()).unwrap_or(0),
+            ),
+        };
+        let old_icon = self.nid.hIcon;
+        let old_tip = self.nid.szTip;
+        self.nid.hIcon = self.icons.for_state(state);
+        crate::tray::set_tip(&mut self.nid, &state.tip(today));
+        if !self.tray_current || self.nid.hIcon != old_icon || self.nid.szTip != old_tip {
+            self.tray_current = crate::tray::modify(&self.nid);
+        }
+        if let Some(snapshot) = snapshot {
+            crate::flyout::update_if_visible(snapshot);
+        }
         self.refresh_projects();
     }
 
@@ -289,11 +301,7 @@ impl AppState {
     }
 
     fn show_idle_warning(&self, deadline: Option<chrono::DateTime<Utc>>) {
-        let interval = if deadline.is_some() {
-            COUNTDOWN_INTERVAL_MS
-        } else {
-            POLICY_INTERVAL_MS
-        };
+        let interval = self.core.policy_interval().as_millis() as u32;
         unsafe {
             SetTimer(Some(self.hwnd), TIMER_POLICY, interval, None);
         }
@@ -314,22 +322,15 @@ impl AppState {
     }
 
     fn start_sync(&mut self, manual: bool) {
-        if !self.core.config.is_configured() {
+        if let Err(text) = self.core.begin_sync(&mut self.sync) {
             if manual {
-                self.notify(
-                    "clocked",
-                    "Sign in first: click the clocked icon and choose Sign in.",
-                );
+                self.notify("clocked", text);
             }
             return;
         }
-        if !self.sync.begin() {
-            if manual {
-                self.notify("clocked", "Sync already in progress…");
-            }
-            return;
+        if crate::flyout::is_visible() {
+            crate::flyout::update_if_visible(self.flyout_snapshot());
         }
-        crate::flyout::update_if_visible(self.flyout_snapshot());
         let hwnd = self.hwnd.0 as isize;
         crate::sync::spawn(self.core.config.clone(), manual, move |result| unsafe {
             let hwnd = HWND(hwnd as *mut core::ffi::c_void);
@@ -338,17 +339,6 @@ impl AppState {
                 drop(Box::from_raw(ptr));
             }
         });
-    }
-
-    fn clock_out_blocking(&mut self, reason: &str) {
-        if !self.core.shutdown(reason) || !self.core.config.is_configured() {
-            return;
-        }
-        match crate::sync::run_blocking(&self.core.config, SHUTDOWN_SYNC_TIMEOUT, false) {
-            Ok(n) if n > 0 => crate::logln!("synced {n} item(s) before exit"),
-            Ok(_) => {}
-            Err(e) => crate::logln!("shutdown sync error: {e}"),
-        }
     }
 
     fn check_for_updates(&mut self, manual: bool) {
@@ -676,8 +666,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_WTSSESSION_CHANGE => {
             let effects = match map_session(wparam.0 as u32) {
-                Action::ClockIn(r) => (*ptr).core.wake(r),
-                Action::Close(r) => (*ptr).core.close_event(r),
+                Action::ClockIn(r) => {
+                    crate::edge::set_locked(false);
+                    (*ptr).core.wake(r)
+                }
+                Action::Close(r) => {
+                    crate::edge::set_locked(true);
+                    (*ptr).core.close_event(r)
+                }
                 Action::Ignore => Vec::new(),
             };
             apply_effects(ptr, effects);
@@ -737,6 +733,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             crate::edge::set_rail_prefs((*ptr).rail_prefs());
             (*ptr).do_sync();
             apply_effects(ptr, effects);
+            if wparam.0 != 0 {
+                (*ptr).notify(
+                    "clocked",
+                    "Settings saved, but some options could not be updated.",
+                );
+            }
             LRESULT(0)
         }
         WM_SIGN_IN => {
@@ -758,8 +760,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_QUERYENDSESSION => {
-            (*ptr).clock_out_blocking("shutdown");
+            (*ptr).core.shutdown_and_sync("shutdown");
             LRESULT(1)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 == 0 {
+                let effects = (*ptr).core.shutdown_cancelled();
+                apply_effects(ptr, effects);
+            }
+            LRESULT(0)
         }
         WM_TIMER => {
             match wparam.0 {
@@ -768,15 +777,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     apply_effects(ptr, effects);
                 }
                 TIMER_POLICY => {
+                    crate::edge::check_visibility();
                     let effects = (*ptr).core.policy_tick();
-                    if !effects.is_empty() {
+                    if effects.is_empty() {
+                        (*ptr).refresh_projects();
+                    } else {
                         apply_effects(ptr, effects);
                     }
-                    (*ptr).refresh_projects();
                 }
                 TIMER_SYNC => {
                     crate::sync::periodic_refresh();
-                    (*ptr).do_sync();
+                    if (*ptr).core.periodic_sync_due() {
+                        (*ptr).do_sync();
+                    }
                 }
                 TIMER_UPDATE_CHECK => (*ptr).check_for_updates(false),
                 _ => {}
@@ -874,7 +887,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_DESTROY => {
             let app = &mut *ptr;
-            app.clock_out_blocking("quit");
+            app.core.shutdown_and_sync("quit");
             crate::tray::remove(&app.nid);
             let _ = WTSUnRegisterSessionNotification(hwnd);
             let _ = UnregisterHotKey(Some(hwnd), HOTKEY_PROJECTS);
@@ -896,12 +909,18 @@ pub fn run() -> windows::core::Result<()> {
         // kernel releases the mutex automatically when the process exits (even on a
         // crash), so there is no stale lock to clean up. `_mutex` is held for the whole
         // process lifetime — dropping it early would release the guard.
-        let _mutex = CreateMutexW(None, true, w!("Local\\ClockedSingleInstance"))?;
+        let name = if crate::paths::isolated() {
+            w!("Local\\ClockedSingleInstanceDebug")
+        } else {
+            w!("Local\\ClockedSingleInstance")
+        };
+        let _mutex = CreateMutexW(None, true, name)?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             logln!("another instance is already running; exiting");
             return Ok(());
         }
 
+        let _dpi = DpiScope::enter();
         let hinstance = HINSTANCE(GetModuleHandleW(None)?.0);
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
@@ -939,6 +958,7 @@ pub fn run() -> windows::core::Result<()> {
             core,
             hwnd,
             nid,
+            tray_current: false,
             icons,
             taskbar_created,
             sync: Default::default(),
@@ -951,13 +971,12 @@ pub fn run() -> windows::core::Result<()> {
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
 
-        let meta = |key| crate::db::meta_get(&(*ptr).core.conn, key).ok().flatten();
-        let position = meta(META_RAIL_POSITION).and_then(|raw| {
-            let (x, y) = raw.split_once(',')?;
-            Some((x.parse().ok()?, y.parse().ok()?))
+        let prefs = (*ptr).rail_prefs();
+        let placement = Placement::load(&(*ptr).core.conn, prefs).unwrap_or_else(|e| {
+            crate::logln!("rail placement error: {e}");
+            Placement::default()
         });
-        let pinned = meta(META_RAIL_PINNED).as_deref() == Some("1");
-        crate::edge::restore_rail(position, pinned, (*ptr).rail_prefs());
+        crate::edge::restore_rail(placement.anchor, placement.pinned, prefs);
 
         // Apply the initial tracking state before adding the icon to the tray.
         let address = hwnd.0 as isize;
@@ -973,7 +992,12 @@ pub fn run() -> windows::core::Result<()> {
         crate::tray::add(&(*ptr).nid);
 
         let _ = SetTimer(Some(hwnd), TIMER_HEARTBEAT, 60_000, None);
-        let _ = SetTimer(Some(hwnd), TIMER_POLICY, POLICY_INTERVAL_MS, None);
+        let _ = SetTimer(
+            Some(hwnd),
+            TIMER_POLICY,
+            POLICY_INTERVAL.as_millis() as u32,
+            None,
+        );
         let _ = SetTimer(
             Some(hwnd),
             TIMER_SYNC,

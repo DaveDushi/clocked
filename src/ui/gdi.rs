@@ -152,6 +152,19 @@ fn rounded_distance(rect: RECT, radius: f32) -> impl Fn(f32, f32) -> f32 {
     }
 }
 
+/// Like palette::blend for fractional overlays, without three round calls per pixel.
+fn overlay_pixel(under: u32, over: u32, alpha: f32) -> u32 {
+    let channel = |shift: u32| {
+        let a = ((under >> shift) & 0xff) as f32;
+        let b = ((over >> shift) & 0xff) as f32;
+        let value = a + (b - a) * alpha;
+        // Doubling is exact. Keep the half bit for rounding up, even at the
+        // f32 just below 0.5 where adding 0.5 would round to 1.0.
+        ((value * 2.0) as u32).div_ceil(2) << shift
+    };
+    channel(16) | channel(8) | channel(0)
+}
+
 /// Off-screen 32-bit top-down surface. GDI draws the text; shapes are written
 /// straight to the pixels because GDI's own shapes are not anti-aliased.
 pub struct Canvas {
@@ -285,6 +298,24 @@ impl Canvas {
         });
     }
 
+    /// A line with round ends.
+    pub fn fill_line(&mut self, from: (f32, f32), to: (f32, f32), thickness: f32, color: u32) {
+        let radius = thickness / 2.0;
+        let bounds = RECT {
+            left: (from.0.min(to.0) - radius).floor() as i32 - 1,
+            top: (from.1.min(to.1) - radius).floor() as i32 - 1,
+            right: (from.0.max(to.0) + radius).ceil() as i32 + 1,
+            bottom: (from.1.max(to.1) + radius).ceil() as i32 + 1,
+        };
+        let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+        let length_sq = (dx * dx + dy * dy).max(f32::EPSILON);
+        self.fill_shape(bounds, color, |x, y| {
+            let (px, py) = (x - from.0, y - from.1);
+            let t = ((px * dx + py * dy) / length_sq).clamp(0.0, 1.0);
+            (px - dx * t).hypot(py - dy * t) - radius
+        });
+    }
+
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: u32) {
         let bounds = RECT {
             left: (cx - radius).floor() as i32 - 1,
@@ -374,7 +405,7 @@ impl Canvas {
                 below.copy_from_slice(above);
             } else {
                 for (px, over) in below.iter_mut().zip(above) {
-                    *px = blend(*px, *over, alpha);
+                    *px = overlay_pixel(*px, *over, alpha);
                 }
             }
         }
@@ -473,6 +504,51 @@ impl Drop for Canvas {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_preserves_the_endpoints_and_rounds_half_up() {
+        let mut target = Canvas::new(4, 4).unwrap();
+        let mut source = Canvas::new(4, 4).unwrap();
+        target.clear(0x112233);
+        source.clear(0xaabbcc);
+        target.overlay(&mut source, 0.0);
+        assert_eq!(target.pixels(), &[0x112233; 16]);
+        target.overlay(&mut source, 0.5);
+        assert_eq!(target.pixels(), &[0x5e6f80; 16]);
+        target.overlay(&mut source, 1.0);
+        assert_eq!(target.pixels(), source.pixels());
+    }
+
+    #[test]
+    fn fractional_overlay_matches_the_original_blend_for_every_channel_pair() {
+        for alpha in [
+            f32::EPSILON,
+            0.001,
+            0.07,
+            0.125,
+            0.25,
+            1.0 / 3.0,
+            0.5_f32.next_down(),
+            0.5,
+            0.5_f32.next_up(),
+            0.73,
+            0.85,
+            0.999,
+            1.0_f32.next_down(),
+        ] {
+            for a in 0..=255 {
+                for b in 0..=255 {
+                    let under = 0xff000000 | (b << 16) | (a << 8) | a;
+                    let over = (a << 16) | ((255 - b) << 8) | b;
+                    assert_eq!(
+                        overlay_pixel(under, over, alpha),
+                        blend(under, over, alpha),
+                        "{a} to {b} at {alpha}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn wrapped_height_grows_with_the_text_and_breaks_long_words() {

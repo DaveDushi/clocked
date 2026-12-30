@@ -18,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 /// Makes the current thread per-monitor DPI aware until dropped. The process has
 /// no DPI manifest, so windows created outside this scope are bitmap-stretched.
+/// The main loop holds a scope from before it creates the hidden tray window.
 pub struct DpiScope(DPI_AWARENESS_CONTEXT);
 
 impl DpiScope {

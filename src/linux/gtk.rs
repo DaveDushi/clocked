@@ -3,7 +3,7 @@
 //! The machine already provides these stable C libraries. Binding only the
 //! handful of functions clocked needs keeps compile time and binary size small.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CStr, CString};
 use std::process::{Command, Stdio};
 use std::ptr;
@@ -150,6 +150,7 @@ unsafe extern "C" {
         data: *mut c_void,
     ) -> c_uint;
     fn g_timeout_add(interval: c_uint, function: TimerCallback, data: *mut c_void) -> c_uint;
+    fn g_unix_signal_add(signum: c_int, handler: TimerCallback, data: *mut c_void) -> c_uint;
 }
 
 fn c(text: &str) -> CString {
@@ -164,8 +165,20 @@ pub fn main_loop() {
     unsafe { gtk_main() }
 }
 
+/// Leave the main loop, closing every open dialog without an answer first.
 pub fn quit() {
+    // Responding runs GTK callbacks, so nothing may be borrowed meanwhile.
+    for dialog in RUNNING.with_borrow(Vec::clone) {
+        unsafe { gtk_dialog_response(dialog, GTK_RESPONSE_NONE) }
+    }
     unsafe { gtk_main_quit() }
+}
+
+/// Run `callback` on the GTK thread, inside dialogs too, when `signum` arrives.
+pub fn on_signal(signum: i32, callback: TimerCallback, data: *mut c_void) {
+    unsafe {
+        g_unix_signal_add(signum, callback, data);
+    }
 }
 
 pub fn timer(seconds: u32, callback: TimerCallback, data: *mut c_void) {
@@ -303,8 +316,15 @@ pub fn dialog_default(dialog: Widget, response: i32) {
 pub fn dialog_run_modal(dialog: Widget) -> i32 {
     unsafe {
         gtk_widget_show_all(dialog);
-        gtk_dialog_run(dialog)
+        run_dialog(dialog)
     }
+}
+
+unsafe fn run_dialog(dialog: Widget) -> c_int {
+    RUNNING.with_borrow_mut(|running| running.push(dialog));
+    let response = gtk_dialog_run(dialog);
+    RUNNING.with_borrow_mut(Vec::pop);
+    response
 }
 
 pub fn destroy(widget: Widget) {
@@ -445,7 +465,11 @@ pub fn expander(label: &str, child: Widget) -> Widget {
 }
 
 pub fn indicator(menu: Widget, icon_name: &str, icon_theme_path: Option<&str>) -> Widget {
-    let id = c("clocked");
+    let id = c(if crate::paths::isolated() {
+        "clocked-debug"
+    } else {
+        "clocked"
+    });
     // The `-symbolic` suffix tells supporting tray hosts (including Omarchy's
     // Quickshell bar) to recolor the clock to the active theme foreground.
     let icon = c(icon_name);
@@ -623,6 +647,8 @@ fn prepare_prompt(dialog: Widget) {
 thread_local! {
     /// The dialog `choose` is waiting for, or null.
     static CHOICE: Cell<Widget> = const { Cell::new(ptr::null_mut()) };
+    /// Every dialog on screen, innermost last. A prompt can open over Settings.
+    static RUNNING: RefCell<Vec<Widget>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Make a running `choose` return `None`.
@@ -654,7 +680,7 @@ pub fn choose(title: &str, body: &str, choices: &[&str], default: usize) -> Opti
         gtk_dialog_set_default_response(dialog, default as c_int);
         gtk_widget_show_all(dialog);
         CHOICE.set(dialog);
-        let response = gtk_dialog_run(dialog);
+        let response = run_dialog(dialog);
         CHOICE.set(ptr::null_mut());
         gtk_widget_destroy(dialog);
         usize::try_from(response)

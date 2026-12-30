@@ -12,6 +12,7 @@
 
 static atomic_uint_fast64_t idle_since_ms = 0;
 static atomic_int monitor_started = 0;
+static atomic_int monitor_unavailable = 0;
 static struct wl_seat *seat = NULL;
 static struct ext_idle_notifier_v1 *notifier = NULL;
 
@@ -64,13 +65,17 @@ static const struct wl_registry_listener registry_listener = {
 static void *monitor_thread(void *unused) {
     (void)unused;
     struct wl_display *display = wl_display_connect(NULL);
-    if (display == NULL) return NULL;
+    if (display == NULL) {
+        atomic_store(&monitor_unavailable, 1);
+        return NULL;
+    }
 
     struct wl_registry *registry = wl_display_get_registry(display);
     wl_registry_add_listener(registry, &registry_listener, NULL);
     if (wl_display_roundtrip(display) < 0 || seat == NULL || notifier == NULL) {
         wl_registry_destroy(registry);
         wl_display_disconnect(display);
+        atomic_store(&monitor_unavailable, 1);
         return NULL;
     }
 
@@ -81,6 +86,7 @@ static void *monitor_thread(void *unused) {
     while (wl_display_dispatch(display) >= 0) {}
 
     atomic_store(&idle_since_ms, 0);
+    atomic_store(&monitor_unavailable, 1);
     ext_idle_notification_v1_destroy(notification);
     ext_idle_notifier_v1_destroy(notifier);
     wl_seat_destroy(seat);
@@ -99,6 +105,10 @@ int clocked_idle_start(void) {
     }
     pthread_detach(thread);
     return 0;
+}
+
+int clocked_idle_unavailable(void) {
+    return atomic_load(&monitor_unavailable);
 }
 
 uint64_t clocked_idle_millis(void) {

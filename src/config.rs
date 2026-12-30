@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Local, NaiveTime, Weekday};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 pub const DEFAULT_WORKER_URL: &str = "https://clocked.easytomanage.com";
 
@@ -25,8 +26,7 @@ impl ClockIn {
     }
 }
 
-// `Config::load` falls back to every default when the file fails to parse, so a
-// value this build does not know must not be an error.
+// Unknown modes from newer builds should still load as automatic.
 fn lenient_clock_in<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<ClockIn, D::Error> {
@@ -126,6 +126,65 @@ fn escape_toml(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
+fn from_toml_lenient(text: &str) -> Config {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    match toml::from_str::<Config>(text) {
+        Ok(config) => return config,
+        Err(e) => {
+            // The formatted error can include a legacy plaintext token.
+            if let Some(span) = e.span() {
+                logln!("config TOML error at byte {}", span.start);
+            } else {
+                logln!("config TOML error");
+            }
+        }
+    }
+    let Ok(mut kept) = toml::from_str::<toml::Table>(text) else {
+        return Config::default();
+    };
+    kept.retain(|key, value| {
+        let single = toml::Table::from_iter([(key.to_owned(), value.clone())]);
+        let valid = single.try_into::<Config>().is_ok();
+        if !valid {
+            logln!("config ignoring invalid key {key:?}");
+        }
+        valid
+    });
+    kept.try_into().unwrap_or_default()
+}
+
+fn load_file(path: &std::path::Path) -> Config {
+    match std::fs::read_to_string(path) {
+        Ok(text) => from_toml_lenient(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let cfg = Config::default();
+            let _ = std::fs::write(path, cfg.to_toml());
+            cfg
+        }
+        Err(e) => {
+            logln!("config unreadable: {e}");
+            Config::default()
+        }
+    }
+}
+
+/// Replace the file in one step, so that a crash cannot leave half of it. Where that
+/// is not possible, write to it directly.
+fn write_file(path: &std::path::Path, text: &str) -> std::io::Result<()> {
+    // Renaming would put a plain file where the link was.
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
+        let tmp = path.with_extension("toml.tmp");
+        if std::fs::write(&tmp, text)
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .is_ok()
+        {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(path, text)
+}
+
 impl Config {
     /// Load config, writing a commented default on first run if none exists.
     /// The bearer token is loaded from the platform credential store, with a
@@ -134,14 +193,7 @@ impl Config {
         let Some(path) = crate::paths::config_file() else {
             return Config::default();
         };
-        let mut cfg = match std::fs::read_to_string(&path) {
-            Ok(text) => toml::from_str(&text).unwrap_or_default(),
-            Err(_) => {
-                let cfg = Config::default();
-                let _ = std::fs::write(&path, cfg.to_toml());
-                cfg
-            }
-        };
+        let mut cfg = load_file(&path);
 
         let stored_token = crate::secret::load_token();
         if !stored_token.is_empty() {
@@ -201,16 +253,28 @@ impl Config {
     /// Write non-secret config to `config.toml` and the bearer token to the OS
     /// credential store.
     pub fn save(&self) -> std::io::Result<()> {
+        self.save_file()?;
+        crate::secret::save_token(&self.bearer_token)
+    }
+
+    pub fn save_file(&self) -> std::io::Result<()> {
         let path = crate::paths::config_file()
             .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no data dir"))?;
-        std::fs::write(path, self.to_toml())?;
-        crate::secret::save_token(&self.bearer_token)?;
-        Ok(())
+        write_file(&path, &self.to_toml())
     }
 
     /// True once both the endpoint and token are set.
     pub fn is_configured(&self) -> bool {
         !self.effective_worker_url().is_empty() && !self.bearer_token.trim().is_empty()
+    }
+
+    /// Scope cached data to the same server and sign-in without storing the token.
+    pub(crate) fn account_key(&self) -> String {
+        let mut hash = Sha256::new();
+        hash.update(self.effective_worker_url().trim_end_matches('/'));
+        hash.update([0]);
+        hash.update(self.bearer_token.as_bytes());
+        format!("{:x}", hash.finalize())
     }
 
     /// Sync endpoint to use. Empty configs and the old local-dev default fall
@@ -223,6 +287,15 @@ impl Config {
         } else {
             url
         }
+    }
+
+    /// The working days, Monday first. Unknown names are ignored.
+    pub fn selected_days(&self) -> [bool; 7] {
+        let mut days = [false; 7];
+        for day in self.work_days.iter().filter_map(|d| parse_weekday(d)) {
+            days[day.num_days_from_monday() as usize] = true;
+        }
+        days
     }
 
     /// Whether `now` falls inside the configured working hours.
@@ -257,6 +330,100 @@ fn is_local_dev_url(url: &str) -> bool {
 mod tests {
     use super::*;
     use chrono::TimeZone;
+
+    #[test]
+    fn only_a_missing_file_is_replaced_with_defaults() {
+        let path = crate::paths::data_dir().unwrap().join("first-run.toml");
+        assert_eq!(load_file(&path), Config::default());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            Config::default().to_toml()
+        );
+
+        let invalid_utf8 = [0xff, 0xfe, 0x61, 0x00];
+        std::fs::write(&path, invalid_utf8).unwrap();
+        assert_eq!(load_file(&path), Config::default());
+        assert_eq!(std::fs::read(&path).unwrap(), invalid_utf8);
+    }
+
+    #[test]
+    fn saving_works_with_and_without_a_temporary_file() {
+        let path = crate::paths::data_dir().unwrap().join("written.toml");
+        let tmp = path.with_extension("toml.tmp");
+        write_file(&path, "first").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+        assert!(!tmp.exists());
+
+        std::fs::create_dir(&tmp).unwrap();
+        write_file(&path, "second").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "second");
+        std::fs::remove_dir(&tmp).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_through_a_link_keeps_the_link() {
+        let dir = crate::paths::data_dir().unwrap();
+        let (link, target) = (dir.join("linked.toml"), dir.join("dotfile.toml"));
+        std::fs::write(&target, "before").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        write_file(&link, "after").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "after");
+    }
+
+    #[test]
+    fn invalid_timeout_preserves_manual_mode_and_worker_url() {
+        let config = from_toml_lenient(
+            "clock_in = 'manual'\nworker_url = 'https://x.example'\nidle_timeout_secs = '15m'",
+        );
+        assert_eq!(
+            config,
+            Config {
+                clock_in: ClockIn::Manual,
+                worker_url: "https://x.example".into(),
+                ..Config::default()
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_toml_uses_defaults() {
+        assert_eq!(from_toml_lenient("broken ["), Config::default());
+    }
+
+    #[test]
+    fn utf8_bom_is_ignored() {
+        let config = from_toml_lenient("\u{feff}clock_in = 'manual'");
+        assert_eq!(config.clock_in, ClockIn::Manual);
+        assert!(config.worker_url.is_empty());
+    }
+
+    #[test]
+    fn lenient_load_round_trips_a_valid_file() {
+        let text = Config {
+            clock_in: ClockIn::Manual,
+            target_hours: 7.5,
+            idle_timeout_secs: 600,
+            ..Config::default()
+        }
+        .to_toml();
+        assert_eq!(from_toml_lenient(&text).to_toml(), text);
+    }
+
+    #[test]
+    fn selected_days_understands_every_accepted_name() {
+        let config = Config {
+            work_days: ["Monday", "tues", "3", "SUN", "nope"]
+                .map(String::from)
+                .into(),
+            ..Config::default()
+        };
+        assert_eq!(
+            config.selected_days(),
+            [true, true, true, false, false, false, true]
+        );
+    }
 
     // 2024-01-01 is a Monday; 2024-01-06 a Saturday.
     fn local(y: i32, m: u32, d: u32, h: u32, min: u32) -> DateTime<Local> {

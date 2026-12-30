@@ -145,9 +145,7 @@ impl FlyoutSnapshot {
                 }
             }
             TrayState::Paused => "Paused · Not logging time".to_string(),
-            TrayState::Idle
-                if config.within_working_hours(now.with_timezone(&Local)) == Some(false) =>
-            {
+            TrayState::Idle if core.outside_working_hours(now.with_timezone(&Local)) => {
                 "Idle · Outside working hours".to_string()
             }
             TrayState::Idle => "Not tracking".to_string(),
@@ -158,7 +156,7 @@ impl FlyoutSnapshot {
             today_secs: crate::db::today_total_secs(&core.conn, now).unwrap_or(0),
             target_hours: config.target_hours,
             subtitle,
-            configured: config.is_configured(),
+            configured: crate::live::signed_in(config),
             has_timesheet_url: !config.effective_worker_url().trim().is_empty(),
             syncing,
             team: (config.is_configured() && view.several_scopes).then_some(view.scope_name),

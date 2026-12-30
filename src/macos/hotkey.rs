@@ -88,6 +88,9 @@ pub struct Hotkey {
 
 impl Hotkey {
     pub fn register() -> Option<Self> {
+        if crate::paths::isolated() {
+            return None;
+        }
         unsafe {
             let target = GetApplicationEventTarget();
             let mut handler = null_mut();

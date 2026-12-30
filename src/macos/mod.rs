@@ -17,17 +17,15 @@ use crate::{
     db,
     edge::{
         actions::{Actions, Change, META_RAIL_PINNED, META_RAIL_POSITION},
-        Board, RailAction, RailPrefs, RingStyle, ShowName,
+        Board, RailAction, RailPrefs,
     },
     palette::META_THEME,
     projects,
 };
 use objc2_foundation::NSPoint;
 
-use std::time::Duration;
-
-/// Blocking-sync budget on quit/power-off, mirroring the Windows shutdown path.
-const SHUTDOWN_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
+/// The stored names, in the order Settings shows them.
+const THEMES: [&str; 3] = ["mac", "light", "dark"];
 
 /// Portable clock state machine for macOS. Holds no AppKit handles — the run
 /// loop calls these methods in response to observers and timers, and performs the
@@ -98,18 +96,9 @@ impl AppState {
     }
 
     fn start_sync(&mut self, manual: bool) {
-        if !self.core.config.is_configured() {
+        if let Err(text) = self.core.begin_sync(&mut self.sync) {
             if manual {
-                runloop::notify(
-                    "clocked",
-                    "Sign in first: click the clocked icon and choose Sign in.",
-                );
-            }
-            return;
-        }
-        if !self.sync.begin() {
-            if manual {
-                runloop::notify("clocked", "Sync already in progress…");
+                runloop::notify("clocked", text);
             }
             return;
         }
@@ -146,11 +135,14 @@ impl AppState {
         }
         self.board.rail.goal = self.core.goal_minutes();
         if enabled {
-            if let Ok(today) = projects::today(conn, chrono::Utc::now()) {
-                self.board.rail.today = today;
+            match projects::today(conn, chrono::Utc::now()) {
+                Ok(today) => self.board.rail.today = today,
+                Err(e) => crate::logln!("projects error: {e}"),
             }
-            if let Ok(Some(_)) = projects::morning_peek(conn, chrono::Local::now()) {
-                self.board.rail.peek();
+            match projects::morning_peek(conn, chrono::Local::now()) {
+                Ok(Some(_)) => self.board.rail.peek(),
+                Ok(None) => {}
+                Err(e) => crate::logln!("projects error: {e}"),
             }
         }
     }
@@ -186,32 +178,29 @@ impl AppState {
         }
     }
 
-    fn setting(&mut self, tag: isize) -> rusqlite::Result<()> {
-        let conn = &self.core.conn;
-        let mut prefs = self.board.rail.prefs;
-        match tag {
-            1 => {
-                projects::set_enabled(conn, true)?;
-                self.refresh_projects();
-                self.start_sync(false);
-                return Ok(());
-            }
-            2 => prefs.hidden = !prefs.hidden,
-            4..=6 => prefs.name = ShowName::ALL[(tag - 4) as usize],
-            10..=13 => prefs.ring = RingStyle::ALL[(tag - 10) as usize],
-            7..=9 => {
-                let theme = ["mac", "light", "dark"][(tag - 7) as usize];
-                db::meta_set(conn, META_THEME, theme)?;
-                self.theme = theme.into();
-                return Ok(());
-            }
-            _ => return Ok(()),
+    fn set_rail_prefs(&mut self, prefs: RailPrefs) -> rusqlite::Result<()> {
+        // Applying hidden preferences again would close a rail opened with ⌃⌥P.
+        if prefs == self.board.rail.prefs {
+            return Ok(());
         }
-        prefs.save(conn)?;
-        if prefs.hidden {
-            db::meta_set(conn, META_RAIL_PINNED, "0")?;
-        }
+        prefs.save(&self.core.conn)?;
         self.board.rail.set_prefs(prefs);
+        Ok(())
+    }
+
+    fn toggle_rail_hidden(&mut self) -> rusqlite::Result<()> {
+        let prefs = self.board.rail.prefs;
+        self.set_rail_prefs(RailPrefs {
+            hidden: !prefs.hidden,
+            ..prefs
+        })
+    }
+
+    /// `index` is into [`THEMES`].
+    fn set_theme(&mut self, index: usize) -> rusqlite::Result<()> {
+        let theme = THEMES[index];
+        db::meta_set(&self.core.conn, META_THEME, theme)?;
+        self.theme = theme.into();
         Ok(())
     }
 
@@ -272,13 +261,7 @@ impl AppState {
     }
 
     pub(crate) fn quit(&mut self) {
-        if self.core.shutdown("quit") && self.core.config.is_configured() {
-            match crate::sync::run_blocking(&self.core.config, SHUTDOWN_SYNC_TIMEOUT, false) {
-                Ok(n) if n > 0 => crate::logln!("synced {n} item(s) before exit"),
-                Ok(_) => {}
-                Err(e) => crate::logln!("shutdown sync error: {e}"),
-            }
-        }
+        self.core.shutdown_and_sync("quit");
     }
 
     pub(crate) fn answer_prompt(&mut self, id: u64, answer: crate::desktop::PromptAnswer) {
@@ -294,7 +277,7 @@ impl AppState {
         }
         std::thread::spawn(move || {
             let url = crate::sync::desktop_login_url(&config).unwrap_or(fallback);
-            let _ = std::process::Command::new("open").arg(url).spawn();
+            let _ = std::process::Command::new("open").arg(url).status();
         });
     }
 
@@ -324,7 +307,7 @@ impl AppState {
         crate::signin::start(
             server,
             |url| {
-                let _ = std::process::Command::new("open").arg(url).spawn();
+                let _ = std::process::Command::new("open").arg(url).status();
             },
             runloop::sign_in_done,
         );

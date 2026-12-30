@@ -4,22 +4,24 @@
 use core::ffi::c_void;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HINSTANCE, HWND, RECT};
+use windows::Win32::Foundation::{HINSTANCE, HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, HGDIOBJ,
+    CreateBitmap, CreateDIBSection, DeleteObject, MonitorFromPoint, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HGDIOBJ, MONITOR_DEFAULTTOPRIMARY,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::GetSystemMetricsForDpi;
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP,
     NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateIconIndirect, DestroyIcon, GetSystemMetrics, LoadIconW, LoadImageW, HICON, ICONINFO,
-    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXSMICON, SM_CYSMICON,
+    CreateIconIndirect, DestroyIcon, LoadIconW, LoadImageW, HICON, ICONINFO, IDI_APPLICATION,
+    IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXSMICON, SM_CYSMICON,
 };
 
 use crate::icon::{render_icon_bgra, TrayState};
+use crate::ui::window::monitor_dpi;
 
 pub const TRAY_UID: u32 = 1;
 
@@ -38,11 +40,15 @@ impl TrayIcons {
     /// Render crisp DPI-matched state icons, falling back to the embedded
     /// resource icon if GDI icon creation fails.
     pub fn new() -> Self {
-        let size = unsafe {
-            let cx = GetSystemMetrics(SM_CXSMICON);
-            let cy = GetSystemMetrics(SM_CYSMICON);
-            cx.max(cy).clamp(16, 64) as usize
+        let (cx, cy) = unsafe {
+            let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            let dpi = monitor_dpi(monitor).unwrap_or(96) as u32;
+            (
+                GetSystemMetricsForDpi(SM_CXSMICON, dpi),
+                GetSystemMetricsForDpi(SM_CYSMICON, dpi),
+            )
         };
+        let size = cx.max(cy).clamp(16, 64) as usize;
         if let (Some(tracking), Some(paused), Some(idle)) = (
             create_hicon(size, Some(TrayState::Tracking)),
             create_hicon(size, Some(TrayState::Paused)),
@@ -55,7 +61,7 @@ impl TrayIcons {
                 owned: true,
             };
         }
-        let fallback = load_app_icon();
+        let fallback = load_app_icon(cx, cy);
         Self {
             tracking: fallback,
             paused: fallback,
@@ -87,11 +93,9 @@ impl Drop for TrayIcons {
 
 /// Load the embedded app icon at the tray's small-icon size, falling back to
 /// the stock application icon if the resource can't be loaded.
-fn load_app_icon() -> HICON {
+fn load_app_icon(cx: i32, cy: i32) -> HICON {
     unsafe {
         if let Ok(module) = GetModuleHandleW(None) {
-            let cx = GetSystemMetrics(SM_CXSMICON);
-            let cy = GetSystemMetrics(SM_CYSMICON);
             if let Ok(handle) = LoadImageW(
                 Some(HINSTANCE(module.0)),
                 PCWSTR(ICON_RES_ID as usize as *const u16),
@@ -220,10 +224,8 @@ pub fn add(nid: &NOTIFYICONDATAW) {
     }
 }
 
-pub fn modify(nid: &NOTIFYICONDATAW) {
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_MODIFY, nid);
-    }
+pub fn modify(nid: &NOTIFYICONDATAW) -> bool {
+    unsafe { Shell_NotifyIconW(NIM_MODIFY, nid).as_bool() }
 }
 
 pub fn remove(nid: &NOTIFYICONDATAW) {

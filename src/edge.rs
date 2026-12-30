@@ -8,6 +8,8 @@ mod win;
 pub use win::*;
 
 use chrono::{DateTime, Utc};
+#[cfg(windows)]
+pub use prefs::Placement;
 pub use prefs::{RailPrefs, RingStyle, ShowName};
 use rail::{Rail, RailHit};
 pub use rail::{RailAction, Start, Strip};

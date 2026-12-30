@@ -283,6 +283,18 @@ pub fn unsent(conn: &Connection) -> rusqlite::Result<i64> {
     )
 }
 
+/// Whether [`push`] has anything to send.
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn has_unsent(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM project_changes WHERE synced = 0)
+             OR EXISTS (SELECT 1 FROM project_edits)
+             OR EXISTS (SELECT 1 FROM meta WHERE key = ?1)",
+        [ENABLED_KEY],
+        |r| r.get(0),
+    )
+}
+
 /// The id a project has now: one made here gets the account's id once uploaded.
 fn resolve(conn: &Connection, id: &str) -> rusqlite::Result<String> {
     let known = conn
@@ -407,6 +419,8 @@ pub fn switch_team(cfg: &Config, team: &str) -> Result<(), AnyError> {
         .json(&serde_json::json!({"action": "switch", "to": team}));
     crate::live::send(cfg, request)?.error_for_status()?;
     request_refresh();
+    // Working hours and inactivity follow the team.
+    crate::sync::request_policy();
     Ok(())
 }
 
@@ -451,11 +465,15 @@ pub struct Today {
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn today(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Result<Today> {
     let scope = load(conn)?.active_scope;
+    let day_start = crate::db::local_day_start(now).timestamp_millis();
     let switches: Vec<(i64, Option<String>)> = conn
         .prepare(
-            "SELECT at_ms, project_id FROM project_changes WHERE scope = ?1 ORDER BY at_ms, rowid",
+            "SELECT at_ms, project_id FROM project_changes
+              WHERE scope = ?1 AND at_ms >= COALESCE(
+                  (SELECT MAX(at_ms) FROM project_changes WHERE scope = ?1 AND at_ms <= ?2), ?2)
+              ORDER BY at_ms, rowid",
         )?
-        .query_map([&scope], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .query_map(params![scope, day_start], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let mut total = 0;
     let mut by_project: HashMap<String, i64> = HashMap::new();
@@ -783,10 +801,13 @@ pub fn undo_remove(conn: &Connection, removed: &Removed) -> rusqlite::Result<()>
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn morning_peek(conn: &Connection, now: DateTime<Local>) -> rusqlite::Result<Option<Project>> {
     let today = now.date_naive().to_string();
+    if crate::db::meta_get(conn, PEEK_KEY)?.as_ref() == Some(&today) {
+        return Ok(None);
+    }
     let day_start = crate::db::local_day_start(now.with_timezone(&Utc));
     let began_today =
         crate::db::open_session_start(conn)?.is_some_and(|started| started >= day_start);
-    if !began_today || crate::db::meta_get(conn, PEEK_KEY)?.as_ref() == Some(&today) {
+    if !began_today {
         return Ok(None);
     }
     crate::db::meta_set(conn, PEEK_KEY, &today)?;
@@ -810,6 +831,11 @@ pub fn request_refresh() {
     REFRESH.store(true, Ordering::SeqCst);
 }
 
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub fn refresh_requested() -> bool {
+    REFRESH.load(Ordering::SeqCst)
+}
+
 pub fn take_refresh() -> bool {
     REFRESH.swap(false, Ordering::SeqCst)
 }
@@ -829,7 +855,16 @@ enum Reply<T> {
     },
 }
 
-impl Api<'_> {
+impl<'a> Api<'a> {
+    fn new(client: &'a Client, cfg: &'a Config) -> Self {
+        let endpoint = cfg.effective_worker_url().trim_end_matches('/');
+        Self {
+            client,
+            cfg,
+            base: format!("{endpoint}/desktop/projects"),
+        }
+    }
+
     fn send<T: serde::de::DeserializeOwned>(
         &self,
         request: RequestBuilder,
@@ -840,6 +875,10 @@ impl Api<'_> {
         }
         let response = crate::live::send(self.cfg, request)?;
         let status = response.status().as_u16();
+        // A 403 here is about one project, not about the sign-in.
+        if status == 401 {
+            return Err(crate::sync::Denied(status, crate::sync::Route::Projects).into());
+        }
         if matches!(status, 400 | 403 | 404 | 409) {
             let message = match response.json::<Refusal>() {
                 Ok(refusal) => refusal.error,
@@ -881,14 +920,7 @@ pub fn sync(
     if !cfg.is_configured() {
         return Ok(0);
     }
-    let api = Api {
-        client,
-        cfg,
-        base: format!(
-            "{}/desktop/projects",
-            cfg.effective_worker_url().trim_end_matches('/')
-        ),
-    };
+    let api = Api::new(client, cfg);
     let sent = push(&api, conn);
     if refresh || !matches!(sent, Ok(0)) {
         let pulled = api.list().and_then(|snapshot| match snapshot {
@@ -901,6 +933,14 @@ pub fn sync(
         }
     }
     sent
+}
+
+/// Send changes without fetching the list, when there is no time to show it.
+pub fn push_pending(client: &Client, conn: &Connection, cfg: &Config) -> Result<usize, AnyError> {
+    if !cfg.is_configured() {
+        return Ok(0);
+    }
+    push(&Api::new(client, cfg), conn)
 }
 
 /// Replace the cached list, keeping what the account has not heard of yet.
@@ -1170,7 +1210,7 @@ pub fn command(args: &[String]) -> Result<String, String> {
     let config = Config::load();
     if config.is_configured() {
         let timeout = std::time::Duration::from_secs(10);
-        if let Err(e) = crate::sync::run_blocking(&config, timeout, false) {
+        if let Err(e) = crate::sync::projects_blocking(&config, timeout) {
             crate::logln!("project sync pending: {e}");
             done.push_str(" (will sync later)");
         }
@@ -1382,6 +1422,24 @@ mod tests {
     }
 
     #[test]
+    fn anything_not_sent_yet_is_noticed() {
+        let conn = mem();
+        assert!(!has_unsent(&conn).unwrap());
+        set_enabled(&conn, true).unwrap();
+        assert!(has_unsent(&conn).unwrap());
+        conn.execute("DELETE FROM meta WHERE key = ?1", [ENABLED_KEY])
+            .unwrap();
+        put(&conn, "", None, ms(0)).unwrap();
+        assert!(has_unsent(&conn).unwrap());
+        conn.execute("UPDATE project_changes SET synced = 1", [])
+            .unwrap();
+        assert!(!has_unsent(&conn).unwrap());
+        let project = serde_json::from_value(project("a", "A")).unwrap();
+        add_edit(&conn, "archive", "", &project).unwrap();
+        assert!(has_unsent(&conn).unwrap());
+    }
+
+    #[test]
     fn names_are_checked_like_the_worker_does() {
         let conn = mem();
         for name in ["", "  ", "a\nb", &"x".repeat(129)] {
@@ -1404,10 +1462,71 @@ mod tests {
         choose(&conn, "Admin", when(-90)).unwrap();
         switch(&conn, None, when(-15)).unwrap();
 
-        let today = today(&conn, noon).unwrap();
-        let on = |name| today.by_project.get(&id_of(&conn, name)).copied();
-        assert_eq!(today.total, 120);
+        let split = today(&conn, noon).unwrap();
+        let on = |name| split.by_project.get(&id_of(&conn, name)).copied();
+        assert_eq!(split.total, 120);
         assert_eq!((on("Site"), on("Admin")), (Some(30), Some(45)));
+
+        put(&conn, "", Some("old"), when(-48 * 60).timestamp_millis()).unwrap();
+        put(&conn, "", None, when(-24 * 60).timestamp_millis()).unwrap();
+        assert_eq!(today(&conn, noon).unwrap(), split);
+
+        let midnight = crate::db::local_day_start(noon);
+        let start = midnight.timestamp_millis();
+        let end = midnight + Duration::hours(1);
+        for carry_over in [false, true] {
+            let conn = mem();
+            crate::db::insert_closed(&conn, "test", midnight - Duration::hours(1), end).unwrap();
+            if carry_over {
+                for i in 1..=100 {
+                    put(&conn, "", Some("old"), start - i * 60_000).unwrap();
+                }
+                put(&conn, "", Some("first"), start - 1).unwrap();
+                put(&conn, "", Some("last"), start - 1).unwrap();
+                put(&conn, "other", Some("other"), start).unwrap();
+            } else {
+                put(&conn, "", Some("last"), start + 15 * 60_000).unwrap();
+            }
+
+            // Check each whole minute against the full history in switch order.
+            let history = conn
+                .prepare(
+                    "SELECT at_ms, project_id FROM project_changes
+                      WHERE scope = ?1 ORDER BY at_ms, rowid",
+                )
+                .unwrap()
+                .query_map([""], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let mut expected = Today {
+                total: 60,
+                ..Today::default()
+            };
+            for minute in 0..60 {
+                let at = start + minute * 60_000;
+                if let Some((_, id)) = history.iter().rev().find(|(time, _)| *time <= at) {
+                    *expected.by_project.entry(id.clone()).or_default() += 1;
+                }
+            }
+            let split = today(&conn, end).unwrap();
+            assert_eq!(split, expected);
+            assert_eq!(split.by_project["last"], if carry_over { 60 } else { 45 });
+        }
+    }
+
+    #[test]
+    fn a_project_chosen_yesterday_carries_across_midnight() {
+        let conn = mem();
+        let midnight = crate::db::local_day_start(Utc::now());
+        let at = |hours| midnight + Duration::hours(hours);
+        choose(&conn, "Site", at(-2)).unwrap();
+        crate::db::insert_closed(&conn, "test", at(-1), at(1)).unwrap();
+        let split = today(&conn, at(12)).unwrap();
+        assert_eq!(split.total, 60);
+        assert_eq!(split.by_project[&id_of(&conn, "Site")], 60);
     }
 
     #[test]

@@ -13,6 +13,36 @@ pub const MANUAL_HINT: [&str; 2] = [
 ];
 pub const TEAM_HINT: &str = "Set by your team";
 
+#[cfg(any(windows, target_os = "macos", test))]
+pub fn server_url(raw: &str) -> Result<String, &'static str> {
+    let raw = raw.trim();
+    if !raw.is_empty()
+        && (!raw.contains("://")
+            || raw.chars().any(char::is_whitespace)
+            || !reqwest::Url::parse(raw).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.has_host()
+                    && u.username().is_empty()
+                    && u.password().is_none()
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+            }))
+    {
+        return Err("Enter a valid server URL.");
+    }
+    Ok(Config {
+        worker_url: raw.into(),
+        ..Default::default()
+    }
+    .effective_worker_url()
+    .into())
+}
+
+#[cfg(any(windows, test))]
+pub fn keep_running_change(loaded: Option<bool>, touched: bool, wanted: bool) -> Option<bool> {
+    (touched && loaded != Some(wanted)).then_some(wanted)
+}
+
 // ---------------------------------------------------------------------------
 // State
 // ---------------------------------------------------------------------------
@@ -255,6 +285,34 @@ impl Switches {
     }
 }
 
+/// Only a personal, automatic schedule needs its time fields read and validated.
+pub fn edited_config(
+    existing: Config,
+    schedule: Schedule,
+    switches: Switches,
+    worker_url: &str,
+    token: &str,
+    managed: bool,
+    times: impl FnOnce() -> Result<[String; 2], &'static str>,
+) -> Result<Config, &'static str> {
+    let mut cfg = Config {
+        worker_url: worker_url.trim().into(),
+        idle_timeout_secs: schedule.idle_secs,
+        target_hours: schedule.goal_hours,
+        clock_in: switches.clock_in,
+        ..existing
+    };
+    // The saved token is never shown, so an empty box means keep it.
+    if !token.trim().is_empty() {
+        cfg.bearer_token = token.trim().into();
+    }
+    if !managed && cfg.clock_in == ClockIn::Automatic {
+        [cfg.work_start, cfg.work_end] = times()?;
+        cfg.work_days = switches.work_days();
+    }
+    Ok(cfg)
+}
+
 /// Parse a 24-hour `H:MM` or `HH:MM` time into minutes since midnight.
 pub fn parse_hhmm(s: &str) -> Option<u32> {
     let (h, m) = s.trim().split_once(':')?;
@@ -328,7 +386,7 @@ pub const TABS: [(Tab, &str, i32); 4] = [
 ];
 
 pub fn selected_days(c: &Config) -> [bool; 7] {
-    DAYS.map(|day| c.work_days.iter().any(|w| w.eq_ignore_ascii_case(day)))
+    c.selected_days()
 }
 
 /// Minutes since midnight as zero-padded 24-hour `HH:MM`.
@@ -350,6 +408,119 @@ mod tests {
     use super::*;
     const IDLE: Hit = Hit::Stepper(Amount::IdleTimeout);
     const GOAL: Hit = Hit::Stepper(Amount::DailyGoal);
+
+    #[test]
+    fn server_url_accepts_a_blank_or_an_http_endpoint() {
+        assert_eq!(
+            server_url("  ").unwrap(),
+            Config::default().effective_worker_url()
+        );
+        for url in ["http://example.org:8000", "https://example.org/api"] {
+            assert_eq!(server_url(&format!(" {url} ")).unwrap(), url);
+        }
+        for url in [
+            "example.org",
+            "https://",
+            "ftp://example.org",
+            "https://example.org/a b",
+            "https://me@example.org",
+            "https://:pw@example.org",
+            "https://example.org?q",
+            "https://example.org#part",
+        ] {
+            assert_eq!(server_url(url), Err("Enter a valid server URL."), "{url}");
+        }
+    }
+
+    #[test]
+    fn keep_running_respects_edits_before_and_after_the_query() {
+        for wanted in [false, true] {
+            for loaded in [None, Some(false), Some(true)] {
+                assert_eq!(keep_running_change(loaded, false, wanted), None);
+            }
+            assert_eq!(keep_running_change(None, true, wanted), Some(wanted));
+            assert_eq!(
+                keep_running_change(Some(!wanted), true, wanted),
+                Some(wanted)
+            );
+            assert_eq!(keep_running_change(Some(wanted), true, wanted), None);
+        }
+    }
+
+    #[test]
+    fn manual_and_managed_saves_keep_personal_hours_without_parsing_hidden_fields() {
+        let loaded = Config {
+            bearer_token: "clk_saved".into(),
+            work_start: "8:30".into(),
+            work_end: "16:45".into(),
+            work_days: vec!["tue".into(), "Sun".into()],
+            ..Default::default()
+        };
+        let schedule = Schedule {
+            idle_secs: 300,
+            goal_hours: 6.5,
+            times: [None, Some(18 * 60)],
+        };
+        let mut switches = Switches {
+            days: selected_days(&loaded),
+            ..Default::default()
+        };
+        switches.toggle(Hit::Day(0));
+        switches.toggle(Hit::ClockIn(ClockIn::Manual));
+        let url = " https://x.example ";
+        let manual = Config {
+            worker_url: "https://x.example".into(),
+            idle_timeout_secs: 300,
+            target_hours: 6.5,
+            clock_in: ClockIn::Manual,
+            ..loaded.clone()
+        };
+        let invalid = || Err("Enter a valid time.");
+        for managed in [false, true] {
+            assert_eq!(
+                edited_config(
+                    loaded.clone(),
+                    schedule,
+                    switches,
+                    url,
+                    " ",
+                    managed,
+                    invalid
+                ),
+                Ok(manual.clone())
+            );
+        }
+        switches.toggle(Hit::ClockIn(ClockIn::Automatic));
+        let save = |managed, times| {
+            edited_config(
+                manual.clone(),
+                schedule,
+                switches,
+                url,
+                " clk_new ",
+                managed,
+                || times,
+            )
+        };
+        let automatic = Config {
+            clock_in: ClockIn::Automatic,
+            bearer_token: "clk_new".into(),
+            ..manual.clone()
+        };
+        assert_eq!(save(true, invalid()), Ok(automatic.clone()));
+        assert_eq!(save(false, invalid()), Err("Enter a valid time."));
+        let times = [schedule.time_text(0), schedule.time_text(1)];
+        assert_eq!(
+            save(false, Ok(times)),
+            Ok(Config {
+                work_start: String::new(),
+                work_end: "18:00".into(),
+                work_days: vec!["Mon".into(), "Tue".into(), "Sun".into()],
+                ..automatic
+            })
+        );
+    }
+
     #[test]
     fn days_round_trip() {
         let c = Config {
@@ -361,6 +532,19 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(switches.work_days(), ["Tue", "Sun"]);
+    }
+
+    #[test]
+    fn hand_written_days_survive_a_save() {
+        let c = Config {
+            work_days: vec!["Monday".into(), "thurs".into(), "7".into()],
+            ..Default::default()
+        };
+        let switches = Switches {
+            days: selected_days(&c),
+            ..Default::default()
+        };
+        assert_eq!(switches.work_days(), ["Mon", "Thu", "Sun"]);
     }
 
     #[test]

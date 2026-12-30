@@ -533,7 +533,7 @@ fn paint_open(open: &Open, shown: &Shown, pointer: &Pointer<Hit>, canvas: &mut C
                         (fonts.small, shown.colors.text_dim)
                     };
                     canvas.text(&row.time, text, font, color, right);
-                    let width = MemoryDc::new().map_or(0, |dc| text_width(*dc, font, &row.time));
+                    let width = text_width(canvas.dc, font, &row.time);
                     text.right -= width + px(8);
                 }
                 let font = if row.active { fonts.button } else { fonts.body };
@@ -744,7 +744,7 @@ fn since(shown: &Shown, canvas: &mut Canvas) -> i32 {
     };
     let font = shown.fonts.small;
     let right = time.left - shown.px(1);
-    let width = MemoryDc::new().map_or(0, |dc| text_width(*dc, font, "since"));
+    let width = text_width(canvas.dc, font, "since");
     let area = rect(
         right - width - 1,
         time.top,

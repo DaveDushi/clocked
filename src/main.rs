@@ -19,6 +19,7 @@ mod inactivity;
 #[cfg(windows)]
 mod keepalive;
 mod live;
+mod managed;
 mod media;
 mod owner;
 mod paths;
@@ -42,7 +43,7 @@ mod flyout_model;
 mod icon;
 #[cfg(any(windows, target_os = "macos"))]
 mod palette;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg_attr(target_os = "linux", allow(dead_code))]
 mod settings_model;
 
 // Windows UI layer.
@@ -68,6 +69,12 @@ mod macos;
 mod linux;
 
 fn main() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        crate::log::log_line(&format!("panic: {}", info.to_string().replace('\n', " | ")));
+        previous(info);
+    }));
+
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(("project", rest)) = args.split_first().map(|(a, rest)| (a.as_str(), rest)) {
         std::process::exit(project_command(rest));
@@ -78,6 +85,9 @@ fn main() {
         std::process::exit(code);
     }
 
+    if let Some(path) = paths::log_file() {
+        log::rotate_if_large(&path, 1024 * 1024);
+    }
     logln!("clocked starting");
     if let Err(e) = run() {
         logln!("fatal: {e}");

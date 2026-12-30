@@ -20,31 +20,33 @@ use crate::desktop::{DesktopState, Effect};
 use crate::projects::{self, View};
 
 const TICK_SECS: u32 = 5;
-const SHUTDOWN_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
-static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let Some(_instance_lock) = InstanceLock::acquire()? else {
+        crate::logln!("another instance is already running; exiting");
         return Ok(());
     };
     if !gtk::init() {
         return Err("GTK could not connect to the current desktop session".into());
     }
 
-    install_signal_handlers();
-
     let mut app = Box::new(AppState::new());
     let app_ptr = (&mut *app) as *mut AppState;
     let app_address = app_ptr as usize;
-    app.sleep_requests = Some(sleep::start(move || {
-        gtk::post(sleep_callback, app_address as *mut std::ffi::c_void)
-    }));
+    // SIGINT and SIGTERM.
+    for signal in [2, 15] {
+        gtk::on_signal(signal, stop_callback, app_ptr.cast());
+    }
+    if !crate::paths::isolated() {
+        app.sleep_requests = Some(sleep::start(move || {
+            gtk::post(sleep_callback, app_address as *mut std::ffi::c_void)
+        }));
+    }
     app.ui = Some(Ui::new(app_ptr));
     crate::live::start(&app.core.config, move || {
         gtk::post(live_callback, app_address as *mut _)
     });
     let startup_effects = app.on_startup();
-    app.refresh_ui();
     apply_effects(app_ptr, startup_effects);
 
     gtk::timer(TICK_SECS, tick_callback, app_ptr.cast());
@@ -63,6 +65,8 @@ struct AppState {
     ticks: u64,
     last_locked: Option<bool>,
     sleep_clock: SleepClock,
+    /// Tracking was stopped for a sleep whose end has not been handled yet.
+    awaiting_resume: bool,
     shut_down: bool,
     sleep_requests: Option<std::sync::mpsc::Receiver<sleep::Request>>,
     sign_in_outcome: Option<std::sync::mpsc::Receiver<Result<crate::signin::SignedIn, String>>>,
@@ -86,13 +90,20 @@ impl DerefMut for AppState {
 
 impl AppState {
     fn new() -> Self {
+        let locked = session_locked();
+        if locked.is_none() {
+            crate::logln!(
+                "screen lock state unavailable; locking will not stop the clock until it can be read"
+            );
+        }
         Self {
             core: DesktopState::new(),
             sync: Default::default(),
             ui: None,
             ticks: 0,
-            last_locked: session_locked(),
+            last_locked: locked,
             sleep_clock: SleepClock::new(),
+            awaiting_resume: false,
             shut_down: false,
             sleep_requests: None,
             sign_in_outcome: None,
@@ -112,12 +123,6 @@ impl AppState {
 
     fn tick(&mut self) -> Vec<Effect> {
         let mut effects = Vec::new();
-        if STOP_REQUESTED.load(Ordering::SeqCst) {
-            self.shutdown("shutdown");
-            gtk::quit();
-            return effects;
-        }
-
         let locked_now = session_locked().or(self.last_locked);
         if let Some(slept) = self.sleep_clock.suspend_duration() {
             effects.extend(self.resume_after_suspend(slept, locked_now == Some(true)));
@@ -155,11 +160,11 @@ impl AppState {
         if self.ticks.is_multiple_of(6 * 3600 / TICK_SECS as u64) {
             self.check_for_updates();
         }
-        self.refresh_ui();
         effects
     }
 
     fn resume_after_suspend(&mut self, slept: Duration, still_locked: bool) -> Vec<Effect> {
+        self.awaiting_resume = false;
         let at = Utc::now()
             - chrono::Duration::from_std(slept).unwrap_or_else(|_| chrono::Duration::zero());
         let mut effects = self.core.close_event_at("suspend", at);
@@ -170,7 +175,7 @@ impl AppState {
         if !still_locked {
             effects.extend(self.core.wake("resume"));
         } else {
-            crate::live::resume();
+            crate::live::wake("resume");
             projects::request_refresh();
             effects.push(Effect::Sync);
         }
@@ -182,15 +187,9 @@ impl AppState {
     }
 
     fn start_sync(&mut self, manual: bool) {
-        if !self.config.is_configured() {
+        if let Err(text) = self.core.begin_sync(&mut self.sync) {
             if manual {
-                notify("Sign in first: click the clocked icon and choose Sign in.");
-            }
-            return;
-        }
-        if !self.sync.begin() {
-            if manual {
-                notify("Sync already in progress…");
+                notify(text);
             }
             return;
         }
@@ -211,12 +210,7 @@ impl AppState {
             if work {
                 url.push_str("#work");
             }
-            let _ = Command::new("xdg-open")
-                .arg(url)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            open_url(&url);
         });
     }
 
@@ -226,14 +220,7 @@ impl AppState {
         self.sign_in_outcome = Some(outcome);
         crate::signin::start(
             self.config.effective_worker_url().to_string(),
-            |url| {
-                let _ = Command::new("xdg-open")
-                    .arg(url)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn();
-            },
+            open_url,
             move |result| {
                 let _ = done.send(result);
             },
@@ -287,7 +274,6 @@ impl AppState {
             crate::logln!("autostart update error: {e}");
             notify(&format!("Could not update login startup: {e}"));
         }
-        self.refresh_ui();
     }
 
     fn check_for_updates(&self) {
@@ -306,13 +292,7 @@ impl AppState {
             return;
         }
         self.shut_down = true;
-        if self.core.shutdown(reason) && self.config.is_configured() {
-            match crate::sync::run_blocking(&self.config, SHUTDOWN_SYNC_TIMEOUT, false) {
-                Ok(n) if n > 0 => crate::logln!("synced {n} item(s) before exit"),
-                Ok(_) => {}
-                Err(e) => crate::logln!("shutdown sync error: {e}"),
-            }
-        }
+        self.core.shutdown_and_sync(reason);
     }
 
     /// Work on `project` from now on, or on none.
@@ -350,19 +330,28 @@ impl AppState {
         } else {
             "Enable start at login"
         };
-        gtk::set_label(ui.status, &status);
-        gtk::set_label(ui.today, &today);
-        gtk::set_label(ui.pause, pause);
-        gtk::set_label(ui.autostart, autostart);
-        gtk::set_label(
-            ui.sign_in,
-            if self.config.is_configured() {
-                "Sign in again…"
-            } else {
-                "Sign in…"
-            },
-        );
-        gtk::tooltip(ui.indicator, &ui.icon_name, &format!("{status} · {today}"));
+        let sign_in = if self.config.is_configured() {
+            "Sign in again…"
+        } else {
+            "Sign in…"
+        };
+        let tooltip = format!("{status} · {today}");
+        let text = [
+            status,
+            today,
+            pause.into(),
+            autostart.into(),
+            sign_in.into(),
+        ];
+        if ui.shown_text.borrow().as_ref() == Some(&text) {
+            return;
+        }
+        let items = [ui.status, ui.today, ui.pause, ui.autostart, ui.sign_in];
+        for (item, label) in items.into_iter().zip(&text) {
+            gtk::set_label(item, label);
+        }
+        gtk::tooltip(ui.indicator, &ui.icon_name, &tooltip);
+        ui.shown_text.replace(Some(text));
     }
 }
 
@@ -378,6 +367,8 @@ struct Ui {
     projects: gtk::Widget,
     /// What the project list currently shows.
     shown_projects: RefCell<Option<View>>,
+    /// What the other menu items show, in the order `refresh_ui` lists them.
+    shown_text: RefCell<Option<[String; 5]>>,
 }
 
 /// What a click on a project in the menu means.
@@ -423,6 +414,7 @@ impl Ui {
             app,
             projects,
             shown_projects: RefCell::new(None),
+            shown_text: RefCell::new(None),
         }
     }
 
@@ -490,7 +482,7 @@ fn apply_effects(app: *mut AppState, effects: Vec<Effect>) {
 unsafe extern "C" fn prompt_callback(data: *mut std::ffi::c_void) -> i32 {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let app = data.cast::<AppState>();
-        if std::mem::replace(&mut (*app).asking, true) {
+        if (*app).shut_down || std::mem::replace(&mut (*app).asking, true) {
             return;
         }
         while let Some(prompt) = (&*app).core.prompt().copied() {
@@ -524,13 +516,16 @@ unsafe extern "C" fn sleep_callback(data: *mut std::ffi::c_void) -> i32 {
             preparing = true;
             if std::time::Instant::now() < request.deadline && !app.shut_down {
                 effects.extend(app.core.prepare_for_suspend());
+                app.awaiting_resume = true;
             }
             let _ = request.done.send(());
         }
         if !preparing && !app.shut_down {
-            if let Some(slept) = app.sleep_clock.suspend_duration() {
+            // A failed or very short sleep leaves no gap between the clocks.
+            let slept = app.sleep_clock.suspend_duration();
+            if slept.is_some() || app.awaiting_resume {
                 let locked = session_locked().or(app.last_locked) == Some(true);
-                effects.extend(app.resume_after_suspend(slept, locked));
+                effects.extend(app.resume_after_suspend(slept.unwrap_or_default(), locked));
             }
         }
         apply_effects(ptr, effects);
@@ -562,12 +557,32 @@ unsafe extern "C" fn sync_done(data: *mut std::ffi::c_void) -> i32 {
 }
 
 unsafe extern "C" fn tick_callback(data: *mut std::ffi::c_void) -> i32 {
+    let app = data.cast::<AppState>();
+    if (*app).shut_down {
+        return 0;
+    }
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let app = data.cast::<AppState>();
         let effects = (&mut *app).tick();
         apply_effects(app, effects);
     }));
-    (!STOP_REQUESTED.load(Ordering::SeqCst)) as i32
+    1
+}
+
+/// Leaves the main loop even when the final save fails.
+unsafe fn stop(data: *mut std::ffi::c_void, reason: &str) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (&mut *data.cast::<AppState>()).shutdown(reason);
+    }));
+    gtk::quit();
+}
+
+unsafe extern "C" fn stop_callback(data: *mut std::ffi::c_void) -> i32 {
+    stop(data, "shutdown");
+    1
+}
+
+unsafe extern "C" fn on_quit(_: gtk::Widget, data: *mut std::ffi::c_void) {
+    stop(data, "quit");
 }
 
 macro_rules! callback {
@@ -575,6 +590,9 @@ macro_rules! callback {
         unsafe extern "C" fn $name(_: gtk::Widget, data: *mut std::ffi::c_void) {
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let app = data.cast::<AppState>();
+                if (*app).shut_down {
+                    return;
+                }
                 let effects = $body(&mut *app);
                 apply_effects(app, effects);
             }));
@@ -595,7 +613,9 @@ unsafe extern "C" fn on_project(_: gtk::Widget, data: *mut std::ffi::c_void) {
 unsafe extern "C" fn pick_callback(data: *mut std::ffi::c_void) -> i32 {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let pick = Box::from_raw(data.cast::<Pick>());
-        (&mut *pick.app).pick_project(pick.project.as_deref());
+        if !(*pick.app).shut_down {
+            (&mut *pick.app).pick_project(pick.project.as_deref());
+        }
     }));
     0
 }
@@ -609,11 +629,7 @@ callback!(on_open, |_app: &mut AppState| {
     vec![Effect::Sync]
 });
 
-callback!(on_pause, |app: &mut AppState| {
-    let effects = app.core.toggle_pause();
-    app.refresh_ui();
-    effects
-});
+callback!(on_pause, |app: &mut AppState| app.core.toggle_pause());
 callback!(on_work, |app: &mut AppState| {
     app.open_timesheet(true);
     Vec::new()
@@ -633,12 +649,16 @@ callback!(on_sign_in, |app: &mut AppState| {
 unsafe extern "C" fn on_settings(_: gtk::Widget, data: *mut std::ffi::c_void) {
     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let app = data.cast::<AppState>();
+        if (*app).shut_down {
+            return;
+        }
         // Do not hold a Rust borrow of AppState while gtk_dialog_run spins its
         // nested event loop: heartbeat timer callbacks remain live underneath.
         let current = (&*app).config.clone();
         let autostart = crate::autostart::is_enabled();
         let projects = projects::view(&(*app).core.conn).is_ok_and(|view| view.enabled);
-        if let Some(update) = settings::show(&current, autostart, projects) {
+        let update = settings::show(&current, autostart, projects);
+        if let Some(update) = update.filter(|_| !(*app).shut_down) {
             (&mut *app).apply_settings(update, autostart, projects);
         }
     }));
@@ -647,11 +667,24 @@ callback!(on_autostart, |app: &mut AppState| {
     app.toggle_autostart();
     Vec::new()
 });
-callback!(on_quit, |app: &mut AppState| {
-    app.shutdown("quit");
-    gtk::quit();
-    Vec::new()
-});
+
+/// Start a program without waiting for it here. The thread reaps it.
+fn spawn_detached(command: &mut Command) {
+    let child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+fn open_url(url: &str) {
+    spawn_detached(Command::new("xdg-open").arg(url));
+}
 
 fn notify(body: &str) {
     let mut command = Command::new("notify-send");
@@ -662,12 +695,7 @@ fn notify(body: &str) {
         // An absolute filename is unambiguous on every notification server.
         command.arg("--icon").arg(icon);
     }
-    let _ = command
-        .args(["clocked", body])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn();
+    spawn_detached(command.args(["clocked", body]));
 }
 
 fn notification_icon() -> Option<PathBuf> {
@@ -678,18 +706,26 @@ fn notification_icon() -> Option<PathBuf> {
 }
 
 fn session_locked() -> Option<bool> {
+    static NO_OMARCHY_HELPER: AtomicBool = AtomicBool::new(false);
+
     // Omarchy's helper understands its ext-session-lock implementation and is
     // the most accurate source on this machine.
-    if let Ok(status) = Command::new("omarchy-hyprland-session-locked")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-    {
-        match status.code() {
-            Some(0) => return Some(true),
-            Some(1) => return Some(false),
-            _ => {}
+    if !NO_OMARCHY_HELPER.load(Ordering::Relaxed) {
+        match Command::new("omarchy-hyprland-session-locked")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            Ok(status) => match status.code() {
+                Some(0) => return Some(true),
+                Some(1) => return Some(false),
+                _ => {}
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                NO_OMARCHY_HELPER.store(true, Ordering::Relaxed);
+            }
+            Err(_) => {}
         }
     }
 
@@ -720,7 +756,6 @@ struct Timespec {
 
 unsafe extern "C" {
     fn clock_gettime(clock_id: i32, time: *mut Timespec) -> i32;
-    fn signal(signal: i32, handler: unsafe extern "C" fn(i32)) -> usize;
     fn flock(fd: i32, operation: i32) -> i32;
 }
 
@@ -759,17 +794,6 @@ impl SleepClock {
     }
 }
 
-unsafe extern "C" fn stop_signal(_: i32) {
-    STOP_REQUESTED.store(true, Ordering::SeqCst);
-}
-
-fn install_signal_handlers() {
-    unsafe {
-        signal(2, stop_signal); // SIGINT
-        signal(15, stop_signal); // SIGTERM
-    }
-}
-
 struct InstanceLock {
     _file: File,
 }
@@ -779,12 +803,17 @@ impl InstanceLock {
         let runtime = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir);
+        let name = if crate::paths::isolated() {
+            "clocked-debug.lock"
+        } else {
+            "clocked.lock"
+        };
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .read(true)
             .write(true)
-            .open(runtime.join("clocked.lock"))?;
+            .open(runtime.join(name))?;
         const LOCK_EX: i32 = 2;
         const LOCK_NB: i32 = 4;
         if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {

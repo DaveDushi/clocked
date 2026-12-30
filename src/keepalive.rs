@@ -5,6 +5,21 @@
 
 pub use windows_impl::{disable, enable, is_enabled};
 
+/// Queue in submission order so a reopened window queries after the previous
+/// Save. Only background threads wait for schtasks.
+pub fn run_async(job: impl FnOnce() + Send + 'static) {
+    static LAST: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+        std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let previous = last.take();
+    *last = Some(std::thread::spawn(move || {
+        if let Some(previous) = previous {
+            let _ = previous.join();
+        }
+        job();
+    }));
+}
+
 mod windows_impl {
     //! The unlock trigger isn't expressible through `schtasks` flags, so we import
     //! a task XML. With the app's single-instance guard and the task's `IgnoreNew`
@@ -25,6 +40,9 @@ mod windows_impl {
 
     /// True if the keep-alive task is installed.
     pub fn is_enabled() -> bool {
+        if crate::paths::isolated() {
+            return false;
+        }
         schtasks(&["/query", "/tn", TASK_NAME])
             .map(|o| o.status.success())
             .unwrap_or(false)
@@ -32,14 +50,24 @@ mod windows_impl {
 
     /// Remove the task (no error if it doesn't exist).
     pub fn disable() -> std::io::Result<()> {
-        if !is_enabled() {
+        if crate::paths::isolated() {
             return Ok(());
         }
-        schtasks(&["/delete", "/tn", TASK_NAME, "/f"]).map(|_| ())
+        let out = schtasks(&["/delete", "/tn", TASK_NAME, "/f"])?;
+        if out.status.success() || !is_enabled() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(
+                String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            ))
+        }
     }
 
     /// Install/replace the task pointing at the current executable.
     pub fn enable() -> std::io::Result<()> {
+        if crate::paths::isolated() {
+            return Ok(());
+        }
         let exe = std::env::current_exe()?;
         let xml = task_xml(&exe.display().to_string());
         let path = std::env::temp_dir().join("clocked-keepalive.xml");

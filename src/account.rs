@@ -1,12 +1,16 @@
 //! Desktop identity, scoped to the same endpoint and token as managed settings.
 use reqwest::blocking::Client;
 use rusqlite::Connection;
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use crate::{config::Config, db, working_hours::account_key};
+use crate::{config::Config, db};
 
-const CACHE_KEY: &str = "account_info";
+const CACHE: Cache = Cache {
+    key: "account_info",
+    field: "info",
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AccountInfo {
@@ -38,18 +42,56 @@ impl AccountInfo {
 }
 
 #[derive(Serialize, Deserialize)]
-struct CachedAccount {
+struct Entry<T> {
     account: String,
-    info: AccountInfo,
+    // Keep the on-disk names of the identity, schedule and inactivity fields.
+    #[serde(flatten)]
+    fields: BTreeMap<String, T>,
+}
+
+pub(crate) struct Cache {
+    pub key: &'static str,
+    pub field: &'static str,
+}
+
+impl Cache {
+    pub fn decode<T: DeserializeOwned>(&self, raw: &str, account: &str) -> Option<T> {
+        let mut entry: Entry<T> = serde_json::from_str(raw).ok()?;
+        if entry.account != account {
+            return None;
+        }
+        entry.fields.remove(self.field)
+    }
+
+    pub fn get<T: DeserializeOwned>(&self, conn: &Connection, cfg: &Config) -> Option<T> {
+        if !cfg.is_configured() {
+            return None;
+        }
+        self.decode(&db::meta_get(conn, self.key).ok()??, &cfg.account_key())
+    }
+
+    pub fn put(
+        &self,
+        conn: &Connection,
+        cfg: &Config,
+        value: &impl Serialize,
+    ) -> Result<usize, Box<dyn std::error::Error>> {
+        let raw = serde_json::to_string(&Entry {
+            account: cfg.account_key(),
+            fields: BTreeMap::from([(self.field.to_owned(), value)]),
+        })?;
+        if db::meta_get(conn, self.key)?.as_deref() == Some(&raw) {
+            return Ok(0);
+        }
+        db::meta_set(conn, self.key, &raw)?;
+        Ok(1)
+    }
 }
 
 pub fn cached(conn: &Connection, cfg: &Config) -> Option<AccountInfo> {
-    if !cfg.is_configured() {
-        return None;
-    }
-    let raw = db::meta_get(conn, CACHE_KEY).ok()??;
-    let cache: CachedAccount = serde_json::from_str(&raw).ok()?;
-    (cache.account == account_key(cfg) && !cache.info.is_empty()).then_some(cache.info)
+    CACHE
+        .get::<AccountInfo>(conn, cfg)
+        .filter(|info| !info.is_empty())
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -64,28 +106,22 @@ pub fn save(conn: &Connection, cfg: &Config, info: &AccountInfo) {
     if !cfg.is_configured() {
         return;
     }
-    let account = account_key(cfg);
-    let previous = db::meta_get(conn, CACHE_KEY).ok().flatten();
-    if info.is_empty() {
-        // A denial for an old token must not clear a newer sign-in.
-        let Some(raw) = previous else { return };
-        if serde_json::from_str::<CachedAccount>(&raw).is_ok_and(|c| c.account == account) {
-            let _ = conn.execute(
-                "DELETE FROM meta WHERE key = ? AND value = ?",
-                [CACHE_KEY, &raw],
-            );
-        }
+    if !info.is_empty() {
+        let _ = CACHE.put(conn, cfg, info);
         return;
     }
-    let entry = CachedAccount {
-        account,
-        info: info.clone(),
-    };
-    let Ok(value) = serde_json::to_string(&entry) else {
+    // A denial for an old token must not clear a newer sign-in.
+    let Ok(Some(raw)) = db::meta_get(conn, CACHE.key) else {
         return;
     };
-    if previous.as_ref() != Some(&value) {
-        let _ = db::meta_set(conn, CACHE_KEY, &value);
+    if CACHE
+        .decode::<AccountInfo>(&raw, &cfg.account_key())
+        .is_some()
+    {
+        let _ = conn.execute(
+            "DELETE FROM meta WHERE key = ? AND value = ?",
+            [CACHE.key, &raw],
+        );
     }
 }
 
@@ -176,7 +212,7 @@ mod tests {
         let info = identity("Alice", "alice@example.test");
         assert_eq!(cached(&conn, &cfg), None);
         save(&conn, &cfg, &info);
-        let raw = db::meta_get(&conn, CACHE_KEY).unwrap().unwrap();
+        let raw = db::meta_get(&conn, CACHE.key).unwrap().unwrap();
         assert!(!raw.contains(&cfg.bearer_token));
         cfg.worker_url = "https://first.test".into();
         assert_eq!(cached(&conn, &cfg), Some(info.clone()));
@@ -195,7 +231,7 @@ mod tests {
         }
         save(&conn, &cfg, &identity(" ", "\t"));
         assert_eq!(cached(&conn, &cfg), None);
-        assert_eq!(db::meta_get(&conn, CACHE_KEY).unwrap(), None);
+        assert_eq!(db::meta_get(&conn, CACHE.key).unwrap(), None);
     }
 
     /// Drop the connection without a response to simulate a network failure.

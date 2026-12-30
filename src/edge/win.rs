@@ -45,8 +45,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::{EM_LIMITTEXT, EM_SETCUEBANNER, EM_SETSEL, WM_MOUSELEAVE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey, MOD_NOREPEAT, VK_DOWN,
-    VK_ESCAPE, VK_RETURN, VK_UP,
+    GetCapture, RegisterHotKey, ReleaseCapture, SetCapture, SetFocus, UnregisterHotKey,
+    MOD_NOREPEAT, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
 };
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE,
@@ -458,20 +458,26 @@ impl Shown {
         self.content = content;
     }
 
-    /// The window's picture as of now.
-    fn frame(&mut self, pointer: &Pointer<Hit>, native_border: bool) -> Option<Canvas> {
+    fn look(&self, pointer: &Pointer<Hit>, native_border: bool) -> Option<Canvas> {
         let mut look = Canvas::new(self.layout.width, self.layout.height)?;
         paint(self, pointer, native_border, &mut look);
+        Some(look)
+    }
+
+    /// The window's picture as of now.
+    fn frame(&mut self, pointer: &Pointer<Hit>, native_border: bool) -> Option<Canvas> {
         let placed = self.placed?;
         let Some(morph) = &mut self.morph else {
-            return Some(look);
+            return self.look(pointer, native_border);
         };
+        let (old, new) = morph.alphas();
         let (width, height) = (placed.right - placed.left, placed.bottom - placed.top);
         let mut canvas = Canvas::new(width, height)?;
         canvas.clear(self.colors.card);
-        let (old, new) = morph.alphas();
         canvas.overlay(&mut morph.old, old);
-        canvas.overlay(&mut look, new);
+        if new > 0.0 {
+            canvas.overlay(&mut self.look(pointer, native_border)?, new);
+        }
         if !native_border {
             let all = RECT {
                 right: width,
@@ -517,7 +523,9 @@ struct Edge {
     board: Board,
     shown: Option<Shown>,
     pointer: Pointer<Hit>,
+    wheel: i32,
     escape_registered: bool,
+    locked: bool,
     last_tick: Instant,
     /// The rail's text box, hidden unless it is being typed in.
     edit: HWND,
@@ -546,7 +554,13 @@ thread_local! {
 /// that sends window messages: those re-enter `wndproc`, which borrows the same
 /// cell.
 fn with_edge<R>(f: impl FnOnce(&mut Edge) -> R) -> Option<R> {
-    EDGE.with(|cell| cell.try_borrow_mut().ok()?.as_mut().map(f))
+    EDGE.with(|cell| match cell.try_borrow_mut() {
+        Ok(mut edge) => edge.as_mut().map(f),
+        Err(_) => {
+            crate::logln!("edge state re-entered");
+            None
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -590,7 +604,9 @@ pub fn create(main_hwnd: HWND, answer_msg: u32, rail_msg: u32) -> bool {
             board: Board::default(),
             shown: None,
             pointer: Pointer::default(),
+            wheel: 0,
             escape_registered: false,
+            locked: false,
             last_tick: Instant::now(),
             edit,
             edit_brush: unsafe { CreateSolidBrush(colorref(colors.hover)) },
@@ -758,8 +774,15 @@ pub fn destroy() {
 }
 
 fn encode_answer(id: u64, answer: PromptAnswer) -> (WPARAM, LPARAM) {
-    let index = ANSWERS.iter().position(|a| *a == answer).unwrap_or(0);
-    (WPARAM(id as usize), LPARAM(index as isize))
+    let index = match answer {
+        PromptAnswer::SinceAsked => 0,
+        PromptAnswer::FromNow => 1,
+        PromptAnswer::CountAway => 2,
+        PromptAnswer::NotWorking => 3,
+        PromptAnswer::Count => 4,
+        PromptAnswer::LeaveOut => 5,
+    };
+    (WPARAM(id as usize), LPARAM(index))
 }
 
 /// The prompt id and answer carried by `answer_msg`.
@@ -801,6 +824,45 @@ fn hidden_by_system() -> bool {
     })
 }
 
+pub fn set_locked(locked: bool) {
+    with_edge(|e| e.locked = locked);
+    update(|_| {});
+}
+
+/// Full-screen transitions can happen without any change to the projects.
+pub fn check_visibility() {
+    let visible = with_edge(|e| {
+        (!e.locked && e.board.current().is_some())
+            .then(|| e.shown.as_ref().is_some_and(|s| s.visible))
+    });
+    if visible
+        .flatten()
+        .is_some_and(|visible| visible == hidden_by_system())
+    {
+        update(|_| {});
+    }
+}
+
+fn needs_tick(board: &Board, hidden: bool) -> bool {
+    !hidden
+        && (board.toast.is_some()
+            || match board.current() {
+                Some(Card::IdleWarning) => true,
+                Some(Card::Rail) => board.rail.needs_seconds(),
+                _ => false,
+            })
+}
+
+fn tick_period(board: &Board, locked: bool, system_hidden: bool) -> Option<u32> {
+    if locked || (board.current().is_none() && board.toast.is_none()) {
+        None
+    } else if system_hidden {
+        Some(3000)
+    } else {
+        Some(1000)
+    }
+}
+
 /// Window calls decided on while the state was borrowed, made after it is not.
 enum Change {
     Hide,
@@ -815,7 +877,7 @@ enum Change {
 
 /// Bring the window in line with the board.
 fn present() {
-    let hidden = hidden_by_system();
+    let system_hidden = hidden_by_system();
     let cursor = cursor_pos();
     let monitor = unsafe { MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST) };
     let place = place_on(monitor);
@@ -824,6 +886,15 @@ fn present() {
     let animate = animations_enabled();
 
     let planned = with_edge(|e| {
+        let hidden = e.locked || system_hidden;
+        if !hidden && !e.shown.as_ref().is_some_and(|s| s.visible) {
+            // A queued message may have expired while the timer was parked.
+            e.board.age_toast(Instant::now(), Duration::ZERO, None);
+        }
+        if !e.board.rail.open {
+            e.wheel = 0;
+        }
+        let period = tick_period(&e.board, e.locked, system_hidden);
         let card = e.board.current();
         if card.is_none() || hidden {
             if let Some(shown) = &mut e.shown {
@@ -837,7 +908,7 @@ fn present() {
             }
             e.pointer = Pointer::default();
             e.drag = None;
-            return Some((e.hwnd, card.is_some(), Change::Hide));
+            return Some((e.hwnd, period, Change::Hide));
         }
         let card = card?;
         let content = e.board.content(card);
@@ -904,16 +975,15 @@ fn present() {
             moving: shown.moving(),
             repaint,
         };
-        Some((e.hwnd, true, change))
+        Some((e.hwnd, period, change))
     });
-    let Some((hwnd, ticking, change)) = planned.flatten() else {
+    let Some((hwnd, period, change)) = planned.flatten() else {
         return;
     };
     sync_escape_key();
     unsafe {
-        if ticking {
-            // Also while hidden, to notice when full screen ends.
-            SetTimer(Some(hwnd), TIMER_TICK, 1000, None);
+        if let Some(ms) = period {
+            SetTimer(Some(hwnd), TIMER_TICK, ms, None);
         } else {
             let _ = KillTimer(Some(hwnd), TIMER_TICK);
         }
@@ -1053,33 +1123,38 @@ fn next_frame(hwnd: HWND) {
 }
 
 fn tick() {
-    with_edge(|e| {
+    let refresh = with_edge(|e| {
+        let reading = e.shown.as_ref().filter(|s| s.visible).map(|s| s.card);
+        if !needs_tick(&e.board, e.locked || reading.is_none()) {
+            return false;
+        }
         let now = Instant::now();
         let elapsed = now.duration_since(std::mem::replace(&mut e.last_tick, now));
+        // The timer may have been off, so one tick never counts for more than itself.
+        let elapsed = elapsed.min(Duration::from_millis(1200));
         // Pointing at a message keeps it up.
         if !e.pointer.is_inside() {
-            let on_screen = e.shown.as_ref().filter(|shown| shown.visible);
-            let reading = on_screen.map(|shown| shown.card);
-            // The timer may have been off, so one tick never counts for more than itself.
-            let elapsed = elapsed.min(Duration::from_millis(1200));
             e.board.age_toast(now, elapsed, reading);
         }
-        let rail_up = e
-            .shown
-            .as_ref()
-            .is_some_and(|s| s.visible && s.card == Card::Rail);
-        if rail_up {
+        if reading == Some(Card::Rail) {
             let (hover, inside) = (e.pointer.hover, e.pointer.is_inside());
-            let elapsed = elapsed.min(Duration::from_millis(1200));
             e.board.rail.age(elapsed, hover, inside);
         }
+        true
     });
-    present();
+    if refresh == Some(true) {
+        present();
+    } else {
+        check_visibility();
+    }
 }
 
 /// Esc tucks a question away, but only while the pointer is on it: the window has
 /// no keyboard focus, and Esc belongs to the app that does.
 fn sync_escape_key() {
+    if crate::paths::isolated() {
+        return;
+    }
     let change = with_edge(|e| {
         let on_prompt = e
             .shown
@@ -1170,6 +1245,12 @@ fn arm_rail_timer(hwnd: HWND, delay_ms: u32) {
     unsafe {
         SetTimer(Some(hwnd), TIMER_RAIL, delay_ms, None);
     }
+}
+
+fn wheel_rows(remainder: &mut i32, delta: i32) -> i32 {
+    let units = *remainder + delta;
+    *remainder = units % WHEEL_DELTA as i32;
+    -units / WHEEL_DELTA as i32
 }
 
 /// The pointer has rested on the pill, or has been gone for a while.
@@ -1606,9 +1687,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(brush.0 as isize)
         }
         WM_MOUSEWHEEL => {
-            let notches = ((wp.0 >> 16) & 0xFFFF) as i16 as i32 / WHEEL_DELTA as i32;
-            with_edge(|e| e.board.rail.scroll(-notches));
-            present();
+            let delta = ((wp.0 >> 16) & 0xFFFF) as i16 as i32;
+            let scrolled = with_edge(|e| {
+                if e.board.current() != Some(Card::Rail)
+                    || !e.board.rail.open
+                    || e.board.rail.typing_start
+                {
+                    return false;
+                }
+                let rows = wheel_rows(&mut e.wheel, delta);
+                if rows == 0 {
+                    return false;
+                }
+                e.board.rail.scroll(rows);
+                true
+            });
+            if scrolled == Some(true) {
+                present();
+            }
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
@@ -1685,18 +1781,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let at = e.board.rail.anchor.filter(|_| moved)?;
                 Some(RailAction::Moved(at.x, at.y))
             });
-            if let Some(action) = dropped.flatten() {
-                let _ = ReleaseCapture();
-                post_rail_action(Some(action));
-                invalidate(hwnd);
-                return LRESULT(0);
-            }
             let released = with_edge(|e| {
                 let hit = e.shown.as_ref()?.hit(point_from(lp));
                 e.pointer.released(hit)
             });
-            if let Some(clicked) = released.flatten() {
+            // The pressed row or even the whole card may have disappeared.
+            if GetCapture() == hwnd {
                 let _ = ReleaseCapture();
+            }
+            if let Some(action) = dropped.flatten() {
+                post_rail_action(Some(action));
+                invalidate(hwnd);
+            } else if let Some(clicked) = released.flatten() {
                 invalidate(hwnd);
                 if let Some(hit) = clicked {
                     perform(hit);
@@ -1900,6 +1996,73 @@ mod tests {
     use crate::edge::tests::{after_hours, gap, in_two_minutes, reclaim};
 
     #[test]
+    fn tick_period_keeps_watching_for_full_screen() {
+        let mut board = Board::default();
+        assert_eq!(tick_period(&board, false, false), None);
+        assert_eq!(tick_period(&board, false, true), None);
+        board.rail.set_view(Some(View::default()));
+        board.rail.tracking = true;
+        assert!(!needs_tick(&board, false));
+        assert_eq!(tick_period(&board, false, false), Some(1000));
+        assert_eq!(tick_period(&board, false, true), Some(3000));
+        assert_eq!(tick_period(&board, true, false), None);
+        assert_eq!(tick_period(&board, true, true), None);
+
+        board.set_prompt(Some(after_hours(1, None)));
+        assert_eq!(tick_period(&board, false, false), Some(1000));
+        assert_eq!(tick_period(&board, false, true), Some(3000));
+        board.tucked = true;
+        assert_eq!(tick_period(&board, false, false), Some(1000));
+        assert_eq!(tick_period(&board, false, true), Some(3000));
+    }
+
+    #[test]
+    fn seconds_tick_only_for_visible_changes_or_a_waiting_toast() {
+        let mut board = Board::default();
+        assert!(!needs_tick(&board, false));
+        board.rail.set_view(Some(View::default()));
+        board.rail.tracking = true;
+        assert!(!needs_tick(&board, false));
+        board.rail.prefs.ring = RingStyle::Seconds;
+        assert!(needs_tick(&board, false));
+        assert!(!needs_tick(&board, true));
+        board.rail.expand();
+        assert!(!needs_tick(&board, false));
+        board.rail.collapse();
+        assert!(needs_tick(&board, false));
+        board.rail.tracking = false;
+        assert!(!needs_tick(&board, false));
+
+        board.rail.peek();
+        assert!(needs_tick(&board, false));
+        board.rail.expand();
+        board.rail.set_strip(Some(Strip {
+            name: "A".into(),
+            hidden: false,
+        }));
+        assert!(needs_tick(&board, false));
+        board.rail.set_strip(None);
+        board
+            .rail
+            .set_start(Some(Start::new(None, None, chrono::Local::now())));
+        assert!(needs_tick(&board, false));
+        board.rail.age(Duration::from_secs(600), None, false);
+        assert!(!needs_tick(&board, false));
+
+        board.idle_deadline = Some(in_two_minutes());
+        assert!(needs_tick(&board, false));
+        assert!(!needs_tick(&board, true));
+        board.set_prompt(Some(after_hours(1, None)));
+        assert!(!needs_tick(&board, false));
+        board.set_toast("Saved", "", Instant::now());
+        assert!(needs_tick(&board, false));
+        assert!(!needs_tick(&board, true));
+        board.set_prompt(None);
+        board.idle_deadline = None;
+        assert!(needs_tick(&board, false));
+    }
+
+    #[test]
     fn buttons_share_a_row_or_stack() {
         let row = place_buttons(&[100, 60, 80], (16, 316), 50, 34, 8);
         assert!(row.iter().all(|r| r.top == 50 && r.bottom == 84));
@@ -1988,6 +2151,16 @@ mod tests {
                 assert_eq!(answers.count(), content.options.len());
             }
         }
+    }
+
+    #[test]
+    fn small_wheel_deltas_add_up_and_reverse_direction() {
+        let mut wheel = 0;
+        assert_eq!(wheel_rows(&mut wheel, -45), 0);
+        assert_eq!(wheel_rows(&mut wheel, -90), 1);
+        assert_eq!(wheel_rows(&mut wheel, 120), 0);
+        assert_eq!(wheel_rows(&mut wheel, 135), -2);
+        assert_eq!(wheel, 0);
     }
 
     #[test]

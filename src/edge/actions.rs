@@ -2,8 +2,7 @@ use super::{RailAction, RailPrefs, Start, Strip};
 use crate::projects::{self, Choice, Removed, Switched};
 use rusqlite::Connection;
 
-pub const META_RAIL_POSITION: &str = "rail_position";
-pub const META_RAIL_PINNED: &str = "rail_pinned";
+pub use super::prefs::{META_RAIL_PINNED, META_RAIL_POSITION};
 
 #[derive(Default)]
 pub struct Actions {

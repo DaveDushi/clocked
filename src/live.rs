@@ -18,6 +18,7 @@ struct Timing {
     burst: Duration,
     ping: Duration,
     grace: Duration,
+    probe: Duration,
     hourly: Duration,
     first: Duration,
 }
@@ -27,6 +28,7 @@ const TIMING: Timing = Timing {
     burst: Duration::from_millis(300),
     ping: Duration::from_secs(60),
     grace: Duration::from_secs(15),
+    probe: Duration::from_secs(5),
     hourly: Duration::from_secs(3600),
     first: Duration::from_secs(1),
 };
@@ -44,6 +46,8 @@ struct State {
     socket: Mutex<Option<Arc<TcpStream>>>,
     stopped: AtomicBool,
     connected: AtomicBool,
+    probe: AtomicBool,
+    retry: AtomicBool,
     unauthorized: AtomicBool,
 }
 
@@ -55,7 +59,7 @@ struct Listener {
 
 impl Listener {
     fn configure(&mut self, config: &Config, timing: Timing, notify: Notify) {
-        if self.key != crate::working_hours::account_key(config) {
+        if self.key != config.account_key() {
             self.signal(Event::Stop);
             *self = listen(config, timing, notify);
         }
@@ -63,6 +67,15 @@ impl Listener {
 
     fn allows(&self, key: &str) -> bool {
         self.key == key
+    }
+
+    fn wake(&self, reason: &str) {
+        if reason == "unlock" && self.state.connected.load(Ordering::Acquire) {
+            // A missed resume can leave a half-open socket marked connected.
+            self.state.probe.store(true, Ordering::Release);
+        } else {
+            self.signal(Event::Wake);
+        }
     }
 
     fn http_result(&self, status: reqwest::StatusCode, was_down: bool, from_open: bool) {
@@ -125,6 +138,9 @@ pub fn start(config: &Config, wake: impl Fn() + Send + Sync + 'static) {
         if hint.policy {
             crate::sync::request_policy();
         }
+        if hint.sessions {
+            crate::sync::request_today();
+        }
         wake();
     });
     let mut desktop = DESKTOP.lock().unwrap();
@@ -140,25 +156,24 @@ pub fn configure(config: &Config) {
     old.configure(config, TIMING, notify.clone());
 }
 
-pub fn resume() {
+pub fn wake(reason: &str) {
     if let Some((_, listener)) = DESKTOP.lock().unwrap().as_ref() {
-        listener.signal(Event::Wake);
+        listener.wake(reason);
     }
 }
 
 /// False once the server refused this sign-in. Offline accounts stay signed in.
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "macos"))]
 pub fn signed_in(cfg: &Config) -> bool {
     let desktop = DESKTOP.lock().unwrap();
     account_status(cfg, desktop.as_ref().map(|(_, listener)| listener))
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos", test))]
 fn account_status(cfg: &Config, listener: Option<&Listener>) -> bool {
     cfg.is_configured()
         && !listener.is_some_and(|l| {
-            l.state.unauthorized.load(Ordering::Acquire)
-                && l.key == crate::working_hours::account_key(cfg)
+            l.state.unauthorized.load(Ordering::Acquire) && l.key == cfg.account_key()
         })
 }
 
@@ -171,7 +186,7 @@ pub fn connected() -> bool {
 }
 
 pub fn send(cfg: &Config, request: RequestBuilder) -> Result<Response, Box<dyn std::error::Error>> {
-    let key = crate::working_hours::account_key(cfg);
+    let key = cfg.account_key();
     {
         let desktop = DESKTOP.lock().unwrap();
         if let Some((_, listener)) = desktop.as_ref() {
@@ -199,12 +214,14 @@ pub fn send(cfg: &Config, request: RequestBuilder) -> Result<Response, Box<dyn s
 struct Hint {
     projects: bool,
     policy: bool,
+    sessions: bool,
 }
 
 impl Hint {
     const ALL: Self = Self {
         projects: true,
         policy: true,
+        sessions: true,
     };
     fn parse(text: &str) -> Self {
         #[derive(serde::Deserialize)]
@@ -221,7 +238,7 @@ impl Hint {
         let mut hint = Self::default();
         for part in change.what {
             match part.as_str() {
-                "sessions" => (),
+                "sessions" => hint.sessions = true,
                 "projects" => hint.projects = true,
                 "policy" => hint.policy = true,
                 _ => return Self::ALL,
@@ -237,7 +254,7 @@ fn listen(cfg: &Config, timing: Timing, notify: Notify) -> Listener {
     let (events, rx) = mpsc::channel();
     let state = Arc::new(State::default());
     let listener = Listener {
-        key: crate::working_hours::account_key(cfg),
+        key: cfg.account_key(),
         state: state.clone(),
         events,
     };
@@ -256,6 +273,9 @@ fn run(cfg: &Config, state: &State, rx: mpsc::Receiver<Event>, timing: Timing, n
             .ok()
             .flatten();
         state.connected.store(false, Ordering::Release);
+        let retry = state.retry.swap(false, Ordering::AcqRel);
+        // A read can fail before the queued unlock probe gets to send its ping.
+        let pending_probe = state.probe.swap(false, Ordering::AcqRel);
         state.socket.lock().unwrap().take();
         if status == Some(401) {
             state.unauthorized.store(true, Ordering::Release);
@@ -266,6 +286,8 @@ fn run(cfg: &Config, state: &State, rx: mpsc::Receiver<Event>, timing: Timing, n
         let hourly = matches!(status, Some(403 | 404 | 426));
         let delay = if hourly {
             timing.hourly
+        } else if retry || pending_probe {
+            Duration::ZERO
         } else {
             let jitter = || timing.first * (1 + (uuid::Uuid::new_v4().as_u128() % 10) as u32);
             let delay = backoff.unwrap_or_else(jitter);
@@ -409,6 +431,8 @@ fn connect(
         }
     };
     *opened = Some(Instant::now());
+    state.probe.store(false, Ordering::Release);
+    state.retry.store(false, Ordering::Release);
     state.connected.store(true, Ordering::Release);
     let mut pending = Hint::ALL;
     let mut initial = true;
@@ -424,19 +448,28 @@ fn connect(
             }
             notify(std::mem::take(&mut pending));
         }
-        if now >= ping {
+        // Finish any outstanding ping first so repeated unlocks cannot
+        // postpone the deadline or mistake an older pong for a new one.
+        if waiting && state.probe.load(Ordering::Acquire) {
+            ping = ping.min(now + timing.probe);
+        }
+        let probe = !waiting && state.probe.swap(false, Ordering::AcqRel);
+        if now >= ping || probe {
             if waiting {
                 break;
             }
+            state.retry.store(probe, Ordering::Release);
             socket.send(Message::text("ping"))?;
             waiting = true;
-            ping = now + timing.grace;
+            ping = now + if probe { timing.probe } else { timing.grace };
         }
         let deadline = if pending == Hint::default() {
             ping
         } else {
             ping.min(due)
         };
+        // On Windows, shutting the socket down does not end a blocked read while the
+        // other side is silent, so `signal` depends on this limit to be noticed.
         let timeout = deadline
             .saturating_duration_since(now)
             .clamp(Duration::from_millis(1), timing.io);
@@ -444,6 +477,7 @@ fn connect(
         let hint = match socket.read() {
             Ok(Message::Text(text)) if text == "pong" => {
                 if waiting {
+                    state.retry.store(false, Ordering::Release);
                     waiting = false;
                     ping = Instant::now() + timing.ping;
                 }
@@ -465,6 +499,7 @@ fn connect(
         }
         pending.projects |= hint.projects;
         pending.policy |= hint.policy;
+        pending.sessions |= hint.sessions;
     }
     if pending != Hint::default() && !state.stopped.load(Ordering::Acquire) {
         if initial {
@@ -490,6 +525,7 @@ mod tests {
         burst: Duration::from_millis(40),
         ping: Duration::from_secs(10),
         grace: Duration::from_millis(100),
+        probe: Duration::from_millis(100),
         hourly: Duration::from_millis(400),
         first: Duration::from_millis(3),
     };
@@ -581,12 +617,10 @@ mod tests {
     }
 
     #[test]
-    fn bursts_merge_and_session_only_and_pong_are_silent() {
+    fn bursts_merge_and_pong_is_silent() {
         let server = Server::new(FAST);
         let mut peer = server.open();
-        for msg in ["pong", r#"{"type":"changed","what":["sessions"]}"#] {
-            peer.send(Message::text(msg)).unwrap();
-        }
+        peer.send(Message::text("pong")).unwrap();
         assert!(server.hints.recv_timeout(FAST.burst * 3).is_err());
         for part in ["projects", "policy", "projects"] {
             peer.send(Message::text(
@@ -594,21 +628,35 @@ mod tests {
             ))
             .unwrap();
         }
-        assert_eq!(server.hints.recv_timeout(WAIT).unwrap(), Hint::ALL);
+        assert_eq!(
+            server.hints.recv_timeout(WAIT).unwrap(),
+            Hint {
+                projects: true,
+                policy: true,
+                sessions: false,
+            }
+        );
         assert!(server.hints.recv_timeout(FAST.burst * 3).is_err());
         for (part, expected) in [
             (
                 "projects",
                 Hint {
                     projects: true,
-                    policy: false,
+                    ..Hint::default()
                 },
             ),
             (
                 "policy",
                 Hint {
-                    projects: false,
                     policy: true,
+                    ..Hint::default()
+                },
+            ),
+            (
+                "sessions",
+                Hint {
+                    sessions: true,
+                    ..Hint::default()
                 },
             ),
             ("new", Hint::ALL),
@@ -619,6 +667,71 @@ mod tests {
             .unwrap();
             assert_eq!(server.hints.recv_timeout(WAIT).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn unlock_probes_the_same_socket_and_resume_still_replaces_it() {
+        let server = Server::new(FAST);
+        let mut peer = server.open();
+        server.listener.wake("unlock");
+        assert_eq!(peer.read().unwrap(), Message::text("ping"));
+        peer.send(Message::text("pong")).unwrap();
+        assert!(server.accept(FAST.grace * 2).is_none());
+        peer.send(Message::text(r#"{"type":"changed","what":["projects"]}"#))
+            .unwrap();
+        assert_eq!(
+            server.hints.recv_timeout(WAIT).unwrap(),
+            Hint {
+                projects: true,
+                ..Hint::default()
+            }
+        );
+        server.listener.wake("resume");
+        assert!(peer.read().is_err());
+        let _new = server.open();
+    }
+
+    #[test]
+    fn unlock_replaces_a_silent_socket_even_without_a_resume_event() {
+        let server = Server::new(FAST);
+        let mut peer = server.open();
+        server.listener.wake("unlock");
+        assert_eq!(peer.read().unwrap(), Message::text("ping"));
+        server.listener.wake("unlock");
+        let _new = server.open();
+        assert!(peer.read().is_err());
+    }
+
+    #[test]
+    fn unanswered_unlock_probe_reconnects_without_backoff() {
+        let server = Server::new(Timing {
+            first: Duration::from_secs(5),
+            ..FAST
+        });
+        let mut peer = server.open();
+        server.listener.wake("unlock");
+        assert_eq!(peer.read().unwrap(), Message::text("ping"));
+        let started = Instant::now();
+        let _new = server.open();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(peer.read().is_err());
+    }
+
+    #[test]
+    fn unlock_shortens_the_wait_for_a_ping_already_in_flight() {
+        let server = Server::new(Timing {
+            ping: Duration::from_millis(120),
+            grace: Duration::from_secs(5),
+            first: Duration::from_secs(5),
+            ..FAST
+        });
+        let mut peer = server.open();
+        assert_eq!(peer.read().unwrap(), Message::text("ping"));
+        server.listener.wake("unlock");
+        let started = Instant::now();
+        let _new = server.open();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(peer.read().is_err());
     }
 
     #[test]
@@ -648,15 +761,11 @@ mod tests {
         server.listener.configure(&cfg, FAST, notify.clone());
         assert!(peer.read().is_err());
         assert!(!server.listener.allows(&old_key));
-        assert!(server
-            .listener
-            .allows(&crate::working_hours::account_key(&cfg)));
+        assert!(server.listener.allows(&cfg.account_key()));
         server.refuse_with(401, "replacement");
         assert!(server.accept(FAST.burst * 3).is_none());
         server.listener.configure(&cfg, FAST, notify.clone());
-        assert!(server
-            .listener
-            .allows(&crate::working_hours::account_key(&cfg)));
+        assert!(server.listener.allows(&cfg.account_key()));
         let next = TcpListener::bind("127.0.0.1:0").unwrap();
         next.set_nonblocking(true).unwrap();
         server.port = next;

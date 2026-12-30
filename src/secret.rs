@@ -11,11 +11,99 @@
 #[cfg(windows)]
 pub use windows_impl::{load_token, save_token};
 
-#[cfg(target_os = "macos")]
-pub use macos_impl::{load_token, save_token};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use unix::{load_token, save_token};
 
-#[cfg(target_os = "linux")]
-pub use linux_impl::{load_token, save_token};
+// The keyring item is shared with the installed copy, so isolated debug runs
+// keep a plain token file in their own data directory.
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn load_smoke(dir: &std::path::Path) -> String {
+    std::fs::read_to_string(dir.join("token.smoke"))
+        .map(|token| token.trim().to_owned())
+        .unwrap_or_default()
+}
+
+#[cfg(any(test, target_os = "macos", target_os = "linux"))]
+fn save_smoke(dir: &std::path::Path, token: &str) -> std::io::Result<()> {
+    let path = dir.join("token.smoke");
+    let token = token.trim();
+    if token.is_empty() {
+        return match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            result => result,
+        };
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // Replacing the file also fixes the permissions of a pre-seeded token.
+        let tmp = dir.join(format!(".token.smoke.{}", uuid::Uuid::new_v4()));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.write_all(token.as_bytes())
+            .and_then(|()| std::fs::rename(&tmp, path))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(tmp);
+            })
+    }
+    #[cfg(not(unix))]
+    std::fs::write(path, token)
+}
+
+#[test]
+fn smoke_token_survives_a_restart_and_clears() {
+    let dir = crate::paths::data_dir().unwrap().join("smoke-token");
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("token.smoke");
+    assert_eq!(load_smoke(&dir), "");
+    save_smoke(&dir, "  clk_test \n").unwrap();
+    assert_eq!(load_smoke(&dir), "clk_test");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "clk_test");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_smoke(&dir, "clk_replaced").unwrap();
+        assert_eq!(load_smoke(&dir), "clk_replaced");
+        assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    save_smoke(&dir, "").unwrap();
+    assert_eq!(load_smoke(&dir), "");
+    assert!(!file.exists());
+    save_smoke(&dir, "  ").unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod unix {
+    #[cfg(target_os = "linux")]
+    use super::linux_impl as platform;
+    #[cfg(target_os = "macos")]
+    use super::macos_impl as platform;
+
+    pub fn load_token() -> String {
+        if crate::paths::isolated() {
+            return crate::paths::data_dir()
+                .map(|dir| super::load_smoke(&dir))
+                .unwrap_or_default();
+        }
+        platform::load_token()
+    }
+
+    pub fn save_token(token: &str) -> std::io::Result<()> {
+        if crate::paths::isolated() {
+            let dir = crate::paths::data_dir()
+                .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no data dir"))?;
+            return super::save_smoke(&dir, token);
+        }
+        platform::save_token(token)
+    }
+}
 
 #[cfg(windows)]
 mod windows_impl {

@@ -51,7 +51,15 @@ use crate::ui::window::{
     DpiScope,
 };
 
-const CLASS: PCWSTR = w!("ClockedSettingsWindow");
+// FindWindowW searches every process on the desktop.
+fn settings_class() -> PCWSTR {
+    if crate::paths::isolated() {
+        w!("ClockedSettingsWindowDebug")
+    } else {
+        w!("ClockedSettingsWindow")
+    }
+}
+
 const WINDOW_STYLES: WINDOW_STYLE = WINDOW_STYLE(
     WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0,
 );
@@ -69,6 +77,8 @@ const WM_ACCOUNT_CHANGED: u32 = WM_APP + 1;
 const WM_ACCOUNT_INFO: u32 = WM_APP + 2;
 /// Reply from the time picker. WPARAM: which `Schedule::times` entry it sets.
 const WM_TIME_PICKED: u32 = WM_APP + 3;
+const WM_KEEP_RUNNING: u32 = WM_APP + 4;
+const SAVE_ERROR: &str = "Couldn't save settings.";
 
 /// Embedded by build.rs; shown in the taskbar and Alt+Tab.
 const ICON_RESOURCE: usize = 1;
@@ -105,7 +115,7 @@ impl Account {
         }
         let prefix: String = token.chars().take(12).collect();
         Self {
-            connected: true,
+            connected: crate::live::signed_in(c),
             status: "",
             signing_in: false,
             token_hint: format!("Saved token: {prefix}… · Leave blank to keep"),
@@ -151,6 +161,9 @@ struct Ctx {
     switch_anim: Cell<Option<(Hit, Instant)>>,
 
     switches: Cell<Switches>,
+    keep_running_loaded: Cell<Option<bool>>,
+    keep_running_touched: Cell<bool>,
+    error: Cell<&'static str>,
     /// Whether Projects were on when the window opened. A sync can change that.
     projects_before: Cell<bool>,
     schedule: Cell<Schedule>,
@@ -211,7 +224,7 @@ pub fn open(main_hwnd_raw: isize, saved_msg: u32, sign_in_msg: u32) {
         let hinst = HINSTANCE(module.0);
         ensure_class(hinst);
 
-        if let Ok(existing) = FindWindowW(CLASS, PCWSTR::null()) {
+        if let Ok(existing) = FindWindowW(settings_class(), PCWSTR::null()) {
             if !existing.is_invalid() {
                 if IsIconic(existing).as_bool() {
                     let _ = ShowWindow(existing, SW_RESTORE);
@@ -271,6 +284,9 @@ pub fn open(main_hwnd_raw: isize, saved_msg: u32, sign_in_msg: u32) {
             restore_focus: Cell::new(None),
             switch_anim: Cell::new(None),
             switches: Cell::new(Switches::default()),
+            keep_running_loaded: Cell::new(None),
+            keep_running_touched: Cell::new(false),
+            error: Cell::new(""),
             projects_before: Cell::new(false),
             schedule: Cell::new(Schedule::default()),
             team_hours: Cell::new(false),
@@ -280,7 +296,7 @@ pub fn open(main_hwnd_raw: isize, saved_msg: u32, sign_in_msg: u32) {
 
         match CreateWindowExW(
             WINDOW_EX_STYLES,
-            CLASS,
+            settings_class(),
             w!("clocked settings"),
             WINDOW_STYLES,
             rect.left,
@@ -308,7 +324,7 @@ pub fn open(main_hwnd_raw: isize, saved_msg: u32, sign_in_msg: u32) {
 /// Tell the settings window, if it is open, that a sign-in attempt ended.
 pub fn refresh_account(signed_in: bool) {
     unsafe {
-        if let Ok(hwnd) = FindWindowW(CLASS, PCWSTR::null()) {
+        if let Ok(hwnd) = FindWindowW(settings_class(), PCWSTR::null()) {
             let _ = PostMessageW(
                 Some(hwnd),
                 WM_ACCOUNT_CHANGED,
@@ -330,7 +346,7 @@ fn ensure_class(hinst: HINSTANCE) {
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
             hInstance: hinst,
-            lpszClassName: CLASS,
+            lpszClassName: settings_class(),
             hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             hIcon: LoadIconW(Some(hinst), PCWSTR(ICON_RESOURCE as *const u16)).unwrap_or_default(),
             ..Default::default()
@@ -432,6 +448,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let info = known_account(&Config::load());
             ctx.account_info.replace(info);
             invalidate(hwnd);
+            LRESULT(0)
+        }
+        WM_KEEP_RUNNING => {
+            let enabled = wp.0 != 0;
+            ctx.keep_running_loaded.set(Some(enabled));
+            if !ctx.keep_running_touched.get() {
+                ctx.switches.set(Switches {
+                    keep_running: enabled,
+                    ..ctx.switches.get()
+                });
+                invalidate(hwnd);
+            }
             LRESULT(0)
         }
         WM_TIME_PICKED => {
@@ -913,6 +941,9 @@ unsafe fn get_text(parent: HWND, id: i32) -> String {
 /// Carry out a click on (or keyboard press of) a painted control. Cancel and
 /// Save destroy the window, which frees `ctx`.
 unsafe fn activate(hwnd: HWND, ctx: &Ctx, hit: Hit) {
+    if !ctx.error.replace("").is_empty() {
+        invalidate(hwnd);
+    }
     match hit {
         Hit::Tab(tab) => show_tab(hwnd, ctx, tab),
         Hit::Day(_)
@@ -924,6 +955,9 @@ unsafe fn activate(hwnd: HWND, ctx: &Ctx, hit: Hit) {
         | Hit::RailRing(_)
         | Hit::RailName(_)
         | Hit::Theme(_) => {
+            if hit == Hit::KeepRunning {
+                ctx.keep_running_touched.set(true);
+            }
             let mut switches = ctx.switches.get();
             switches.toggle(hit);
             ctx.switches.set(switches);
@@ -1515,6 +1549,14 @@ impl Layout {
         }
     }
 
+    fn error_rect(&self, cancel: RECT) -> RECT {
+        RECT {
+            left: scale(PAD, self.dpi),
+            right: cancel.left - scale(8, self.dpi),
+            ..cancel
+        }
+    }
+
     fn client_rect(&self, item: &Item, vp: Viewport) -> RECT {
         offset(item.rect, self.zone_top(item.zone, vp))
     }
@@ -1643,7 +1685,17 @@ fn paint(ctx: &Ctx, canvas: &mut Canvas) {
     canvas.fill_rect(band(top - line, top), palette.border);
     paint_title(ctx, canvas, &palette, &layout);
     for item in of_zone(Zone::Header).chain(of_zone(Zone::Footer)) {
-        paint_item(ctx, canvas, &palette, item, layout.client_rect(item, vp));
+        let rect = layout.client_rect(item, vp);
+        if item.hit == Hit::Cancel && !ctx.error.get().is_empty() {
+            canvas.text(
+                ctx.error.get(),
+                layout.error_rect(rect),
+                ctx.assets.borrow().small,
+                palette.text,
+                DT_LEFT | DT_VCENTER | DT_END_ELLIPSIS,
+            );
+        }
+        paint_item(ctx, canvas, &palette, item, rect);
     }
 
     if let Some(thumb) = layout.scroll_thumb(vp) {
@@ -1767,24 +1819,6 @@ fn paint_identity(
     }
 }
 
-/// A line with round ends.
-fn fill_line(canvas: &mut Canvas, from: (f32, f32), to: (f32, f32), thickness: f32, color: u32) {
-    let radius = thickness / 2.0;
-    let bounds = RECT {
-        left: (from.0.min(to.0) - radius).floor() as i32 - 1,
-        top: (from.1.min(to.1) - radius).floor() as i32 - 1,
-        right: (from.0.max(to.0) + radius).ceil() as i32 + 1,
-        bottom: (from.1.max(to.1) + radius).ceil() as i32 + 1,
-    };
-    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
-    let length_sq = (dx * dx + dy * dy).max(f32::EPSILON);
-    canvas.fill_shape(bounds, color, |x, y| {
-        let (px, py) = (x - from.0, y - from.1);
-        let t = ((px * dx + py * dy) / length_sq).clamp(0.0, 1.0);
-        (px - dx * t).hypot(py - dy * t) - radius
-    });
-}
-
 /// A stepper or time field: its value on the left, its controls on the right.
 fn paint_schedule_field(
     ctx: &Ctx,
@@ -1847,7 +1881,7 @@ fn paint_schedule_field(
         for (turn, reach) in [(time / 720.0, 2.9), (time / 60.0, 4.4)] {
             let (sin, cos) = (turn * std::f32::consts::TAU).sin_cos();
             let tip = (centre.0 + sin * reach * unit, centre.1 - cos * reach * unit);
-            fill_line(canvas, centre, tip, 1.3 * unit, color);
+            canvas.fill_line(centre, tip, 1.3 * unit, color);
         }
         return;
     }
@@ -2084,13 +2118,22 @@ unsafe fn show_account(hwnd: HWND, ctx: &Ctx, c: &Config) {
     });
 }
 
+unsafe fn endpoint(hwnd: HWND, ctx: &Ctx) -> Option<String> {
+    server_url(&get_text(hwnd, ID_WORKER_URL))
+        .inspect_err(|error| {
+            ctx.error.set(error);
+            show_tab(hwnd, ctx, Tab::Account);
+            invalidate(hwnd);
+        })
+        .ok()
+}
+
 /// Sign in to the server in the Worker URL box, which may not be saved yet.
 unsafe fn start_sign_in(hwnd: HWND, ctx: &Ctx) {
-    let target = Config {
-        worker_url: get_text(hwnd, ID_WORKER_URL),
-        ..Default::default()
+    let Some(url) = endpoint(hwnd, ctx) else {
+        return;
     };
-    let url = Box::into_raw(Box::new(target.effective_worker_url().to_string()));
+    let url = Box::into_raw(Box::new(url));
     let main = HWND(ctx.main_hwnd as *mut c_void);
     if PostMessageW(Some(main), ctx.sign_in_msg, WPARAM(url as usize), LPARAM(0)).is_err() {
         drop(Box::from_raw(url));
@@ -2111,19 +2154,28 @@ unsafe fn populate(hwnd: HWND, ctx: &Ctx) {
     // The token box stays empty so the saved token is never shown and Save keeps it.
     show_account(hwnd, ctx, &c);
     ctx.schedule.set(Schedule::from_config(&c));
-    let team = crate::db::open().map(|conn| crate::working_hours::cached(&conn, &c));
-    ctx.team_hours.set(matches!(team, Ok(Some(_))));
-    let projects = projects_enabled();
+    let conn = crate::db::open().ok();
+    let conn = conn.as_ref();
+    ctx.team_hours.set(
+        conn.and_then(|conn| crate::working_hours::cached(conn, &c))
+            .is_some(),
+    );
+    let projects = conn
+        .and_then(|conn| crate::projects::view(conn).ok())
+        .is_some_and(|view| view.enabled);
     ctx.projects_before.set(projects);
-    let rail = rail_prefs();
-    let theme = crate::db::open().and_then(|conn| Theme::load(&conn));
-    let theme = theme.unwrap_or_default();
+    let rail = conn
+        .and_then(|conn| RailPrefs::load(conn).ok())
+        .unwrap_or_default();
+    let theme = conn
+        .and_then(|conn| Theme::load(conn).ok())
+        .unwrap_or_default();
     ctx.switches.set(Switches {
         clock_in: c.clock_in,
         days: selected_days(&c),
         // The actual HKCU\...\Run registry entry and scheduled task, not config.
         autostart: crate::autostart::is_enabled(),
-        keep_running: crate::keepalive::is_enabled(),
+        keep_running: false,
         projects,
         rail: !rail.hidden,
         rail_ring: RingStyle::ALL
@@ -2136,50 +2188,37 @@ unsafe fn populate(hwnd: HWND, ctx: &Ctx) {
             .unwrap_or(0),
         theme: Theme::ALL.iter().position(|t| *t == theme).unwrap_or(0),
     });
+    let settings = hwnd.0 as isize;
+    crate::keepalive::run_async(move || {
+        let enabled = crate::keepalive::is_enabled();
+        let settings = HWND(settings as *mut c_void);
+        let _ = PostMessageW(
+            Some(settings),
+            WM_KEEP_RUNNING,
+            WPARAM(enabled as usize),
+            LPARAM(0),
+        );
+    });
 }
 
-fn rail_prefs() -> RailPrefs {
-    crate::db::open()
-        .and_then(|conn| RailPrefs::load(&conn))
-        .unwrap_or_default()
-}
-
-fn projects_enabled() -> bool {
-    crate::db::open()
-        .and_then(|conn| crate::projects::view(&conn))
-        .is_ok_and(|view| view.enabled)
-}
-
-/// `existing` with the choices made in the window.
-fn edited_config(
-    existing: Config,
-    schedule: Schedule,
-    switches: Switches,
-    worker_url: &str,
-    token: &str,
-) -> Config {
-    let mut c = Config {
-        worker_url: worker_url.trim().to_string(),
-        idle_timeout_secs: schedule.idle_secs,
-        target_hours: schedule.goal_hours,
-        clock_in: switches.clock_in,
-        ..existing
-    };
-    // The saved token is never shown, so an empty box means keep it.
-    if !token.trim().is_empty() {
-        c.bearer_token = token.trim().to_string();
-    }
-    // Hidden in Manual, so kept as they were for a switch back.
-    if switches.clock_in == ClockIn::Automatic {
-        c.work_start = schedule.time_text(0);
-        c.work_end = schedule.time_text(1);
-        c.work_days = switches.work_days();
-    }
-    c
+/// A file error stops Save. Once the file is written, even a failed token
+/// write (`Ok(false)`) must let the app reload the new settings.
+fn write_config(
+    cfg: &Config,
+    store_token: impl FnOnce(&str) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    cfg.save_file()?;
+    Ok(store_token(&cfg.bearer_token)
+        .inspect_err(|e| crate::logln!("token save error: {e}"))
+        .is_ok())
 }
 
 /// Read controls, write config.toml, tell the app to reload, then close.
 unsafe fn save_and_close(hwnd: HWND, ctx: &Ctx) {
+    ctx.error.set("");
+    let Some(url) = endpoint(hwnd, ctx) else {
+        return;
+    };
     let schedule = ctx.schedule.get();
     let switches = ctx.switches.get();
 
@@ -2187,9 +2226,23 @@ unsafe fn save_and_close(hwnd: HWND, ctx: &Ctx) {
         Config::load(),
         schedule,
         switches,
-        &get_text(hwnd, ID_WORKER_URL),
+        &url,
         &get_text(hwnd, ID_TOKEN),
-    );
+        false,
+        || Ok([schedule.time_text(0), schedule.time_text(1)]),
+    )
+    .expect("the time picker stores parsed times");
+    let token_stored = match write_config(&cfg, crate::secret::save_token) {
+        Ok(stored) => stored,
+        Err(e) => {
+            crate::logln!("settings save error: {e}");
+            ctx.error.set(SAVE_ERROR);
+            invalidate(hwnd);
+            return;
+        }
+    };
+    crate::logln!("settings saved");
+    let mut failed = !token_stored;
 
     // Apply the "start at login" choice (registry, not config.toml).
     if switches.autostart != crate::autostart::is_enabled() {
@@ -2200,50 +2253,62 @@ unsafe fn save_and_close(hwnd: HWND, ctx: &Ctx) {
         };
         if let Err(e) = r {
             crate::logln!("autostart update error: {e}");
+            failed = true;
         }
     }
 
     // Apply the "keep running" choice (scheduled task).
-    if switches.keep_running != crate::keepalive::is_enabled() {
-        let r = if switches.keep_running {
-            crate::keepalive::enable()
-        } else {
-            crate::keepalive::disable()
-        };
-        if let Err(e) = r {
-            crate::logln!("keepalive update error: {e}");
-        }
+    if let Some(enabled) = keep_running_change(
+        ctx.keep_running_loaded.get(),
+        ctx.keep_running_touched.get(),
+        switches.keep_running,
+    ) {
+        crate::keepalive::run_async(move || {
+            let r = if enabled {
+                crate::keepalive::enable()
+            } else {
+                crate::keepalive::disable()
+            };
+            if let Err(e) = r {
+                crate::logln!("keepalive update error: {e}");
+            }
+        });
     }
 
-    if switches.projects != ctx.projects_before.get() {
-        let saved = crate::db::open()
-            .and_then(|conn| crate::projects::set_enabled(&conn, switches.projects));
-        if let Err(e) = saved {
-            crate::logln!("projects update error: {e}");
+    match crate::db::open() {
+        Ok(conn) => {
+            if switches.projects != ctx.projects_before.get() {
+                if let Err(e) = crate::projects::set_enabled(&conn, switches.projects) {
+                    crate::logln!("projects update error: {e}");
+                    failed = true;
+                }
+            }
+            let rail = RailPrefs {
+                hidden: !switches.rail,
+                ring: RingStyle::ALL[switches.rail_ring],
+                name: ShowName::ALL[switches.rail_name],
+            };
+            if let Err(e) = rail.save(&conn) {
+                crate::logln!("rail update error: {e}");
+                failed = true;
+            }
+            if let Err(e) = Theme::ALL[switches.theme].save(&conn) {
+                crate::logln!("theme update error: {e}");
+                failed = true;
+            }
+        }
+        Err(e) => {
+            crate::logln!("settings database error: {e}");
+            failed = true;
         }
     }
-
-    let rail = RailPrefs {
-        hidden: !switches.rail,
-        ring: RingStyle::ALL[switches.rail_ring],
-        name: ShowName::ALL[switches.rail_name],
-    };
-    if let Err(e) = crate::db::open().and_then(|conn| rail.save(&conn)) {
-        crate::logln!("rail update error: {e}");
-    }
-    let theme = Theme::ALL[switches.theme];
-    if let Err(e) = crate::db::open().and_then(|conn| theme.save(&conn)) {
-        crate::logln!("theme update error: {e}");
-    }
-
-    match cfg.save() {
-        Ok(()) => {
-            crate::logln!("settings saved");
-            let main = HWND(ctx.main_hwnd as *mut c_void);
-            let _ = PostMessageW(Some(main), ctx.saved_msg, WPARAM(0), LPARAM(0));
-        }
-        Err(e) => crate::logln!("settings save error: {e}"),
-    }
+    let main = HWND(ctx.main_hwnd as *mut c_void);
+    let _ = PostMessageW(
+        Some(main),
+        ctx.saved_msg,
+        WPARAM(failed as usize),
+        LPARAM(0),
+    );
     let _ = DestroyWindow(hwnd);
 }
 
@@ -2435,6 +2500,25 @@ mod tests {
     }
 
     #[test]
+    fn save_errors_fit_beside_cancel() {
+        let canvas = Canvas::new(1, 1).unwrap();
+        for dpi in [96, 120, 144, 192] {
+            let layout = layout(Tab::Account, dpi);
+            let cancel =
+                layout.client_rect(find(&layout, Hit::Cancel).unwrap(), unscrolled(&layout));
+            let rect = layout.error_rect(cancel);
+            assert!(rect.right < cancel.left);
+            let assets = Assets::new(dpi);
+            for message in [SAVE_ERROR, server_url("invalid").unwrap_err()] {
+                assert!(
+                    text_width(canvas.dc, assets.small, message) <= rect.right - rect.left,
+                    "{message} at {dpi}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn text_does_not_run_under_the_controls() {
         for view in views() {
             for dpi in [96, 120, 144, 192] {
@@ -2468,45 +2552,16 @@ mod tests {
     }
 
     #[test]
-    fn manual_saves_the_choice_and_keeps_the_loaded_hours() {
-        let loaded = Config {
-            bearer_token: "clk_saved".into(),
-            work_start: "8:30".into(),
-            work_end: "16:45".into(),
-            work_days: vec!["tue".into(), "Sun".into()],
-            ..Default::default()
+    fn a_token_that_cannot_be_stored_still_counts_as_a_saved_config() {
+        let cfg = Config {
+            idle_timeout_secs: 1234,
+            ..Config::default()
         };
-        let mut schedule = Schedule::from_config(&loaded);
-        schedule.goal_hours = 6.5;
-        schedule.turn_off(Hit::Time(0));
-        let mut switches = Switches {
-            clock_in: loaded.clock_in,
-            days: selected_days(&loaded),
-            ..Default::default()
-        };
-        switches.toggle(Hit::Day(0));
-        let save = |switches, token| {
-            let url = " https://x.example ";
-            edited_config(loaded.clone(), schedule, switches, url, token)
-        };
-
-        switches.toggle(Hit::ClockIn(ClockIn::Manual));
-        let manual = save(switches, " ");
-        let expected = Config {
-            worker_url: "https://x.example".into(),
-            target_hours: 6.5,
-            clock_in: ClockIn::Manual,
-            ..loaded.clone()
-        };
-        assert_eq!(manual, expected);
-
-        switches.toggle(Hit::ClockIn(ClockIn::Automatic));
-        let automatic = save(switches, " clk_new ");
-        assert_eq!(automatic.clock_in, ClockIn::Automatic);
-        assert_eq!(automatic.bearer_token, "clk_new");
-        assert_eq!(automatic.work_start, "");
-        assert_eq!(automatic.work_end, "16:45");
-        assert_eq!(automatic.work_days, ["Mon", "Tue", "Sun"]);
+        let stored = write_config(&cfg, |_| Err(std::io::Error::other("locked")));
+        assert!(!stored.unwrap());
+        let path = crate::paths::config_file().unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), cfg.to_toml());
+        assert!(write_config(&Config::default(), |_| Ok(())).unwrap());
     }
 
     #[test]

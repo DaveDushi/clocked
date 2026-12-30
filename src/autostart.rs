@@ -3,13 +3,38 @@
 //! - macOS: a `LaunchAgent` plist in `~/Library/LaunchAgents`.
 
 #[cfg(windows)]
-pub use windows_impl::{disable, enable, is_enabled};
+use windows_impl as platform;
 
 #[cfg(target_os = "macos")]
-pub use macos_impl::{disable, enable, is_enabled};
+use macos_impl as platform;
 
 #[cfg(target_os = "linux")]
-pub use linux_impl::{disable, enable, is_enabled};
+use linux_impl as platform;
+
+pub fn is_enabled() -> bool {
+    !crate::paths::isolated() && platform::is_enabled()
+}
+
+pub fn enable() -> std::io::Result<()> {
+    if crate::paths::isolated() {
+        return Ok(());
+    }
+    platform::enable()
+}
+
+pub fn disable() -> std::io::Result<()> {
+    if crate::paths::isolated() {
+        return Ok(());
+    }
+    platform::disable()
+}
+
+#[cfg(target_os = "macos")]
+pub fn remove_stale_job() {
+    if !crate::paths::isolated() {
+        platform::remove_stale_job();
+    }
+}
 
 /// The LaunchAgent label / Keychain-style bundle id, shared by autostart and
 /// keepalive on macOS (they govern the same agent).
@@ -94,15 +119,38 @@ mod macos_impl {
         Ok(())
     }
 
+    /// launchd sets XPC_SERVICE_NAME to the job's label.
+    fn is_launch_agent(service: Option<&str>) -> bool {
+        service == Some(LAUNCH_AGENT_LABEL)
+    }
+
+    fn quit_must_remove_job(service: Option<&str>, plist_exists: bool) -> bool {
+        is_launch_agent(service) && !plist_exists
+    }
+
+    pub fn remove_stale_job() {
+        let service = std::env::var("XPC_SERVICE_NAME").ok();
+        if quit_must_remove_job(service.as_deref(), is_enabled()) {
+            // Wait for launchd to remove the job before KeepAlive can restart us.
+            if let Err(e) = Command::new("launchctl")
+                .args(["remove", LAUNCH_AGENT_LABEL])
+                .status()
+            {
+                crate::logln!("could not remove the login item job: {e}");
+            }
+        }
+    }
+
     pub fn disable() -> std::io::Result<()> {
         let Some(path) = plist_path() else {
             return Ok(());
         };
         if path.exists() {
-            let _ = Command::new("launchctl")
-                .args(["unload", "-w"])
-                .arg(&path)
-                .output();
+            // Unloading our own job would kill this process before the file is gone.
+            // Without the file, launchd forgets the job at logout.
+            if !is_launch_agent(std::env::var("XPC_SERVICE_NAME").ok().as_deref()) {
+                let _ = Command::new("launchctl").arg("unload").arg(&path).output();
+            }
             match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -141,6 +189,36 @@ mod macos_impl {
 </plist>
 "#
         )
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{is_launch_agent, quit_must_remove_job};
+
+        #[test]
+        fn quit_removes_the_job_only_after_start_at_login_was_turned_off() {
+            assert!(quit_must_remove_job(Some("com.daviddusi.clocked"), false));
+            assert!(!quit_must_remove_job(Some("com.daviddusi.clocked"), true));
+            assert!(!quit_must_remove_job(
+                Some("application.com.daviddusi.clocked.1.2"),
+                false
+            ));
+            assert!(!quit_must_remove_job(Some("0"), false));
+            assert!(!quit_must_remove_job(None, false));
+        }
+
+        #[test]
+        fn only_the_login_item_job_counts_as_the_launch_agent() {
+            assert!(is_launch_agent(Some("com.daviddusi.clocked")));
+            // Started from Finder, from a terminal, or without launchd.
+            for service in [
+                Some("application.com.daviddusi.clocked.123.456"),
+                Some("0"),
+                None,
+            ] {
+                assert!(!is_launch_agent(service), "{service:?}");
+            }
+        }
     }
 }
 

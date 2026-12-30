@@ -7,10 +7,21 @@
 
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use rusqlite::Connection;
+use std::time::Duration;
 
 use crate::config::{ClockIn, Config};
 use crate::engine::{self, IdleDecision, OpenDecision};
 use crate::inactivity::InactivityPolicy;
+use crate::working_hours::WorkingHours;
+
+#[cfg(any(windows, target_os = "macos", test))]
+pub const POLICY_INTERVAL: Duration = Duration::from_secs(5);
+/// While the idle countdown is up, so that input takes it down promptly.
+#[cfg(any(windows, target_os = "macos", test))]
+pub const COUNTDOWN_INTERVAL: Duration = Duration::from_secs(1);
+
+// Windows only guarantees a few seconds after WM_QUERYENDSESSION.
+const SHUTDOWN_SYNC_TIMEOUT: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
@@ -196,7 +207,18 @@ enum ManualClock {
     },
 }
 
+/// Whether the session a crash left open is out of the way.
+enum Recovery {
+    Clear,
+    Owed,
+    /// It just was closed, with whether tracking should start now.
+    Done(bool),
+}
+
 pub struct DesktopState {
+    /// Closing the session a crash left open has failed so far. It must not be
+    /// stamped with a newer time. Holds whether to start tracking once it is closed.
+    recovery_owed: Option<bool>,
     manual: ManualClock,
     last_input: Option<DateTime<Utc>>,
     manual_wake: Option<DateTime<Utc>>,
@@ -208,6 +230,8 @@ pub struct DesktopState {
     idle_since: Option<DateTime<Utc>>,
     idle_warning: Option<DateTime<Utc>>,
     paused: bool,
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    ended_for_shutdown: bool,
     prompt: Option<Prompt>,
     /// Edge cards can wait through another idle cycle. Keep older gaps answerable.
     pending_gaps: Option<std::collections::VecDeque<Prompt>>,
@@ -219,7 +243,35 @@ pub struct DesktopState {
     next_prompt_id: u64,
     after_hours_answer: Option<bool>,
     after_hours_date: Option<NaiveDate>,
-    managed_hours: Option<crate::working_hours::WorkingHours>,
+    managed_hours: Option<WorkingHours>,
+    /// When the timer last started a sync. Other syncs do not count.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    periodic_sync_at: Option<std::time::Instant>,
+}
+
+fn effective_hours(
+    managed: Option<&WorkingHours>,
+    config: &Config,
+    now: DateTime<Local>,
+) -> Option<bool> {
+    match managed {
+        Some(schedule) => schedule.contains(now),
+        None => config.within_working_hours(now),
+    }
+}
+
+fn call_can_matter(
+    policy: InactivityPolicy,
+    idle_secs: u64,
+    idle_out: bool,
+    start_prompt: bool,
+    clocked_in: impl FnOnce() -> bool,
+) -> bool {
+    policy.timeout_secs > 0
+        && idle_secs >= policy.timeout_secs.saturating_sub(policy.warning_secs)
+        // Before the timeout a call holds back the warning however long it lasts.
+        && (idle_secs < policy.timeout_secs || idle_secs < engine::MEDIA_PRESENCE_MAX_SECS)
+        && (idle_out || start_prompt || clocked_in())
 }
 
 impl DesktopState {
@@ -231,10 +283,10 @@ impl DesktopState {
     }
 
     fn from_parts(conn: Connection, config: Config) -> Self {
-        let managed_hours = crate::working_hours::cached(&conn, &config);
         Self {
             conn,
             config,
+            recovery_owed: None,
             manual: ManualClock::Off,
             last_input: None,
             manual_wake: None,
@@ -242,6 +294,7 @@ impl DesktopState {
             idle_since: None,
             idle_warning: None,
             paused: false,
+            ended_for_shutdown: false,
             prompt: None,
             pending_gaps: None,
             waiting_for_open: false,
@@ -250,16 +303,26 @@ impl DesktopState {
             next_prompt_id: 1,
             after_hours_answer: None,
             after_hours_date: None,
-            managed_hours,
+            managed_hours: None,
+            periodic_sync_at: None,
         }
     }
 
     pub fn startup(&mut self, should_open: bool) -> Vec<Effect> {
         let now = Utc::now();
-        let _ = crate::db::recover_crashed(&self.conn, now);
-        let _ = crate::db::heartbeat(&self.conn, now);
+        if let Err(e) = crate::db::recover_crashed(&self.conn, now) {
+            crate::logln!("crash recovery failed: {e}");
+            self.recovery_owed = Some(should_open);
+            return Vec::new();
+        }
+        self.refresh_hours();
+        self.begin(should_open)
+    }
+
+    fn begin(&mut self, should_open: bool) -> Vec<Effect> {
+        let _ = crate::db::heartbeat(&self.conn, Utc::now());
         let mut effects = if should_open {
-            self.open_event("start")
+            self.open_with_current_hours("start")
         } else {
             Vec::new()
         };
@@ -267,6 +330,34 @@ impl DesktopState {
             effects.push(Effect::Sync);
         }
         effects
+    }
+
+    fn retry_recovery(&mut self) -> Recovery {
+        let Some(should_open) = self.recovery_owed else {
+            return Recovery::Clear;
+        };
+        // Tried every few seconds, so only the first failure is logged.
+        if crate::db::recover_crashed(&self.conn, Utc::now()).is_err() {
+            return Recovery::Owed;
+        }
+        crate::logln!("crash recovery succeeded after a retry");
+        self.recovery_owed = None;
+        // The mode may have changed while the old session still counted as running.
+        self.manual = ManualClock::Off;
+        Recovery::Done(should_open)
+    }
+
+    fn recovery_blocks(&mut self, action: &str) -> bool {
+        let blocked = matches!(self.retry_recovery(), Recovery::Owed);
+        if blocked {
+            crate::logln!("{action} skipped: crash recovery has not succeeded yet");
+        }
+        blocked
+    }
+
+    /// A late recovery must not start tracking after the user stopped or left.
+    fn stay_closed_after_recovery(&mut self) {
+        self.recovery_owed = self.recovery_owed.map(|_| false);
     }
 
     pub fn is_manual(&self) -> bool {
@@ -431,8 +522,7 @@ impl DesktopState {
         self.after_hours_date = None;
     }
 
-    fn decide_open(&mut self) -> OpenDecision {
-        let now = Local::now();
+    fn decide_open_at(&mut self, now: DateTime<Local>) -> OpenDecision {
         if self.after_hours_date != Some(now.date_naive()) {
             self.after_hours_answer = None;
         }
@@ -440,7 +530,7 @@ impl DesktopState {
     }
 
     pub fn wake(&mut self, reason: &'static str) -> Vec<Effect> {
-        crate::live::resume();
+        crate::live::wake(reason);
         crate::projects::request_refresh();
         let mut effects = self.open_event(reason);
         if !effects.contains(&Effect::Sync) {
@@ -450,6 +540,15 @@ impl DesktopState {
     }
 
     pub fn open_event(&mut self, reason: &'static str) -> Vec<Effect> {
+        if self.recovery_blocks("open") {
+            self.recovery_owed = Some(true);
+            return Vec::new();
+        }
+        self.refresh_hours();
+        self.open_with_current_hours(reason)
+    }
+
+    fn open_with_current_hours(&mut self, reason: &'static str) -> Vec<Effect> {
         if self.paused {
             self.paused = false;
             crate::logln!("resumed (open)");
@@ -466,7 +565,7 @@ impl DesktopState {
             self.manual_wake = None;
             return self.manual_return(reason, now);
         }
-        match self.decide_open() {
+        match self.decide_open_at(Local::now()) {
             OpenDecision::ClockIn => {
                 self.clear_after_hours_answer();
                 let at = Utc::now();
@@ -547,28 +646,41 @@ impl DesktopState {
         }
     }
 
-    fn within_working_hours(&mut self, now: DateTime<Local>) -> Option<bool> {
-        let managed = crate::working_hours::cached(&self.conn, &self.config);
+    fn refresh_hours(&mut self) {
+        if !self.is_manual() {
+            self.update_hours(crate::working_hours::cached(&self.conn, &self.config));
+        }
+    }
+
+    fn update_hours(&mut self, managed: Option<WorkingHours>) {
         if managed != self.managed_hours {
-            self.after_hours_answer = None;
-            self.after_hours_date = None;
+            self.clear_after_hours_answer();
             self.managed_hours = managed;
         }
-        match &self.managed_hours {
-            Some(schedule) => schedule.contains(now),
-            None => self.config.within_working_hours(now),
-        }
+    }
+
+    fn within_working_hours(&self, now: DateTime<Local>) -> Option<bool> {
+        effective_hours(self.managed_hours.as_ref(), &self.config, now)
+    }
+
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub fn outside_working_hours(&self, now: DateTime<Local>) -> bool {
+        let managed = crate::working_hours::cached(&self.conn, &self.config);
+        effective_hours(managed.as_ref(), &self.config, now) == Some(false)
     }
 
     pub fn close_event(&mut self, reason: &'static str) -> Vec<Effect> {
         let now = Utc::now();
         // The key or click that locks the computer is newer than the last tick's reading.
         #[cfg(not(test))]
-        if self.is_manual() {
-            let idle = crate::idle::idle_duration().as_secs() as i64;
-            self.last_input = Some(now - chrono::Duration::seconds(idle));
-        }
+        self.note_input_at_close(now, crate::idle::idle_duration().as_secs());
         self.close_event_at(reason, now)
+    }
+
+    fn note_input_at_close(&mut self, now: DateTime<Utc>, idle_secs: u64) {
+        if self.is_manual() {
+            self.last_input = Some(now - chrono::Duration::seconds(idle_secs as i64));
+        }
     }
 
     /// All native sleep notifications use the same close-and-upload sequence.
@@ -586,6 +698,8 @@ impl DesktopState {
     }
 
     pub fn close_event_at(&mut self, reason: &'static str, at: DateTime<Utc>) -> Vec<Effect> {
+        self.stay_closed_after_recovery();
+        self.ended_for_shutdown = false;
         self.clear_after_hours_answer();
         self.manual_wake = None;
         if self.manual == ManualClock::Working {
@@ -649,6 +763,7 @@ impl DesktopState {
                 effects.push(Effect::Sync);
             }
             PromptKind::AfterHours { asked_at, away } => {
+                self.refresh_hours();
                 let in_hours =
                     engine::should_auto_accept_after_hours(self.within_working_hours(Local::now()));
                 if answer == PromptAnswer::NotWorking && !in_hours {
@@ -692,9 +807,15 @@ impl DesktopState {
         }
     }
 
+    #[cfg(test)]
+    fn maybe_enter_working_hours(&mut self) -> Vec<Effect> {
+        self.refresh_policies();
+        self.enter_working_hours()
+    }
+
     /// Start tracking when working hours begin while the after-hours prompt is
     /// open or was answered "not working".
-    fn maybe_enter_working_hours(&mut self) -> Vec<Effect> {
+    fn enter_working_hours(&mut self) -> Vec<Effect> {
         if self.is_manual() || self.waiting_for_open {
             return Vec::new();
         }
@@ -723,36 +844,106 @@ impl DesktopState {
 
     /// Once a minute: record that the app is alive, then re-check the policies.
     pub fn heartbeat(&mut self) -> Vec<Effect> {
-        let _ = crate::db::heartbeat(&self.conn, Utc::now());
-        self.policy_tick()
+        let policy = self.refresh_policies();
+        let mut effects = self.alive();
+        effects.extend(self.check_policies(policy));
+        effects
+    }
+
+    fn alive(&mut self) -> Vec<Effect> {
+        match self.retry_recovery() {
+            Recovery::Clear => {
+                let _ = crate::db::heartbeat(&self.conn, Utc::now());
+                Vec::new()
+            }
+            // The last heartbeat before the crash is where that session ends.
+            Recovery::Owed => Vec::new(),
+            Recovery::Done(should_open) => self.begin(should_open),
+        }
     }
 
     /// Every few seconds: working hours starting, going idle, and coming back.
     pub fn policy_tick(&mut self) -> Vec<Effect> {
+        let policy = self.refresh_policies();
+        self.check_policies(policy)
+    }
+
+    fn check_policies(&mut self, policy: InactivityPolicy) -> Vec<Effect> {
+        let mut effects = match self.retry_recovery() {
+            Recovery::Clear => Vec::new(),
+            Recovery::Owed => return Vec::new(),
+            Recovery::Done(should_open) => self.begin(should_open),
+        };
         crate::sync::settle_account(&self.conn, &self.config);
-        let mut effects = self.maybe_enter_working_hours();
-        effects.extend(self.check_idle());
+        effects.extend(self.enter_working_hours());
+        effects.extend(self.check_idle(policy));
         effects
     }
 
-    fn inactivity_policy(&self) -> InactivityPolicy {
-        crate::inactivity::cached(&self.conn, &self.config).unwrap_or(InactivityPolicy {
+    /// How long until [`Self::policy_tick`] is due again.
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub fn policy_interval(&self) -> Duration {
+        if self.idle_warning.is_some() {
+            COUNTDOWN_INTERVAL
+        } else {
+            POLICY_INTERVAL
+        }
+    }
+
+    /// Whether the sync timer has a reason to sync now.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
+    pub fn periodic_sync_due(&mut self) -> bool {
+        let pending = crate::sync::refresh_requested()
+            || crate::db::has_unsynced(&self.conn).unwrap_or(true)
+            || crate::projects::has_unsent(&self.conn).unwrap_or(true);
+        let due = crate::sync::periodic_due(
+            crate::live::connected(),
+            self.is_clocked_in(),
+            crate::idle::idle_duration().as_secs(),
+            pending,
+            self.periodic_sync_at.map(|at| at.elapsed()),
+        );
+        if due {
+            self.periodic_sync_at = Some(std::time::Instant::now());
+        }
+        due
+    }
+
+    fn refresh_policies(&mut self) -> InactivityPolicy {
+        let policies = crate::managed::read(&self.conn, &self.config);
+        if !self.is_manual() && !self.waiting_for_open {
+            self.update_hours(policies.hours);
+        }
+        policies.inactivity.unwrap_or(InactivityPolicy {
             timeout_secs: self.config.idle_timeout_secs,
             warning_secs: engine::IDLE_WARN_LEAD_SECS,
         })
     }
 
-    fn check_idle(&mut self) -> Vec<Effect> {
+    fn check_idle(&mut self, policy: InactivityPolicy) -> Vec<Effect> {
         let idle_secs = crate::idle::idle_duration().as_secs();
-        let policy = self.inactivity_policy();
-        // Call detection is slow, and it only matters from the warning onwards.
-        let matters = policy.timeout_secs > 0
-            && idle_secs >= policy.timeout_secs.saturating_sub(policy.warning_secs);
-        self.check_idle_with(idle_secs, matters && crate::media::in_use())
+        let matters = call_can_matter(
+            policy,
+            idle_secs,
+            self.idle_out,
+            self.start_prompt_open(),
+            || self.is_clocked_in(),
+        );
+        self.check_idle_policy(policy, idle_secs, matters && crate::media::in_use())
     }
 
+    #[cfg(test)]
     fn check_idle_with(&mut self, idle_secs: u64, in_call: bool) -> Vec<Effect> {
-        let policy = self.inactivity_policy();
+        let policy = self.refresh_policies();
+        self.check_idle_policy(policy, idle_secs, in_call)
+    }
+
+    fn check_idle_policy(
+        &mut self,
+        policy: InactivityPolicy,
+        idle_secs: u64,
+        in_call: bool,
+    ) -> Vec<Effect> {
         let last_input = Utc::now() - chrono::Duration::seconds(idle_secs as i64);
         self.last_input = Some(last_input);
         if let Some(woke) = self.manual_wake {
@@ -835,6 +1026,9 @@ impl DesktopState {
     }
 
     fn clock_out_idle(&mut self, backdate_secs: i64, session_start: DateTime<Utc>) -> Vec<Effect> {
+        if self.recovery_blocks("idle clock out") {
+            return Vec::new();
+        }
         let last_input = Utc::now() - chrono::Duration::seconds(backdate_secs);
         let closed = match crate::db::clock_out(&self.conn, "idle", last_input) {
             Ok(crate::db::ClockOut::Closed) => {
@@ -882,7 +1076,7 @@ impl DesktopState {
             .idle_since
             .filter(|_| reclaim)
             .map(|start| Gap { start, end: now });
-        match self.decide_open() {
+        match self.decide_open_at(Local::now()) {
             OpenDecision::ClockIn | OpenDecision::ClockInAfterHours => {
                 self.clock_in_at(reason, now);
                 let question = gap.map(|gap| self.ask(PromptKind::Reclaim { gap }));
@@ -947,6 +1141,7 @@ impl DesktopState {
             }
         } else if self.is_clocked_in() {
             self.paused = true;
+            self.stay_closed_after_recovery();
             self.clock_out_at("manual", Utc::now());
             crate::logln!("paused");
         } else {
@@ -959,8 +1154,38 @@ impl DesktopState {
         effects
     }
 
-    pub fn shutdown(&mut self, reason: &str) -> bool {
-        self.clock_out_at(reason, Utc::now())
+    pub fn begin_sync(&self, queue: &mut crate::sync::Queue) -> Result<(), &'static str> {
+        if !self.config.is_configured() {
+            return Err("Sign in first: click the clocked icon and choose Sign in.");
+        }
+        if !queue.begin() {
+            return Err("Sync already in progress…");
+        }
+        Ok(())
+    }
+
+    pub fn shutdown_and_sync(&mut self, reason: &str) {
+        if self.shutdown(reason) && self.config.is_configured() {
+            match crate::sync::run_blocking(&self.config, SHUTDOWN_SYNC_TIMEOUT) {
+                Ok(n) if n > 0 => crate::logln!("synced {n} item(s) before exit"),
+                Ok(_) => {}
+                Err(e) => crate::logln!("shutdown sync error: {e}"),
+            }
+        }
+    }
+
+    fn shutdown(&mut self, reason: &str) -> bool {
+        self.ended_for_shutdown = self.clock_out_at(reason, Utc::now());
+        self.ended_for_shutdown
+    }
+
+    #[cfg(any(windows, test))]
+    pub fn shutdown_cancelled(&mut self) -> Vec<Effect> {
+        if !std::mem::take(&mut self.ended_for_shutdown) {
+            return Vec::new();
+        }
+        self.clock_in("resume");
+        vec![Effect::Sync]
     }
 
     /// Read the saved settings again. The caller applies the returned effects.
@@ -1033,7 +1258,7 @@ impl DesktopState {
     }
 
     fn clock_in_at(&mut self, reason: &str, at: DateTime<Utc>) {
-        if self.paused {
+        if self.paused || self.recovery_blocks("clock in") {
             return;
         }
         self.idle_out = false;
@@ -1051,6 +1276,9 @@ impl DesktopState {
     }
 
     fn clock_out_at(&mut self, reason: &str, at: DateTime<Utc>) -> bool {
+        if self.recovery_blocks("clock out") {
+            return false;
+        }
         match crate::db::clock_out(&self.conn, reason, at) {
             Ok(crate::db::ClockOut::Closed) => {
                 crate::logln!("clock out ({reason})");
@@ -1177,6 +1405,173 @@ mod tests {
             clock_in,
             ..state.config.clone()
         })
+    }
+
+    #[test]
+    fn begin_sync_checks_configuration_before_queuing_a_retry() {
+        let mut state = state_with(Config::default());
+        let mut queue = crate::sync::Queue::default();
+        assert!(state.begin_sync(&mut queue).is_err());
+        assert!(!queue.running);
+        state.config.bearer_token = "clk_test".into();
+        assert_eq!(state.begin_sync(&mut queue), Ok(()));
+        assert!(queue.running);
+        assert_eq!(
+            state.begin_sync(&mut queue),
+            Err("Sync already in progress…")
+        );
+        assert!(queue.finish());
+        assert_eq!(state.begin_sync(&mut queue), Ok(()));
+        state.config.bearer_token.clear();
+        assert!(state.begin_sync(&mut queue).is_err());
+        assert!(!queue.finish());
+    }
+
+    #[test]
+    fn cancelled_shutdown_resumes_once_even_after_hours() {
+        let mut state = state_outside_working_hours();
+        track_for(&state, 10);
+        assert!(state.shutdown("shutdown"));
+        assert!(!state.is_clocked_in());
+        assert_eq!(state.shutdown_cancelled(), vec![Effect::Sync]);
+        assert!(state.is_clocked_in());
+        assert!(state.prompt().is_none());
+        assert!(state.shutdown_cancelled().is_empty());
+    }
+
+    #[test]
+    fn cancelled_shutdown_without_an_open_session_stays_off() {
+        let mut state = state_in_working_hours();
+        assert!(!state.shutdown("shutdown"));
+        assert!(state.shutdown_cancelled().is_empty());
+        assert!(!state.is_clocked_in());
+    }
+
+    #[test]
+    fn cancelled_shutdown_resumes_manual_tracking() {
+        let mut state = manual_state();
+        state.clock_in_at("manual", minutes_ago(10));
+        assert!(state.shutdown("shutdown"));
+        assert_eq!(state.shutdown_cancelled(), vec![Effect::Sync]);
+        assert_eq!(state.manual, ManualClock::Working);
+        assert!(state.is_clocked_in());
+    }
+
+    #[test]
+    fn cancelled_shutdown_cannot_undo_a_lock() {
+        let mut state = state_in_working_hours();
+        track_for(&state, 10);
+        assert!(state.shutdown("shutdown"));
+        state.close_event_at("lock", Utc::now());
+        assert!(state.shutdown_cancelled().is_empty());
+        assert!(!state.is_clocked_in());
+    }
+
+    /// Fifty minutes into a session that crashed ten minutes ago, with a startup
+    /// that could not close it. Returns the last heartbeat before the crash.
+    fn failed_recovery(state: &mut DesktopState) -> DateTime<Utc> {
+        track_for(state, 50);
+        let last_alive = minutes_ago(10);
+        crate::db::heartbeat(&state.conn, last_alive).unwrap();
+        state
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_recovery BEFORE UPDATE ON sessions
+             BEGIN SELECT RAISE(ABORT, 'recovery blocked'); END;",
+            )
+            .unwrap();
+        assert!(state.startup(true).is_empty());
+        assert_eq!(
+            crate::db::last_alive(&state.conn).unwrap(),
+            Some(last_alive)
+        );
+        let log = std::fs::read_to_string(crate::paths::log_file().unwrap()).unwrap();
+        assert!(log.contains("crash recovery failed: recovery blocked"));
+        last_alive
+    }
+
+    fn unblock_recovery(state: &DesktopState) {
+        state
+            .conn
+            .execute_batch("DROP TRIGGER fail_recovery")
+            .unwrap();
+    }
+
+    fn assert_crash_ended_at(state: &DesktopState, last_alive: DateTime<Utc>) {
+        let sessions = crate::db::unsynced(&state.conn).unwrap();
+        assert_eq!(sessions[0].end_reason, "crash");
+        let end = DateTime::parse_from_rfc3339(&sessions[0].end_utc).unwrap();
+        assert_eq!(end, last_alive);
+    }
+
+    #[test]
+    fn failed_crash_recovery_is_retried_without_counting_the_downtime() {
+        let began = Utc::now();
+        let mut state = state_in_working_hours();
+        let last_alive = failed_recovery(&mut state);
+        assert!(state.alive().is_empty());
+        assert!(state.policy_tick().is_empty());
+        assert_eq!(
+            crate::db::last_alive(&state.conn).unwrap(),
+            Some(last_alive)
+        );
+
+        unblock_recovery(&state);
+        assert!(state.alive().contains(&Effect::Sync));
+        assert_crash_ended_at(&state, last_alive);
+        let start = crate::db::open_session_start(&state.conn).unwrap();
+        assert!(start.unwrap() >= began);
+        assert!(crate::db::last_alive(&state.conn).unwrap().unwrap() >= began);
+        assert!(state.alive().is_empty());
+    }
+
+    #[test]
+    fn a_lock_or_pause_before_recovery_ends_the_crash_where_it_was() {
+        for pause in [false, true] {
+            for recovers_first in [true, false] {
+                let mut state = state_in_working_hours();
+                let last_alive = failed_recovery(&mut state);
+                if recovers_first {
+                    unblock_recovery(&state);
+                }
+                if pause {
+                    state.toggle_pause();
+                } else {
+                    state.close_event_at("lock", Utc::now());
+                }
+                if !recovers_first {
+                    assert!(state.is_clocked_in());
+                    unblock_recovery(&state);
+                }
+                state.alive();
+                assert_crash_ended_at(&state, last_alive);
+                assert!(!state.is_clocked_in());
+                assert_eq!(state.is_paused(), pause);
+            }
+        }
+    }
+
+    #[test]
+    fn opening_before_recovery_starts_tracking_once_it_succeeds() {
+        let mut state = state_in_working_hours();
+        let last_alive = failed_recovery(&mut state);
+        state.close_event_at("lock", Utc::now());
+        assert!(state.open_event("unlock").is_empty());
+        unblock_recovery(&state);
+        assert!(state.alive().contains(&Effect::Sync));
+        assert_crash_ended_at(&state, last_alive);
+        assert_eq!(open_minutes(&state), 0);
+    }
+
+    #[test]
+    fn quitting_before_recovery_leaves_the_crash_for_the_next_start() {
+        let mut state = state_in_working_hours();
+        let last_alive = failed_recovery(&mut state);
+        assert!(!state.shutdown("quit"));
+        assert!(state.is_clocked_in());
+        unblock_recovery(&state);
+        state.startup(false);
+        assert_crash_ended_at(&state, last_alive);
     }
 
     #[test]
@@ -1423,6 +1818,45 @@ mod tests {
                 .map(|&n| ("reclaimed".into(), n))
                 .collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn lock_input_after_the_last_tick_counts_as_seeing_the_return_question() {
+        let mut state = manual_state();
+        state.keep_questions_until_answered();
+        return_from_idle(&mut state);
+        let gap = state.still_working_gap().unwrap();
+        state.last_input = Some(gap.start);
+        let now = gap.end + chrono::Duration::minutes(5);
+        state.note_input_at_close(now, 0);
+        state.close_event_at("lock", now);
+        assert_eq!(
+            state.manual,
+            ManualClock::Away {
+                start: now,
+                confirmed: false
+            }
+        );
+        count_gaps(&mut state, &[20, 5]);
+    }
+
+    #[test]
+    fn lock_with_input_predating_the_return_question_keeps_the_original_absence() {
+        let mut state = manual_state();
+        state.keep_questions_until_answered();
+        return_from_idle(&mut state);
+        let gap = state.still_working_gap().unwrap();
+        let now = gap.end + chrono::Duration::minutes(5);
+        state.note_input_at_close(now, 6 * 60);
+        state.close_event_at("lock", now);
+        assert_eq!(
+            state.manual,
+            ManualClock::Away {
+                start: gap.start,
+                confirmed: true
+            }
+        );
+        assert!(state.prompt().is_none());
     }
 
     #[test]
@@ -1953,6 +2387,18 @@ mod tests {
     // ---- After hours ------------------------------------------------------
 
     #[test]
+    fn after_hours_rejection_expires_at_local_midnight() {
+        let mut state = state_outside_working_hours();
+        state.set_after_hours_answer(false);
+        let now = Local::now();
+        assert_eq!(state.decide_open_at(now), OpenDecision::Skip);
+        assert_eq!(
+            state.decide_open_at(now + chrono::Duration::days(1)),
+            OpenDecision::Prompt
+        );
+    }
+
+    #[test]
     fn opening_after_hours_asks_once_and_tracks_nothing() {
         let mut state = state_outside_working_hours();
         assert_eq!(state.open_event("start"), vec![Effect::PromptChanged]);
@@ -2410,13 +2856,83 @@ mod tests {
     // ---- Idle warning -----------------------------------------------------
 
     #[test]
+    fn skipping_call_detection_preserves_the_idle_decision() {
+        let cap = engine::MEDIA_PRESENCE_MAX_SECS;
+        let long = cap + 3600;
+        let around = |timeout: u64| [timeout - 121, timeout - 120, timeout - 1, timeout];
+        let idle: Vec<u64> = [0, cap - 1, cap, cap + 1]
+            .into_iter()
+            .chain(around(900))
+            .chain(around(long))
+            .collect();
+        let cases = [0, 900, long].into_iter().flat_map(|timeout_secs| {
+            let policy = InactivityPolicy {
+                timeout_secs,
+                warning_secs: 120,
+            };
+            idle.iter().map(move |secs| (policy, *secs))
+        });
+        for (policy, idle_secs) in cases {
+            for idle_out in [false, true] {
+                for clocked_in in [false, true] {
+                    if call_can_matter(policy, idle_secs, idle_out, false, || clocked_in) {
+                        continue;
+                    }
+                    for paused in [false, true] {
+                        let params = engine::IdleParams {
+                            paused,
+                            timeout_secs: policy.timeout_secs,
+                            warning_secs: policy.warning_secs,
+                            idle_secs,
+                            in_call: false,
+                            clocked_in,
+                            idle_out,
+                            idle_since_secs_ago: Some(1200),
+                        };
+                        assert_eq!(
+                            engine::decide_idle(&params),
+                            engine::decide_idle(&engine::IdleParams {
+                                in_call: true,
+                                ..params
+                            }),
+                            "{params:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn call_detection_only_reads_session_state_when_needed() {
+        let policy = InactivityPolicy {
+            timeout_secs: 900,
+            warning_secs: 120,
+        };
+        let no_read = || panic!("unexpected session lookup");
+        assert!(!call_can_matter(policy, 779, false, false, no_read));
+        assert!(!call_can_matter(policy, 900, false, false, || false));
+        assert!(call_can_matter(policy, 900, true, false, no_read));
+        assert!(call_can_matter(policy, 900, false, true, no_read));
+        assert!(!call_can_matter(
+            policy,
+            engine::MEDIA_PRESENCE_MAX_SECS,
+            false,
+            false,
+            no_read
+        ));
+    }
+
+    #[test]
     fn idle_warning_is_announced_once_and_cleared_by_input() {
         let mut state = state_in_working_hours();
         track_for(&state, 60);
+        assert_eq!(state.policy_interval(), POLICY_INTERVAL);
         let effects = state.check_idle_with(800, false);
         let [Effect::IdleWarning { deadline }] = effects[..] else {
             panic!("expected one warning, got {effects:?}");
         };
+        assert_eq!(state.policy_interval(), COUNTDOWN_INTERVAL);
         let left = (deadline - Utc::now()).num_seconds();
         assert!((98..=100).contains(&left), "{left}");
         state.idle_warning = Some(deadline - chrono::Duration::seconds(5));
@@ -2425,6 +2941,7 @@ mod tests {
             state.check_idle_with(0, false),
             vec![Effect::ClearIdleWarning]
         );
+        assert_eq!(state.policy_interval(), POLICY_INTERVAL);
         assert!(state.check_idle_with(0, false).is_empty());
         assert!(state.is_clocked_in());
     }
@@ -2469,6 +2986,67 @@ mod tests {
     }
 
     // ---- Managed working hours --------------------------------------------
+
+    #[test]
+    fn idle_return_uses_the_schedule_already_read_for_this_tick() {
+        let mut state = state_outside_working_hours();
+        state.config.bearer_token = "clk_test_device".into();
+        track_for(&state, 60);
+        assert_eq!(state.check_idle_with(1200, false), [Effect::Sync]);
+        crate::working_hours::assign_for_test(
+            &state.conn,
+            &state.config,
+            Some(WorkingHours::Disabled),
+        );
+        let policy = state.refresh_policies();
+        crate::working_hours::assign_for_test(&state.conn, &state.config, None);
+        assert_eq!(
+            state.check_idle_policy(policy, 1, false),
+            [Effect::Sync, Effect::PromptChanged]
+        );
+        assert!(state.is_clocked_in());
+        state.close_event("lock");
+        state.open_event("unlock");
+        assert!(state.after_hours_prompt_open());
+    }
+
+    #[test]
+    fn tray_respects_team_disabling_personal_hours_without_changing_the_answer() {
+        let mut state = state_outside_working_hours();
+        state.config.bearer_token = "clk_test_device".into();
+        state.set_after_hours_answer(false);
+        crate::working_hours::assign_for_test(
+            &state.conn,
+            &state.config,
+            Some(WorkingHours::Disabled),
+        );
+        assert!(!state.outside_working_hours(Local::now()));
+        assert_eq!(state.after_hours_answer, Some(false));
+        assert!(state.managed_hours.is_none());
+    }
+
+    #[test]
+    fn tray_uses_team_hours_even_when_personal_hours_are_off() {
+        use chrono::Datelike;
+
+        let mut state = state_in_working_hours();
+        state.config.bearer_token = "clk_test_device".into();
+        let now = Local::now();
+        let hours = WorkingHours::Scheduled {
+            start: "09:00".into(),
+            end: "17:00".into(),
+            days: vec![now.weekday().succ().number_from_monday()],
+        };
+        crate::working_hours::assign_for_test(&state.conn, &state.config, Some(hours));
+        assert!(state.outside_working_hours(now));
+    }
+
+    #[test]
+    fn tray_uses_personal_hours_without_a_team_schedule() {
+        let now = Local::now();
+        assert!(state_outside_working_hours().outside_working_hours(now));
+        assert!(!state_in_working_hours().outside_working_hours(now));
+    }
 
     #[test]
     fn manager_policy_changes_the_prompt_and_removal_restores_personal_settings() {

@@ -39,8 +39,8 @@ pub(super) use imp::{clock_image, show_menu, show_team_menu};
 
 type SignInResult = Result<crate::signin::SignedIn, String>;
 
-/// Outcome of the latest browser sign-in, waiting for a timer on the main
-/// thread that owns `AppState`.
+/// Outcome of the latest browser sign-in, on its way to the main thread, which
+/// owns `AppState`.
 static SIGN_IN_RESULT: Mutex<Option<SignInResult>> = Mutex::new(None);
 
 /// Called on the sign-in thread.
@@ -48,12 +48,14 @@ pub(super) fn sign_in_done(result: SignInResult) {
     if let Ok(mut slot) = SIGN_IN_RESULT.lock() {
         *slot = Some(result);
     }
+    dispatch2::DispatchQueue::main().exec_async(take_sign_in_result);
 }
 
 fn take_sign_in_result() {
     let result = SIGN_IN_RESULT.lock().ok().and_then(|mut slot| slot.take());
     let signed_in = result.and_then(|result| with_state(|app| app.sign_in_finished(result)));
     super::settings::refresh_account(signed_in);
+    super::panel::wake(0.);
 }
 
 pub(super) fn live_hint() {
@@ -80,7 +82,9 @@ pub(super) fn sync_done(result: crate::sync::SyncResult) {
 
 /// Entry point: acquire the single-instance lock, seed state, run the loop.
 pub(super) fn run() -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(_lock) = acquire_single_instance_lock() {
+    let lock = acquire_single_instance_lock()
+        .map_err(|e| format!("could not take the single-instance lock: {e}"))?;
+    if let Some(_lock) = lock {
         // `_lock` is held for the whole call — `imp::run_app()` blocks in
         // `NSApplication.run()` until the app terminates.
         STATE.with(|s| *s.borrow_mut() = Some(AppState::new()));
@@ -101,16 +105,18 @@ fn startup() {
 
 // ---- Single-instance lock (portable) ---------------------------------------
 
-/// Hold an exclusive advisory lock for the lifetime of the returned guard.
-/// Mirrors the Windows named mutex; released automatically on process exit.
-fn acquire_single_instance_lock() -> Option<InstanceLock> {
-    let path = crate::paths::data_dir()?.join("clocked.lock");
+/// Hold an exclusive advisory lock for the lifetime of the returned guard, or
+/// return `None` while another instance holds it. Mirrors the Windows named
+/// mutex; released automatically on process exit.
+fn acquire_single_instance_lock() -> std::io::Result<Option<InstanceLock>> {
+    let path = crate::paths::data_dir()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no data dir"))?
+        .join("clocked.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
         .truncate(false)
-        .open(&path)
-        .ok()?;
+        .open(&path)?;
     #[cfg(unix)]
     {
         use std::os::unix::io::AsRawFd;
@@ -121,10 +127,15 @@ fn acquire_single_instance_lock() -> Option<InstanceLock> {
         const LOCK_NB: i32 = 4;
         // Fails immediately if another instance already holds the lock.
         if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } != 0 {
-            return None;
+            let error = std::io::Error::last_os_error();
+            return if error.kind() == std::io::ErrorKind::WouldBlock {
+                Ok(None)
+            } else {
+                Err(error)
+            };
         }
     }
-    Some(InstanceLock { _file: file })
+    Ok(Some(InstanceLock { _file: file }))
 }
 
 /// Releases the lock (closes the fd) on drop.
@@ -149,10 +160,16 @@ fn tick_heartbeat() {
 }
 fn tick_policy() {
     with_state(|app| app.policy_tick());
+    // The server can refuse the sign-in while Settings is open.
+    super::settings::refresh_account(None);
 }
 fn tick_sync() {
     crate::sync::periodic_refresh();
-    with_state(|app| app.start_sync(false));
+    with_state(|app| {
+        if app.core.periodic_sync_due() {
+            app.start_sync(false);
+        }
+    });
 }
 fn tick_update() {
     with_state(|app| app.check_for_updates());
@@ -170,12 +187,15 @@ fn menu_open_timesheet() {
 }
 fn menu_quit() {
     with_state(|app| app.quit());
+    // Removing our own job can terminate us, so clock out and sync first.
+    crate::autostart::remove_stale_job();
     imp::terminate_app();
 }
 
 // ---- objc2 / AppKit implementation -----------------------------------------
 
 mod imp {
+    use crate::desktop::{COUNTDOWN_INTERVAL, POLICY_INTERVAL};
     use crate::edge::RailAction;
     use crate::icon::{render_icon_bgra, TrayState};
     use crate::macos::{panel::Edge, popup, settings};
@@ -191,8 +211,8 @@ mod imp {
         NSStatusBarButton, NSStatusItem, NSWorkspace,
     };
     use objc2_foundation::{
-        MainThreadMarker, NSDistributedNotificationCenter, NSNotification, NSObjectProtocol,
-        NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
+        MainThreadMarker, NSDate, NSDistributedNotificationCenter, NSNotification,
+        NSObjectProtocol, NSRunLoop, NSRunLoopCommonModes, NSSize, NSString, NSTimer,
     };
 
     use crate::events::{DID_WAKE, SCREEN_LOCKED, SCREEN_UNLOCKED, WILL_SLEEP};
@@ -224,8 +244,15 @@ mod imp {
                 super::tick_heartbeat();
             }
             #[unsafe(method(policyTick:))]
-            fn policy_tick(&self, _t: Option<&NSTimer>) {
+            fn policy_tick(&self, timer: Option<&NSTimer>) {
                 super::tick_policy();
+                let next = super::with_state(|app| app.core.policy_interval());
+                // The timer goes back to its own interval once this stops.
+                if let (Some(COUNTDOWN_INTERVAL), Some(timer)) = (next, timer) {
+                    timer.setFireDate(&NSDate::dateWithTimeIntervalSinceNow(
+                        COUNTDOWN_INTERVAL.as_secs_f64(),
+                    ));
+                }
             }
             #[unsafe(method(syncTick:))]
             fn sync_tick(&self, _t: Option<&NSTimer>) {
@@ -277,13 +304,19 @@ mod imp {
             fn menu_quit(&self, _s: Option<&AnyObject>) {
                 super::menu_quit();
             }
+            #[unsafe(method(appWillTerminate:))]
+            fn app_will_terminate(&self, _: &NSNotification) {
+                super::STATE.with(|state| {
+                    if let Ok(mut state) = state.try_borrow_mut() {
+                        if let Some(app) = state.as_mut() {
+                            app.quit();
+                        }
+                    }
+                });
+            }
             #[unsafe(method(menuSignIn:))]
             fn menu_sign_in(&self, _s: Option<&AnyObject>) {
                 super::with_state(|app| app.sign_in());
-            }
-            #[unsafe(method(signInTick:))]
-            fn sign_in_tick(&self, _t: Option<&NSTimer>) {
-                super::take_sign_in_result();
             }
             #[unsafe(method(edgeTick:))]
             fn edge_tick(&self, _: &NSTimer) {
@@ -325,9 +358,9 @@ mod imp {
             }
 
             #[unsafe(method(railSetting:))]
-            fn setting(&self, item: &NSMenuItem) {
+            fn rail_setting(&self, _: &NSMenuItem) {
                 super::with_state(|app| {
-                    if let Err(e) = app.setting(item.tag()) {
+                    if let Err(e) = app.toggle_rail_hidden() {
                         crate::logln!("side rail settings: {e}");
                     }
                 });
@@ -446,7 +479,10 @@ mod imp {
         thread_local! {
             static SHOWN: Cell<Option<(TrayState, Instant)>> = const { Cell::new(None) };
         }
-        let state = TrayState::of(&app.core);
+        // Runs on every frame and mouse move, so it reads what `apply_effects` last
+        // saw instead of the database.
+        let rail = &app.board.rail;
+        let state = TrayState::from_flags(rail.manual, rail.paused, rail.tracking);
         let shown = SHOWN.get();
         let changed = shown.is_none_or(|(old, _)| old != state);
         if !changed && shown.is_some_and(|(_, at)| at.elapsed().as_secs() < 30) {
@@ -569,7 +605,6 @@ mod imp {
             projects.setSubmenu(Some(&project_menu(controller, view)));
             menu.addItem(&projects);
             let rail = add("Side rail", sel!(railSetting:));
-            rail.setTag(2);
             rail.setState((!app.board.rail.prefs.hidden) as isize);
         }
         menu.addItem(&NSMenuItem::separatorItem(mtm));
@@ -634,6 +669,15 @@ mod imp {
 
     fn register_observers(controller: &Retained<Controller>) {
         let target: &AnyObject = controller;
+        let center = objc2_foundation::NSNotificationCenter::defaultCenter();
+        unsafe {
+            center.addObserver_selector_name_object(
+                target,
+                sel!(appWillTerminate:),
+                Some(objc2_app_kit::NSApplicationWillTerminateNotification),
+                None,
+            );
+        }
         // Sleep/wake arrive on NSWorkspace's own notification center.
         let ws = NSWorkspace::sharedWorkspace();
         let wc = ws.notificationCenter();
@@ -671,22 +715,25 @@ mod imp {
 
     fn schedule_timers(controller: &Retained<Controller>) {
         let target: &AnyObject = controller;
+        let policy = POLICY_INTERVAL.as_secs_f64();
+        let sync = crate::sync::SYNC_INTERVAL.as_secs_f64();
+        // The last number is how late a timer may fire, so that macOS can group
+        // wakeups. `panel::wake` runs the edge timer at 60 Hz, so it stays exact.
         let timers = [
-            (0.5, sel!(edgeTick:)),
-            (60.0, sel!(heartbeat:)),
-            (5.0, sel!(policyTick:)),
-            (crate::sync::SYNC_INTERVAL.as_secs_f64(), sel!(syncTick:)),
-            (21600.0, sel!(updateTick:)),
-            // AppState lives on this thread, so it picks up finished sign-ins here.
-            (1.0, sel!(signInTick:)),
+            (0.5, sel!(edgeTick:), 0.0),
+            (60.0, sel!(heartbeat:), 6.0),
+            (policy, sel!(policyTick:), 0.5),
+            (sync, sel!(syncTick:), 6.0),
+            (21600.0, sel!(updateTick:), 600.0),
         ];
         let run_loop = NSRunLoop::currentRunLoop();
-        for (seconds, action) in timers {
+        for (seconds, action, tolerance) in timers {
             // Keep tracking policy running while a menu is open.
             unsafe {
                 let timer = NSTimer::timerWithTimeInterval_target_selector_userInfo_repeats(
                     seconds, target, action, None, true,
                 );
+                timer.setTolerance(tolerance);
                 run_loop.addTimer_forMode(&timer, NSRunLoopCommonModes);
                 if action == sel!(edgeTick:) {
                     crate::macos::panel::set_timer(timer);

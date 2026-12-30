@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, Transaction, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 
-use crate::{account, config::Config, db, projects, working_hours::account_key};
+use crate::{account, config::Config, db, projects};
 
 const KEY: &str = "data_owner";
 const ENDPOINT_KEY: &str = "synced_endpoint";
@@ -40,7 +40,7 @@ fn save(conn: &Connection, key: &str, value: &impl Serialize) -> rusqlite::Resul
 
 /// Whether the local data is known to belong to the account in `cfg`.
 pub fn is_settled(conn: &Connection, cfg: &Config) -> rusqlite::Result<bool> {
-    Ok(load(conn)?.is_some_and(|o| o.sign_in == account_key(cfg)))
+    Ok(load(conn)?.is_some_and(|o| o.sign_in == cfg.account_key()))
 }
 
 /// Whether the account's email is still to be found out.
@@ -58,7 +58,7 @@ pub fn settle(conn: &Connection, cfg: &Config, now: DateTime<Utc>) -> rusqlite::
     let email = account::cached(conn, cfg)
         .map(|info| info.email.trim().to_lowercase())
         .filter(|email| !email.is_empty());
-    let sign_in = account_key(cfg);
+    let sign_in = cfg.account_key();
     let known = load(conn)?;
     if known
         .as_ref()

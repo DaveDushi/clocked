@@ -2,11 +2,17 @@
 use chrono::{DateTime, Datelike, NaiveTime, TimeZone};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 
-const CACHE_KEY: &str = "managed_working_hours";
+pub(crate) const CACHE: crate::managed::Policy<WorkingHours> = crate::managed::Policy {
+    cache: crate::account::Cache {
+        key: "managed_working_hours",
+        field: "schedule",
+    },
+    route: "working-hours",
+    valid: WorkingHours::valid,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
@@ -75,30 +81,8 @@ pub fn contains_window<T: TimeZone>(
     days.contains(&shift_day) && inside
 }
 
-#[derive(Serialize, Deserialize)]
-struct CachedHours {
-    account: String,
-    schedule: Option<WorkingHours>,
-}
-
-pub(crate) fn account_key(cfg: &Config) -> String {
-    let mut hash = Sha256::new();
-    hash.update(cfg.effective_worker_url().trim_end_matches('/'));
-    hash.update([0]);
-    hash.update(cfg.bearer_token.as_bytes());
-    format!("{:x}", hash.finalize())
-}
-
 pub fn cached(conn: &Connection, cfg: &Config) -> Option<WorkingHours> {
-    if !cfg.is_configured() {
-        return None;
-    }
-    let raw = crate::db::meta_get(conn, CACHE_KEY).ok()??;
-    let cache: CachedHours = serde_json::from_str(&raw).ok()?;
-    if cache.account != account_key(cfg) {
-        return None;
-    }
-    cache.schedule.filter(WorkingHours::valid)
+    CACHE.cached(conn, cfg)
 }
 
 pub fn pull(
@@ -106,46 +90,20 @@ pub fn pull(
     conn: &Connection,
     cfg: &Config,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    if !cfg.is_configured() {
-        return Ok(0);
-    }
-    let endpoint = cfg.effective_worker_url().trim_end_matches('/');
-    let request = client.get(format!("{endpoint}/desktop/working-hours"));
-    let response = crate::live::send(cfg, request)?;
-    match response.status().as_u16() {
-        404 => return Ok(0), // Older self-hosted Workers do not have this endpoint.
-        401 | 403 => {
-            conn.execute("DELETE FROM meta WHERE key = ?", [CACHE_KEY])?;
-            return Err("working-hours access denied; cached assignment cleared".into());
-        }
-        _ => {}
-    }
-    let body: serde_json::Value = response.error_for_status()?.json()?;
-    let schedule: Option<WorkingHours> = serde_json::from_value(
-        body.get("schedule")
-            .ok_or("working-hours response missing schedule")?
-            .clone(),
-    )?;
-    if schedule.as_ref().is_some_and(|hours| !hours.valid()) {
-        return Err("invalid working-hours schedule".into());
-    }
-    store(conn, cfg, schedule)
+    CACHE.pull(client, conn, cfg)
 }
 
+pub(crate) fn clear(conn: &Connection) -> rusqlite::Result<()> {
+    CACHE.clear(conn)
+}
+
+#[cfg(test)]
 fn store(
     conn: &Connection,
     cfg: &Config,
-    schedule: Option<WorkingHours>,
+    value: Option<WorkingHours>,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    let value = serde_json::to_string(&CachedHours {
-        account: account_key(cfg),
-        schedule,
-    })?;
-    if crate::db::meta_get(conn, CACHE_KEY)?.as_deref() == Some(&value) {
-        return Ok(0);
-    }
-    crate::db::meta_set(conn, CACHE_KEY, &value)?;
-    Ok(1)
+    CACHE.store(conn, cfg, value)
 }
 
 #[cfg(test)]

@@ -423,6 +423,16 @@ impl Rail {
         self.first = 0;
     }
 
+    #[cfg(windows)]
+    pub(super) fn needs_seconds(&self) -> bool {
+        self.strip.is_some()
+            || self.start.is_some()
+            || self.peek.is_some()
+            || (!self.open
+                && (self.naming.is_some()
+                    || (self.tracking && self.prefs.ring == RingStyle::Seconds)))
+    }
+
     /// Time passes while the rail can be seen. `hover` holds up what it is on.
     pub fn age(&mut self, elapsed: Duration, hover: Option<Hit>, inside: bool) {
         let on_strip = hover == Some(Hit::Rail(RailHit::UndoRemove));
@@ -578,6 +588,9 @@ impl Rail {
 
     /// Scroll the list by whole rows.
     pub fn scroll(&mut self, rows: i32) {
+        if !self.open || self.typing_start {
+            return;
+        }
         let last = self.matches().len().saturating_sub(self.slots());
         let first = self.first as i64 + rows as i64;
         self.first = first.clamp(0, last as i64) as usize;
@@ -857,6 +870,20 @@ mod tests {
         assert_eq!(shown(&rail), pill(None, None, true));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn switching_names_only_age_while_collapsed() {
+        let mut rail = rail(&["A"], true);
+        rail.set_view(Some(view(&["B"], true)));
+        assert!(rail.needs_seconds());
+        rail.expand();
+        assert!(!rail.needs_seconds());
+        rail.collapse();
+        assert!(rail.needs_seconds());
+        rail.age(NAME_TIME, None, false);
+        assert!(!rail.needs_seconds());
+    }
+
     #[test]
     fn the_second_ring_follows_the_choice() {
         let mut rail = rail(&["Acme"], true);
@@ -1071,6 +1098,24 @@ mod tests {
         assert!(content.rows.is_empty());
         assert_eq!(content.note, "No matching project");
         assert_eq!(content.placeholder, "Find project");
+    }
+
+    #[test]
+    fn scrolling_cannot_hide_a_start_being_edited_or_move_a_closed_list() {
+        let names: Vec<String> = (0..12).map(|i| format!("P{i:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut rail = rail(&names, true);
+        rail.scroll(3);
+        rail.expand();
+        assert_eq!(open_content(&rail).first, 0);
+
+        rail.set_start(Some(Start::new(Some("p00"), None, at(14, 43))));
+        rail.typing = true;
+        rail.typing_start = true;
+        rail.scroll(5);
+        let content = open_content(&rail);
+        assert_eq!(content.first, 0);
+        assert!(content.rows[0].active);
     }
 
     #[test]

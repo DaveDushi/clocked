@@ -4,7 +4,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
 
-const CACHE_KEY: &str = "managed_inactivity";
+pub(crate) const CACHE: crate::managed::Policy<InactivityPolicy> = crate::managed::Policy {
+    cache: crate::account::Cache {
+        key: "managed_inactivity",
+        field: "policy",
+    },
+    route: "inactivity",
+    valid: InactivityPolicy::valid,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InactivityPolicy {
@@ -18,22 +25,9 @@ impl InactivityPolicy {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct CachedPolicy {
-    account: String,
-    policy: Option<InactivityPolicy>,
-}
-
+#[cfg(test)]
 pub fn cached(conn: &Connection, cfg: &Config) -> Option<InactivityPolicy> {
-    if !cfg.is_configured() {
-        return None;
-    }
-    let raw = crate::db::meta_get(conn, CACHE_KEY).ok()??;
-    let cache: CachedPolicy = serde_json::from_str(&raw).ok()?;
-    if cache.account != crate::working_hours::account_key(cfg) {
-        return None;
-    }
-    cache.policy.filter(InactivityPolicy::valid)
+    CACHE.cached(conn, cfg)
 }
 
 pub fn pull(
@@ -41,51 +35,16 @@ pub fn pull(
     conn: &Connection,
     cfg: &Config,
 ) -> Result<usize, Box<dyn std::error::Error>> {
-    if !cfg.is_configured() {
-        return Ok(0);
-    }
-    let endpoint = cfg.effective_worker_url().trim_end_matches('/');
-    let request = client.get(format!("{endpoint}/desktop/inactivity"));
-    let response = crate::live::send(cfg, request)?;
-    match response.status().as_u16() {
-        404 => return Ok(0),
-        401 | 403 => {
-            conn.execute("DELETE FROM meta WHERE key = ?", [CACHE_KEY])?;
-            return Err("inactivity access denied; cached assignment cleared".into());
-        }
-        _ => {}
-    }
-    let body: serde_json::Value = response.error_for_status()?.json()?;
-    let policy: Option<InactivityPolicy> = serde_json::from_value(
-        body.get("policy")
-            .ok_or("inactivity response missing policy")?
-            .clone(),
-    )?;
-    if policy.as_ref().is_some_and(|policy| !policy.valid()) {
-        return Err("invalid inactivity policy".into());
-    }
-    store(conn, cfg, policy)
+    CACHE.pull(client, conn, cfg)
 }
 
-fn store(
-    conn: &Connection,
-    cfg: &Config,
-    policy: Option<InactivityPolicy>,
-) -> Result<usize, Box<dyn std::error::Error>> {
-    let value = serde_json::to_string(&CachedPolicy {
-        account: crate::working_hours::account_key(cfg),
-        policy,
-    })?;
-    if crate::db::meta_get(conn, CACHE_KEY)?.as_deref() == Some(&value) {
-        return Ok(0);
-    }
-    crate::db::meta_set(conn, CACHE_KEY, &value)?;
-    Ok(1)
+pub(crate) fn clear(conn: &Connection) -> rusqlite::Result<()> {
+    CACHE.clear(conn)
 }
 
 #[cfg(test)]
 pub(crate) fn assign_for_test(conn: &Connection, cfg: &Config, policy: Option<InactivityPolicy>) {
-    store(conn, cfg, policy).unwrap();
+    CACHE.store(conn, cfg, policy).unwrap();
 }
 
 #[cfg(test)]

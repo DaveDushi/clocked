@@ -7,6 +7,8 @@
 //! Core mutators take an explicit `now` so they can be unit-tested
 //! deterministically; the app passes `Utc::now()`.
 
+use std::sync::Mutex;
+
 use chrono::{DateTime, Datelike, Local, TimeZone, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -49,6 +51,7 @@ pub fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
          );
          CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
          CREATE INDEX IF NOT EXISTS idx_sessions_synced ON sessions(synced);
+         CREATE INDEX IF NOT EXISTS idx_sessions_end ON sessions(end_utc);
          -- Project switches, sent and unsent. See projects.rs.
          CREATE TABLE IF NOT EXISTS project_changes (
             id         TEXT PRIMARY KEY,
@@ -148,17 +151,26 @@ fn fmt(ts: DateTime<Utc>) -> String {
 fn parse(s: &str) -> DateTime<Utc> {
     DateTime::parse_from_rfc3339(s)
         .map(|d| d.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
+        .unwrap_or_else(|e| {
+            // Today's sessions are read every few seconds, and the log is only
+            // rotated at startup.
+            static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            if seen.len() < 32 && !seen.iter().any(|known| known == s) {
+                seen.push(s.to_string());
+                crate::logln!("invalid RFC 3339 timestamp {s:?}: {e}");
+            }
+            Utc::now()
+        })
 }
+
+const OPEN_SESSION_START: &str = "SELECT start_utc FROM sessions WHERE end_utc IS NULL LIMIT 1";
 
 /// Start time of the currently open session, if any.
 pub fn open_session_start(conn: &Connection) -> rusqlite::Result<Option<DateTime<Utc>>> {
     let v: Option<String> = conn
-        .query_row(
-            "SELECT start_utc FROM sessions WHERE end_utc IS NULL LIMIT 1",
-            [],
-            |r| r.get(0),
-        )
+        .prepare_cached(OPEN_SESSION_START)?
+        .query_row([], |r| r.get(0))
         .optional()?;
     Ok(v.map(|s| parse(&s)))
 }
@@ -388,15 +400,18 @@ pub fn today_spans(
     Ok(merged)
 }
 
+// Disjoint ranges so both lookups can use the end-time index.
+const LOCAL_TODAY_SPANS: &str =
+    "SELECT start_utc, end_utc FROM sessions WHERE end_utc IS NULL AND held_for IS NULL
+     UNION ALL
+     SELECT start_utc, end_utc FROM sessions WHERE end_utc >= ?1 AND held_for IS NULL";
+
 fn local_today_spans(
     conn: &Connection,
     now: DateTime<Utc>,
     day_start: DateTime<Utc>,
 ) -> rusqlite::Result<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
-    let mut stmt = conn.prepare(
-        "SELECT start_utc, end_utc FROM sessions
-          WHERE held_for IS NULL AND (end_utc IS NULL OR end_utc >= ?1)",
-    )?;
+    let mut stmt = conn.prepare_cached(LOCAL_TODAY_SPANS)?;
     let rows = stmt.query_map(params![fmt(day_start)], |r| {
         Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
     })?;
@@ -446,6 +461,15 @@ pub fn unsynced(conn: &Connection) -> rusqlite::Result<Vec<Session>> {
     rows.collect()
 }
 
+/// Whether any session, running or finished, still has to reach the Worker.
+pub fn has_unsynced(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sessions WHERE synced = 0 AND held_for IS NULL)",
+        [],
+        |r| r.get(0),
+    )
+}
+
 /// Acknowledge only the exact closed version uploaded. Live snapshots stay pending.
 pub fn mark_uploaded(
     conn: &Connection,
@@ -474,10 +498,9 @@ pub fn reset_synced(conn: &Connection) -> rusqlite::Result<usize> {
 
 /// Read a value from the `meta` key/value table (None if unset).
 pub fn meta_get(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
-    conn.query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
-        r.get(0)
-    })
-    .optional()
+    conn.prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+        .query_row(params![key], |r| r.get(0))
+        .optional()
 }
 
 /// Upsert a value into the `meta` key/value table.
@@ -502,6 +525,63 @@ mod tests {
 
     fn t(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn invalid_timestamp_is_logged_before_falling_back_to_now() {
+        let before = Utc::now();
+        let fallback = parse("invalid-session-time");
+        assert!((before..=Utc::now()).contains(&fallback));
+        let log = std::fs::read_to_string(crate::paths::log_file().unwrap()).unwrap();
+        assert!(log.contains("invalid RFC 3339 timestamp \"invalid-session-time\""));
+    }
+
+    #[test]
+    fn a_repeated_invalid_timestamp_is_logged_once() {
+        for _ in 0..3 {
+            parse("repeated-bad-time");
+        }
+        let log = std::fs::read_to_string(crate::paths::log_file().unwrap()).unwrap();
+        assert_eq!(log.matches("\"repeated-bad-time\"").count(), 1);
+    }
+
+    #[test]
+    fn unsynced_sessions_of_another_account_do_not_count_as_pending() {
+        let c = mem();
+        assert!(!has_unsynced(&c).unwrap());
+        let (start, end) = (t("2026-07-02T09:00:00Z"), t("2026-07-02T10:00:00Z"));
+        insert_closed(&c, "manual", start, end).unwrap();
+        assert!(has_unsynced(&c).unwrap());
+        c.execute("UPDATE sessions SET held_for = 'other@test'", [])
+            .unwrap();
+        assert!(!has_unsynced(&c).unwrap());
+        c.execute("UPDATE sessions SET held_for = NULL, synced = 1", [])
+            .unwrap();
+        assert!(!has_unsynced(&c).unwrap());
+    }
+
+    #[test]
+    fn open_session_and_today_lookups_use_the_end_index() {
+        let c = mem();
+        for (sql, params) in [
+            (OPEN_SESSION_START, &[][..]),
+            (LOCAL_TODAY_SPANS, &["2026-06-29T00:00:00Z"][..]),
+        ] {
+            let plan = c
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map(rusqlite::params_from_iter(params), |row| {
+                    row.get::<_, String>(3)
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert!(
+                plan.iter().any(|row| row.contains("idx_sessions_end")),
+                "{plan:?}"
+            );
+            assert!(!plan.iter().any(|row| row.contains("SCAN")), "{plan:?}");
+        }
     }
 
     #[test]
