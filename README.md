@@ -72,16 +72,17 @@ when the clock starts.
   `22:00`–`06:00` are supported).
 - **Manual mode:** for people without set hours. Turn it on with **Settings → Hours →
   Clock in → Manual**, or `clock_in = "manual"` in `config.toml`, where any other
-  value means automatic. On Linux the choice is in **Settings…**, above the work
-  hours. It applies to that computer only.
+  value means automatic. Restart clocked after editing the file. On Linux the choice
+  is in **Settings…**, above the work hours. It applies to that computer only.
   - Nothing is tracked until you click **Clock in** on the tray card or menu.
     **Clock out** stops it. They replace Pause and Resume.
   - Locking, sleep and the idle timeout also stop the clock. With the idle timeout
     off, a computer left awake and unlocked keeps counting until you clock out.
   - A computer that wakes by itself doesn't count as you coming back. You are back
-    when you unlock it, or use the keyboard or mouse after it wakes.
-  - When you come back after one of those stopped a running clock, what happens
-    depends on how long you were away:
+    when you unlock it, or use the keyboard or mouse after it wakes. On Linux this
+    needs a desktop with the idle-notify protocol.
+  - When you come back after locking, sleep or the idle timeout stopped a running
+    clock, what happens depends on how long you were away:
     - Under 3 minutes, the clock resumes and leaves the time away out.
     - From 3 minutes to 4 hours, clocked asks "Are you still working?" and tracks
       nothing until you answer. **Yes, since 1:02 PM** counts from when you got back.
@@ -97,8 +98,11 @@ when the clock starts.
     clocked asks a new one when you return, however short the absence. After more
     than 4 hours you are clocked out instead. Windows and macOS also ask "Were you
     working ...?" about the earlier time.
-  - Before you clock in and after you clock out, clocked never asks whether you're
-    working.
+  - If you don't touch the computer, the question closes when it locks, sleeps or
+    goes idle, and clocked asks again about the whole time away when you return.
+  - Before you clock in and after you clock out, clocked never asks "Are you still
+    working?". On Windows and macOS, "Were you working ...?" questions about earlier
+    time stay until you answer them.
   - Work hours are ignored, including hours a manager assigned. A team's inactivity
     limit still applies.
   - Restarting the app or the computer leaves you clocked out.

@@ -32,6 +32,9 @@ pub struct Gap {
     pub end: DateTime<Utc>,
 }
 
+/// Slack for an idle reading that is rounded down to whole seconds.
+const INPUT_MARGIN_SECS: i64 = 2;
+
 impl Gap {
     fn minutes(&self) -> i64 {
         ((self.end - self.start).num_seconds().max(0) + 30) / 60
@@ -92,7 +95,7 @@ impl Prompt {
                     ),
                     (
                         PromptAnswer::CountAway,
-                        format!("Yes, count the {} min", gap.minutes()),
+                        format!("Yes, count the {} min", gap.minutes().max(1)),
                     ),
                     (PromptAnswer::NotWorking, "Not working".into()),
                 ],
@@ -495,8 +498,10 @@ impl DesktopState {
 
     fn retire_return(&mut self, gap: Gap, left: DateTime<Utc>, explicit_start: bool) -> Effect {
         self.clear_prompt();
-        // A maintenance wake can show a question nobody saw.
-        if explicit_start || self.last_input.is_some_and(|input| input > gap.end) {
+        // A maintenance wake can show a question nobody saw. The idle reading is in
+        // whole seconds, so input has to land clearly after the question to count.
+        let seen_after = gap.end + chrono::Duration::seconds(INPUT_MARGIN_SECS);
+        if explicit_start || self.last_input.is_some_and(|input| input > seen_after) {
             self.manual = ManualClock::Away {
                 start: left,
                 confirmed: false,
@@ -777,8 +782,13 @@ impl DesktopState {
                 let present = in_call && idle_secs < engine::MEDIA_PRESENCE_MAX_SECS;
                 if policy.timeout_secs > 0 && idle_secs >= policy.timeout_secs && !present {
                     if let Some(gap) = self.still_working_gap() {
-                        effects.push(self.retire_return(gap, last_input, false));
-                        self.idle_out = true;
+                        // An unlock without typing leaves the idle reading on the input
+                        // from before the absence, so count from the question instead.
+                        let unseen = (Utc::now() - gap.end.max(last_input)).num_seconds();
+                        if unseen >= policy.timeout_secs as i64 {
+                            effects.push(self.retire_return(gap, last_input, false));
+                            self.idle_out = true;
+                        }
                     } else if self.pending_gaps.is_some() {
                         self.prompt_end.get_or_insert_with(|| {
                             Utc::now() - chrono::Duration::seconds(idle_secs as i64)
@@ -1476,6 +1486,91 @@ mod tests {
     }
 
     #[test]
+    fn a_question_asked_at_unlock_outlives_an_idle_reading_from_before_the_absence() {
+        let mut state = manual_state();
+        state.keep_questions_until_answered();
+        state.clock_in_at("manual", minutes_ago(60));
+        let left = minutes_ago(30);
+        state.close_event_at("lock", left);
+        assert_eq!(state.open_event("unlock"), [Effect::PromptChanged]);
+        let id = prompt_id(&state);
+
+        assert!(state.check_idle_with(30 * 60 + 5, false).is_empty());
+        assert_eq!(prompt_id(&state), id);
+        assert!(!state.idle_out);
+
+        set_return(&mut state, 16);
+        assert_eq!(
+            state.check_idle_with(46 * 60, false),
+            [Effect::PromptChanged]
+        );
+        assert!(state.prompt().is_none());
+        assert_eq!(
+            state.manual,
+            ManualClock::Away {
+                start: left,
+                confirmed: true
+            }
+        );
+
+        assert_eq!(state.check_idle_with(0, false), [Effect::PromptChanged]);
+        assert_ne!(prompt_id(&state), id);
+        assert_eq!(state.still_working_gap().unwrap().start, left);
+        assert!(!state.is_clocked_in());
+    }
+
+    #[test]
+    fn input_inside_the_idle_readings_rounding_is_not_input_after_the_question() {
+        for (millis, seen) in [(900, false), (3000, true)] {
+            let mut state = manual_state();
+            state.keep_questions_until_answered();
+            state.clock_in_at("manual", minutes_ago(60));
+            let left = minutes_ago(30);
+            state.close_event_at("lock", left);
+            state.open_event("unlock");
+            let gap = state.still_working_gap().unwrap();
+            state.last_input = Some(gap.end + chrono::Duration::milliseconds(millis));
+
+            let again = gap.end + chrono::Duration::minutes(5);
+            state.close_event_at("lock", again);
+            if seen {
+                assert_eq!(
+                    state.manual,
+                    ManualClock::Away {
+                        start: again,
+                        confirmed: false
+                    }
+                );
+                count_gaps(&mut state, &[30, 5]);
+            } else {
+                assert_eq!(
+                    state.manual,
+                    ManualClock::Away {
+                        start: left,
+                        confirmed: true
+                    }
+                );
+                assert!(state.prompt().is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_return_after_seconds_never_offers_to_count_zero_minutes() {
+        let end = Utc::now();
+        let prompt = Prompt {
+            id: 1,
+            kind: PromptKind::StillWorking {
+                gap: Gap {
+                    start: end - chrono::Duration::seconds(10),
+                    end,
+                },
+            },
+        };
+        assert_eq!(prompt.text().options[1].1, "Yes, count the 1 min");
+    }
+
+    #[test]
     fn stale_idle_after_wake_or_call_never_bounds_a_manual_answer() {
         for call in [false, true] {
             for choice in [PromptAnswer::CountAway, PromptAnswer::SinceAsked] {
@@ -1485,7 +1580,10 @@ mod tests {
                 if call {
                     state.check_idle_with(1200, false);
                     state.check_idle_with(1260, true);
-                    assert!(state.still_working_gap().is_some());
+                    let id = prompt_id(&state);
+                    state.check_idle_with(1320, false);
+                    assert_eq!(prompt_id(&state), id);
+                    set_return(&mut state, 16);
                     state.check_idle_with(1320, false);
                 } else {
                     state.close_event_at("suspend", minutes_ago(30));
