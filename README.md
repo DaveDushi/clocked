@@ -449,9 +449,24 @@ The Worker only says what changed. Devices then fetch it from the usual
 endpoints, so older app versions keep working and nothing depends on the
 connection.
 
-To roll it out, apply `0034_live_activity.sql` first, then deploy the Worker. The
-new code reads that table for every change it announces. The deploy creates the
-Durable Object class, so `wrangler rollback` cannot go back past it.
+To roll it out, apply the migrations first (`npm run migrate:remote`), then
+deploy the Worker. The new code reads `live_activity` and `device_push` for
+every change it announces, so a Worker deployed without `0034_live_activity.sql`
+and `0039_device_push.sql` sends no hints. The deploy creates the Durable Object
+class, so `wrangler rollback` cannot go back past it.
+
+A finished computer session is announced the same way, so a phone or a second
+computer shows the new day total in about a second. The once-a-minute upload of
+a running session is not announced.
+
+An iPhone app that is closed cannot hold the WebSocket. For those phones the
+Worker sends a silent background push when something the widgets show changed
+on another device: a project switch, a session change from another phone, or a
+finished computer session. The push carries no data. It wakes the app, which
+fetches the change and redraws its Home Screen widget and controls. Each phone
+gets at most one such push every 20 minutes, and iOS may delay or drop them, so
+the widget can trail the Lock Screen activity. A phone that was force-quit gets
+nothing until the app is opened.
 
 iPhone Lock Screen updates also need an APNs key from the Apple Developer
 account. Create a key with **Apple Push Notifications service** enabled for both
@@ -463,7 +478,8 @@ npx wrangler secret put APNS_KEY_ID    # the key's 10-character ID
 npx wrangler secret put APNS_TEAM_ID   # the 10-character team ID
 ```
 
-Until all three are set, Lock Screen updates are skipped and everything else works.
+Until all three are set, Lock Screen updates and background pushes are skipped and
+everything else works.
 
 Run `npm run verify:live` in `worker` to test live sync with real WebSocket
 clients against a temporary local Worker and database. It does not contact Apple.
@@ -526,6 +542,7 @@ against the `clocked` D1 database can run them.
 | POST   | `/activity`                 | Bearer  | app totals from older desktop versions |
 | GET    | `/desktop/live`, `/mobile/live` | Bearer | WebSocket that reports changes (see Live sync) |
 | POST, DELETE | `/mobile/activity`    | Bearer  | register or remove a Lock Screen activity's push token |
+| POST, DELETE | `/mobile/push`        | Bearer  | register or remove the phone's token for silent background pushes |
 | GET    | `/preview?period=YYYY-MM`   | Cookie  | this account's report body (no email)            |
 | POST   | `/send-test?period=YYYY-MM` | Cookie  | build **and email** this account's report now (bypasses gate) |
 
