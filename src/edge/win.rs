@@ -657,17 +657,25 @@ pub fn toast(title: &str, body: &str) {
 }
 
 /// Show what the rail offers, or take it away with `None`.
-pub fn set_projects(view: Option<View>, today: Today, goal: i64, tracking: bool, paused: bool) {
+pub fn set_projects(
+    view: Option<View>,
+    today: Today,
+    goal: i64,
+    tracking: bool,
+    paused: bool,
+    manual: bool,
+) {
     let changed = with_edge(|e| {
         let rail = &mut e.board.rail;
         let changed = rail.view != view
-            || (rail.tracking, rail.paused) != (tracking, paused)
+            || (rail.tracking, rail.paused, rail.manual) != (tracking, paused, manual)
             || (&rail.today, rail.goal) != (&today, goal);
         rail.set_view(view);
         rail.today = today;
         rail.goal = goal;
         rail.tracking = tracking;
         rail.paused = paused;
+        rail.manual = manual;
         changed
     });
     if changed == Some(true) {

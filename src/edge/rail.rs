@@ -172,6 +172,7 @@ pub(crate) struct Open {
     pub(crate) title: String,
     pub(crate) tracking: bool,
     pub(crate) paused: bool,
+    pub(crate) manual: bool,
     pub(crate) total: String,
     pub(crate) several_scopes: bool,
     pub(crate) pinned: bool,
@@ -273,6 +274,7 @@ pub struct Rail {
     pub view: Option<View>,
     pub tracking: bool,
     pub paused: bool,
+    pub manual: bool,
     /// Ctrl+Alt+P is ours.
     pub hotkey: bool,
     pub open: bool,
@@ -537,6 +539,7 @@ impl Rail {
             title: view.scope_name.clone(),
             tracking: self.tracking,
             paused: self.paused,
+            manual: self.manual,
             total: format_duration(self.today.total * 60),
             several_scopes: view.several_scopes,
             pinned: self.pinned,
@@ -715,6 +718,8 @@ pub(crate) fn heading(open: &Open) -> String {
 
 pub(crate) fn status(open: &Open) -> String {
     let state = match (open.tracking, open.paused) {
+        (true, _) if open.manual => "Clocked in",
+        (false, _) if open.manual => "Clocked out",
         (true, _) => "Tracking",
         (false, true) => "Paused",
         (false, false) => "Not tracking",

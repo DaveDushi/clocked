@@ -541,7 +541,13 @@ mod imp {
             add("Sign in…", sel!(menuSignIn:));
         }
         add(
-            if app.core.is_clocked_in() {
+            if app.core.is_manual() {
+                if app.core.is_clocked_in() {
+                    "Clock out"
+                } else {
+                    "Clock in"
+                }
+            } else if app.core.is_clocked_in() {
                 "Pause"
             } else {
                 "Resume"

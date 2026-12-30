@@ -334,7 +334,13 @@ impl AppState {
         }
         let status = self.status_line();
         let today = self.today_line();
-        let pause = if self.is_clocked_in() {
+        let pause = if self.is_manual() {
+            if self.is_clocked_in() {
+                "Clock out"
+            } else {
+                "Clock in"
+            }
+        } else if self.is_clocked_in() {
             "Pause tracking"
         } else {
             "Resume tracking"

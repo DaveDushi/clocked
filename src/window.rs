@@ -155,7 +155,14 @@ impl AppState {
         let tracking = self.core.is_clocked_in();
         let paused = self.core.is_paused();
         let goal = self.core.goal_minutes();
-        crate::edge::set_projects(in_use.then_some(view), today, goal, tracking, paused);
+        crate::edge::set_projects(
+            in_use.then_some(view),
+            today,
+            goal,
+            tracking,
+            paused,
+            self.core.is_manual(),
+        );
         if in_use {
             match projects::morning_peek(&self.core.conn, Local::now()) {
                 Ok(Some(_)) => crate::edge::peek_project(),
@@ -566,7 +573,13 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
     if !configured {
         let _ = AppendMenuW(menu, MF_STRING, IDM_SIGN_IN, w!("Sign in"));
     }
-    let pause_label = if clocked_in {
+    let pause_label = if (*ptr).core.is_manual() {
+        if clocked_in {
+            w!("Clock out")
+        } else {
+            w!("Clock in")
+        }
+    } else if clocked_in {
         w!("Pause")
     } else {
         w!("Resume")

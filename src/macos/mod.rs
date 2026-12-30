@@ -94,6 +94,7 @@ impl AppState {
         }
         self.board.rail.tracking = self.core.is_clocked_in();
         self.board.rail.paused = self.core.is_paused();
+        self.board.rail.manual = self.core.is_manual();
     }
 
     fn start_sync(&mut self, manual: bool) {

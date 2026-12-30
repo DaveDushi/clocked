@@ -8,7 +8,7 @@
 use chrono::{DateTime, Local, NaiveDate, Utc};
 use rusqlite::Connection;
 
-use crate::config::Config;
+use crate::config::{ClockIn, Config};
 use crate::engine::{self, IdleDecision, OpenDecision};
 use crate::inactivity::InactivityPolicy;
 
@@ -46,6 +46,8 @@ pub enum PromptKind {
         asked_at: DateTime<Utc>,
         away: Option<Gap>,
     },
+    /// Manual return. The gap ends when the question was first asked.
+    StillWorking { gap: Gap },
     /// "Count the time you were away?" Tracking has already resumed.
     Reclaim { gap: Gap },
 }
@@ -58,11 +60,11 @@ pub struct Prompt {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptAnswer {
-    /// After hours: working since the question was asked.
+    /// Working since the question was asked.
     SinceAsked,
     /// After hours: working from this moment.
     FromNow,
-    /// After hours: working, and the time away counts too.
+    /// Working, and the time away counts too.
     CountAway,
     NotWorking,
     /// Reclaim: the time away was worked.
@@ -81,6 +83,20 @@ impl Prompt {
     pub fn text(&self) -> PromptText {
         let clock = |at: DateTime<Utc>| crate::clock::time(at.with_timezone(&Local));
         match self.kind {
+            PromptKind::StillWorking { gap } => PromptText {
+                title: "Are you still working?".into(),
+                options: vec![
+                    (
+                        PromptAnswer::SinceAsked,
+                        format!("Yes, since {}", clock(gap.end)),
+                    ),
+                    (
+                        PromptAnswer::CountAway,
+                        format!("Yes, count the {} min", gap.minutes()),
+                    ),
+                    (PromptAnswer::NotWorking, "Not working".into()),
+                ],
+            },
             PromptKind::Reclaim { gap } => PromptText {
                 title: format!(
                     "Were you working {}?",
@@ -128,13 +144,19 @@ impl Prompt {
     #[cfg(any(windows, target_os = "linux", test))]
     pub fn dismissed_answer(&self) -> PromptAnswer {
         match self.kind {
-            PromptKind::AfterHours { .. } => PromptAnswer::NotWorking,
+            PromptKind::AfterHours { .. } | PromptKind::StillWorking { .. } => {
+                PromptAnswer::NotWorking
+            }
             PromptKind::Reclaim { .. } => PromptAnswer::LeaveOut,
         }
     }
 
     fn accepts(&self, answer: PromptAnswer) -> bool {
         match self.kind {
+            PromptKind::StillWorking { .. } => matches!(
+                answer,
+                PromptAnswer::SinceAsked | PromptAnswer::CountAway | PromptAnswer::NotWorking
+            ),
             PromptKind::AfterHours { away, .. } => match answer {
                 PromptAnswer::SinceAsked | PromptAnswer::FromNow | PromptAnswer::NotWorking => true,
                 PromptAnswer::CountAway => away.is_some(),
@@ -146,8 +168,8 @@ impl Prompt {
         }
     }
 
-    fn is_after_hours(&self) -> bool {
-        matches!(self.kind, PromptKind::AfterHours { .. })
+    pub(crate) fn decides_start(&self) -> bool {
+        !matches!(self.kind, PromptKind::Reclaim { .. })
     }
 }
 
@@ -161,7 +183,15 @@ pub fn idle_warning_text(deadline: DateTime<Utc>) -> String {
     )
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ManualClock {
+    Off,
+    Working,
+    Away(DateTime<Utc>),
+}
+
 pub struct DesktopState {
+    manual: ManualClock,
     pub conn: Connection,
     pub config: Config,
     /// Tracking stopped because the user went idle; their next input resumes it.
@@ -176,7 +206,7 @@ pub struct DesktopState {
     waiting_for_open: bool,
     /// Bound a late "since" answer at the first idle, lock or sleep.
     prompt_end: Option<DateTime<Utc>>,
-    /// Clock-in reason to record if the after-hours prompt is accepted.
+    /// Clock-in reason to record if the clock-in prompt is accepted.
     prompt_reason: &'static str,
     next_prompt_id: u64,
     after_hours_answer: Option<bool>,
@@ -197,6 +227,7 @@ impl DesktopState {
         Self {
             conn,
             config,
+            manual: ManualClock::Off,
             idle_out: false,
             idle_since: None,
             idle_warning: None,
@@ -228,6 +259,10 @@ impl DesktopState {
         effects
     }
 
+    pub fn is_manual(&self) -> bool {
+        self.config.clock_in == ClockIn::Manual
+    }
+
     pub fn is_clocked_in(&self) -> bool {
         matches!(crate::db::open_session_start(&self.conn), Ok(Some(_)))
     }
@@ -245,12 +280,21 @@ impl DesktopState {
             .map(|dt| dt.with_timezone(&Local))
     }
 
-    #[cfg(any(windows, target_os = "linux"))]
     pub fn status_line(&self) -> String {
         if self.paused {
             return "Paused".to_string();
         }
-        match crate::db::open_session_start(&self.conn) {
+        let start = crate::db::open_session_start(&self.conn);
+        if self.is_manual() {
+            return match start {
+                Ok(Some(start)) => format!(
+                    "Clocked in since {}",
+                    crate::clock::time(start.with_timezone(&Local))
+                ),
+                _ => "Clocked out".into(),
+            };
+        }
+        match start {
             Ok(Some(start)) => format!(
                 "Tracking · since {}",
                 crate::clock::time(start.with_timezone(&Local))
@@ -292,7 +336,7 @@ impl DesktopState {
         self.prompt.as_ref()
     }
 
-    /// An after-hours decision takes priority over a past gap.
+    /// A clock-in decision takes priority over a past gap.
     fn ask(&mut self, kind: PromptKind) -> Effect {
         let mut next = Prompt {
             id: self.next_prompt_id,
@@ -300,10 +344,10 @@ impl DesktopState {
         };
         self.next_prompt_id += 1;
         if let (Some(queue), Some(current)) = (&mut self.pending_gaps, self.prompt) {
-            if !next.is_after_hours() {
+            if !next.decides_start() {
                 queue.push_back(next);
                 next = current;
-            } else if !current.is_after_hours() {
+            } else if !current.decides_start() {
                 queue.push_front(current);
             }
         }
@@ -318,8 +362,8 @@ impl DesktopState {
         Some(Effect::PromptChanged)
     }
 
-    fn clear_after_hours_prompt(&mut self) -> Option<Effect> {
-        if !self.after_hours_prompt_open() {
+    fn clear_start_prompt(&mut self) -> Option<Effect> {
+        if !self.start_prompt_open() {
             return None;
         }
         self.clear_prompt()
@@ -345,7 +389,14 @@ impl DesktopState {
     }
 
     fn after_hours_prompt_open(&self) -> bool {
-        self.prompt.is_some_and(|prompt| prompt.is_after_hours())
+        matches!(
+            self.prompt.map(|p| p.kind),
+            Some(PromptKind::AfterHours { .. })
+        )
+    }
+
+    fn start_prompt_open(&self) -> bool {
+        self.prompt.is_some_and(|prompt| prompt.decides_start())
     }
 
     fn clear_idle_warning(&mut self) -> Option<Effect> {
@@ -394,6 +445,9 @@ impl DesktopState {
             crate::logln!("resumed (open)");
         }
         self.waiting_for_open = false;
+        if self.is_manual() {
+            return self.manual_return(reason);
+        }
         match self.decide_open() {
             OpenDecision::ClockIn => {
                 self.clear_after_hours_answer();
@@ -414,6 +468,31 @@ impl DesktopState {
                 Vec::new()
             }
             OpenDecision::Prompt => vec![self.ask_after_hours(reason, None)],
+        }
+    }
+
+    fn manual_return(&mut self, reason: &'static str) -> Vec<Effect> {
+        let ManualClock::Away(start) = self.manual else {
+            return Vec::new();
+        };
+        if self.start_prompt_open() {
+            return Vec::new();
+        }
+        self.idle_out = false;
+        self.idle_since = None;
+        let end = Utc::now();
+        let seconds = (end - start).num_seconds();
+        if seconds < engine::RECLAIM_MIN_SECS {
+            self.clock_in_at(reason, end);
+            vec![Effect::Sync]
+        } else if seconds > engine::RECLAIM_MAX_SECS {
+            self.manual = ManualClock::Off;
+            Vec::new()
+        } else {
+            self.prompt_reason = reason;
+            vec![self.ask(PromptKind::StillWorking {
+                gap: Gap { start, end },
+            })]
         }
     }
 
@@ -450,6 +529,9 @@ impl DesktopState {
 
     pub fn close_event_at(&mut self, reason: &'static str, at: DateTime<Utc>) -> Vec<Effect> {
         self.clear_after_hours_answer();
+        if self.manual == ManualClock::Working {
+            self.manual = ManualClock::Away(at);
+        }
         // Only opening the computer resumes tracking now, so typing a password on
         // the lock screen must not count as coming back from idle.
         self.idle_out = false;
@@ -457,7 +539,7 @@ impl DesktopState {
         let mut effects = Vec::new();
         if self.pending_gaps.is_none() {
             effects.extend(self.clear_prompt());
-        } else if self.after_hours_prompt_open() {
+        } else if self.start_prompt_open() {
             self.waiting_for_open = true;
             self.prompt_end.get_or_insert(at);
         }
@@ -489,6 +571,18 @@ impl DesktopState {
                     }
                     effects.push(Effect::Sync);
                 }
+            }
+            PromptKind::StillWorking { gap } => {
+                if answer == PromptAnswer::NotWorking {
+                    self.manual = ManualClock::Off;
+                    return effects;
+                }
+                if answer == PromptAnswer::CountAway {
+                    self.accept_start("reclaimed", gap.start, end);
+                } else {
+                    self.accept_start(self.prompt_reason, gap.end, end);
+                }
+                effects.push(Effect::Sync);
             }
             PromptKind::AfterHours { asked_at, away } => {
                 let in_hours =
@@ -537,7 +631,7 @@ impl DesktopState {
     /// Start tracking when working hours begin while the after-hours prompt is
     /// open or was answered "not working".
     fn maybe_enter_working_hours(&mut self) -> Vec<Effect> {
-        if self.waiting_for_open {
+        if self.is_manual() || self.waiting_for_open {
             return Vec::new();
         }
         let within = self.within_working_hours(Local::now());
@@ -595,7 +689,7 @@ impl DesktopState {
 
     fn check_idle_with(&mut self, idle_secs: u64, in_call: bool) -> Vec<Effect> {
         let policy = self.inactivity_policy();
-        let after_hours_prompt = self.after_hours_prompt_open();
+        let start_prompt = self.start_prompt_open();
         let decision = engine::decide_idle(&engine::IdleParams {
             paused: self.paused,
             timeout_secs: policy.timeout_secs,
@@ -603,8 +697,8 @@ impl DesktopState {
             idle_secs,
             in_call,
             clocked_in: self.is_clocked_in(),
-            // The after-hours answer decides whether input resumes tracking.
-            idle_out: self.idle_out && !after_hours_prompt,
+            // The answer decides whether input resumes tracking.
+            idle_out: self.idle_out && !start_prompt,
             idle_since_secs_ago: self
                 .idle_since
                 .map(|since| (Utc::now() - since).num_seconds()),
@@ -617,7 +711,7 @@ impl DesktopState {
             effects.extend(self.clear_idle_warning());
         }
         match decision {
-            IdleDecision::Nothing if after_hours_prompt => {
+            IdleDecision::Nothing if start_prompt => {
                 let present = in_call && idle_secs < engine::MEDIA_PRESENCE_MAX_SECS;
                 if policy.timeout_secs > 0 && idle_secs >= policy.timeout_secs && !present {
                     if self.pending_gaps.is_some() {
@@ -626,7 +720,7 @@ impl DesktopState {
                         });
                     } else {
                         // Nobody is there to answer. Ask again when they are.
-                        effects.extend(self.clear_after_hours_prompt());
+                        effects.extend(self.clear_start_prompt());
                         self.idle_out = true;
                         self.idle_since = None;
                     }
@@ -675,6 +769,9 @@ impl DesktopState {
         };
         self.idle_out = true;
         self.idle_since = closed.then_some(last_input);
+        if self.is_manual() {
+            self.manual = ManualClock::Away(last_input);
+        }
         let mut effects = Vec::new();
         if self.pending_gaps.is_none() {
             effects.extend(self.clear_prompt());
@@ -689,6 +786,9 @@ impl DesktopState {
     /// resumes at once and `reclaim` only asks about the gap. After hours nothing
     /// is tracked until the user answers.
     fn resume(&mut self, reason: &'static str, reclaim: bool) -> Vec<Effect> {
+        if self.is_manual() {
+            return self.manual_return(reason);
+        }
         let now = Utc::now();
         let gap = self
             .idle_since
@@ -711,7 +811,7 @@ impl DesktopState {
 
     pub fn toggle_pause(&mut self) -> Vec<Effect> {
         let cleared = if self.pending_gaps.is_some() {
-            self.clear_after_hours_prompt()
+            self.clear_start_prompt()
         } else {
             self.clear_prompt()
         };
@@ -719,7 +819,14 @@ impl DesktopState {
         effects.extend(self.clear_idle_warning());
         self.idle_out = false;
         self.idle_since = None;
-        if self.is_clocked_in() {
+        if self.is_manual() {
+            if self.is_clocked_in() {
+                self.clock_out_at("manual", Utc::now());
+                self.manual = ManualClock::Off;
+            } else {
+                self.clock_in("manual");
+            }
+        } else if self.is_clocked_in() {
             self.paused = true;
             self.clock_out_at("manual", Utc::now());
             crate::logln!("paused");
@@ -740,9 +847,32 @@ impl DesktopState {
     /// Read the saved settings again. The caller applies the returned effects.
     #[must_use]
     pub fn reload(&mut self) -> Vec<Effect> {
-        self.config = Config::load();
-        crate::live::configure(&self.config);
-        Vec::new()
+        let config = Config::load();
+        crate::live::configure(&config);
+        self.apply_config(config)
+    }
+
+    fn apply_config(&mut self, config: Config) -> Vec<Effect> {
+        let changed = self.config.clock_in != config.clock_in;
+        self.config = config;
+        if !changed {
+            return Vec::new();
+        }
+        self.paused = false;
+        self.idle_out = false;
+        self.idle_since = None;
+        self.waiting_for_open = false;
+        self.clear_after_hours_answer();
+        let mut effects = Vec::from_iter(self.clear_start_prompt());
+        self.manual = ManualClock::Off;
+        if self.is_clocked_in() {
+            if self.is_manual() {
+                self.manual = ManualClock::Working;
+            }
+        } else if !self.is_manual() {
+            effects.extend(self.open_event("resume"));
+        }
+        effects
     }
 
     /// Store the account a browser sign-in connected, keeping other settings.
@@ -789,7 +919,12 @@ impl DesktopState {
         self.idle_out = false;
         self.idle_since = None;
         match crate::db::clock_in(&self.conn, reason, at) {
-            Ok(true) => crate::logln!("clock in ({reason})"),
+            Ok(true) => {
+                if self.is_manual() {
+                    self.manual = ManualClock::Working;
+                }
+                crate::logln!("clock in ({reason})");
+            }
             Ok(false) => {}
             Err(e) => crate::logln!("clock_in error: {e}"),
         }
@@ -906,6 +1041,329 @@ mod tests {
         assert_eq!(state.check_idle_with(1200, false), vec![Effect::Sync]);
         assert!(!state.is_clocked_in());
         state.check_idle_with(1, false)
+    }
+
+    fn manual_state() -> DesktopState {
+        state_with(Config {
+            clock_in: ClockIn::Manual,
+            work_start: String::new(),
+            idle_timeout_secs: 900,
+            ..Config::default()
+        })
+    }
+
+    fn switch(state: &mut DesktopState, clock_in: ClockIn) -> Vec<Effect> {
+        state.apply_config(Config {
+            clock_in,
+            ..state.config.clone()
+        })
+    }
+
+    #[test]
+    fn manual_startup_recovers_a_crash_but_never_opens_a_session() {
+        let mut state = manual_state();
+        crate::db::clock_in(&state.conn, "manual", minutes_ago(50)).unwrap();
+        crate::db::heartbeat(&state.conn, minutes_ago(10)).unwrap();
+        assert_eq!(state.startup(true), [Effect::Sync]);
+        assert_eq!(closed(&state), [("manual".into(), 40)]);
+        assert_eq!(
+            crate::db::unsynced(&state.conn).unwrap()[0].end_reason,
+            "crash"
+        );
+        for reason in ["resume", "unlock"] {
+            assert_eq!(state.wake(reason), [Effect::Sync]);
+        }
+        assert!(state.check_idle_with(0, false).is_empty());
+        assert!(state.check_idle_with(960, true).is_empty());
+        assert!(state.prompt().is_none());
+        assert_eq!(state.status_line(), "Clocked out");
+        assert_eq!(state.manual, ManualClock::Off);
+    }
+
+    #[test]
+    fn manual_toggle_never_pauses_and_explicit_start_replaces_the_question() {
+        let mut state = manual_state();
+        state.toggle_pause();
+        assert!(state.status_line().starts_with("Clocked in since "));
+        assert_eq!(state.manual, ManualClock::Working);
+        assert!(!state.is_paused());
+        state
+            .conn
+            .execute(
+                "UPDATE sessions SET start_utc = ?1",
+                [minutes_ago(20).to_rfc3339()],
+            )
+            .unwrap();
+        state.toggle_pause();
+        assert!(!state.is_paused());
+        assert_eq!(state.manual, ManualClock::Off);
+        assert_eq!(closed(&state), [("manual".into(), 20)]);
+        assert_eq!(
+            crate::db::unsynced(&state.conn).unwrap()[0].end_reason,
+            "manual"
+        );
+        assert!(state.open_event("unlock").is_empty());
+        assert!(!state.is_clocked_in());
+        state.keep_questions_until_answered();
+        return_from_idle(&mut state);
+        let old = prompt_id(&state);
+        assert_eq!(state.toggle_pause(), [Effect::PromptChanged, Effect::Sync]);
+        assert!(state.prompt().is_none());
+        assert!(state.answer_prompt(old, PromptAnswer::CountAway).is_empty());
+        assert_eq!(open_minutes(&state), 0);
+        assert_eq!(state.after_hours_answer, None);
+    }
+
+    #[test]
+    fn manual_idle_return_preserves_since_even_when_answered_late() {
+        for persistent in [false, true] {
+            let mut state = manual_state();
+            if persistent {
+                state.keep_questions_until_answered();
+            }
+            state.clock_in_at("manual", minutes_ago(60));
+            assert!(matches!(
+                state.check_idle_with(800, false)[..],
+                [Effect::IdleWarning { .. }]
+            ));
+            assert_eq!(
+                state.check_idle_with(960, false),
+                [Effect::ClearIdleWarning, Effect::Sync]
+            );
+            assert_eq!(closed(&state), [("manual".into(), 44)]);
+            assert_eq!(state.check_idle_with(1, false), [Effect::PromptChanged]);
+            let prompt = *state.prompt().unwrap();
+            let text = prompt.text();
+            assert_eq!(text.title, "Are you still working?");
+            assert_eq!(text.options[0].0, PromptAnswer::SinceAsked);
+            assert!(text.options[0].1.starts_with("Yes, since "));
+            assert_eq!(
+                text.options[1],
+                (PromptAnswer::CountAway, "Yes, count the 16 min".into())
+            );
+            assert_eq!(
+                text.options[2],
+                (PromptAnswer::NotWorking, "Not working".into())
+            );
+            assert!(!prompt.accepts(PromptAnswer::FromNow));
+            let PromptKind::StillWorking { gap } = &mut state.prompt.as_mut().unwrap().kind else {
+                panic!()
+            };
+            gap.end = minutes_ago(8);
+            state.check_idle_with(2, false);
+            state.maybe_enter_working_hours();
+            assert!(!state.is_clocked_in());
+            assert_eq!(prompt_id(&state), prompt.id);
+            answer(&mut state, PromptAnswer::SinceAsked);
+            assert_eq!(open_minutes(&state), 8);
+            assert!(state.shutdown("quit"));
+            assert_eq!(closed(&state)[1], ("active".into(), 8));
+        }
+    }
+
+    #[test]
+    fn manual_short_lock_resumes_and_long_sleep_expires() {
+        let mut state = manual_state();
+        state.clock_in_at("manual", minutes_ago(20));
+        state.close_event_at("lock", minutes_ago(2));
+        assert_eq!(state.open_event("unlock"), [Effect::Sync]);
+        assert_eq!(open_minutes(&state), 0);
+        assert!(state.prompt().is_none());
+        assert_eq!(closed(&state), [("manual".into(), 18)]);
+        let mut state = manual_state();
+        state.clock_in_at("manual", minutes_ago(360));
+        state.close_event_at("suspend", minutes_ago(300));
+        assert!(state.open_event("resume").is_empty());
+        assert_eq!(state.manual, ManualClock::Off);
+        assert!(state.open_event("unlock").is_empty());
+        assert!(!state.is_clocked_in());
+        assert!(state.prompt().is_none());
+    }
+
+    #[test]
+    fn manual_three_hour_lock_asks_once_and_dismissal_ends_the_day() {
+        let mut state = manual_state();
+        state.clock_in_at("manual", minutes_ago(240));
+        state.close_event_at("lock", minutes_ago(180));
+        state.close_event_at("suspend", minutes_ago(10));
+        assert_eq!(state.open_event("resume"), [Effect::PromptChanged]);
+        let prompt = *state.prompt().unwrap();
+        assert_eq!(prompt.text().options[1].1, "Yes, count the 180 min");
+        assert!(state.open_event("unlock").is_empty());
+        assert_eq!(prompt_id(&state), prompt.id);
+        assert_eq!(prompt.dismissed_answer(), PromptAnswer::NotWorking);
+        answer(&mut state, prompt.dismissed_answer());
+        assert_eq!(state.manual, ManualClock::Off);
+        state.check_idle_with(0, false);
+        state.open_event("unlock");
+        assert!(!state.is_clocked_in());
+        assert!(state.prompt().is_none());
+    }
+
+    #[test]
+    fn manual_suspend_then_return_records_the_resume_reason() {
+        let mut state = manual_state();
+        state.clock_in_at("manual", minutes_ago(60));
+        state.close_event_at("suspend", minutes_ago(30));
+        assert_eq!(
+            crate::db::unsynced(&state.conn).unwrap()[0].end_reason,
+            "suspend"
+        );
+        state.open_event("resume");
+        let PromptKind::StillWorking { gap } = &mut state.prompt.as_mut().unwrap().kind else {
+            panic!()
+        };
+        gap.end = minutes_ago(5);
+        answer(&mut state, PromptAnswer::SinceAsked);
+        switch(&mut state, ClockIn::Automatic);
+        assert_eq!(state.manual, ManualClock::Off);
+        assert_eq!(open_minutes(&state), 5);
+        state.shutdown("quit");
+        assert_eq!(closed(&state)[1], ("resume".into(), 5));
+    }
+
+    #[test]
+    fn manual_idle_then_lock_counts_from_last_input() {
+        let mut state = manual_state();
+        state.clock_in_at("manual", minutes_ago(60));
+        state.check_idle_with(45 * 60, false);
+        state.close_event_at("lock", minutes_ago(1));
+        assert!(state.check_idle_with(0, false).is_empty());
+        state.open_event("unlock");
+        answer(&mut state, PromptAnswer::CountAway);
+        assert_eq!(open_minutes(&state), 45);
+        assert!(state.shutdown("shutdown"));
+        assert_eq!(closed(&state)[1], ("reclaimed".into(), 45));
+        assert_eq!(
+            crate::db::unsynced(&state.conn).unwrap()[1].end_reason,
+            "shutdown"
+        );
+    }
+
+    #[test]
+    fn manual_ignores_team_hours_but_obeys_team_idle_and_call_detection() {
+        let mut state = state_outside_working_hours();
+        state.config.bearer_token = "clk_test_device".into();
+        state.config.idle_timeout_secs = 0;
+        switch(&mut state, ClockIn::Manual);
+        assert!(state.open_event("start").is_empty());
+        crate::working_hours::assign_for_test(
+            &state.conn,
+            &state.config,
+            Some(crate::working_hours::WorkingHours::Disabled),
+        );
+        crate::inactivity::assign_for_test(
+            &state.conn,
+            &state.config,
+            Some(InactivityPolicy {
+                timeout_secs: 600,
+                warning_secs: 120,
+            }),
+        );
+        assert!(state.maybe_enter_working_hours().is_empty());
+        assert!(state.open_event("unlock").is_empty());
+        assert!(!state.is_clocked_in());
+        state.clock_in_at("manual", minutes_ago(50));
+        assert!(state.check_idle_with(601, true).is_empty());
+        assert_eq!(state.check_idle_with(610, false), [Effect::Sync]);
+        assert_eq!(state.check_idle_with(611, true), [Effect::PromptChanged]);
+        assert!(!state.is_clocked_in());
+        assert_eq!(state.prompt_reason, "call");
+        answer(&mut state, PromptAnswer::SinceAsked);
+        assert!(state.is_clocked_in());
+    }
+
+    #[test]
+    fn manual_unanswered_return_is_bounded_on_edge_and_reasked_in_dialogs() {
+        for lock in [false, true] {
+            for persistent in [false, true] {
+                let mut state = manual_state();
+                if persistent {
+                    state.keep_questions_until_answered();
+                }
+                return_from_idle(&mut state);
+                let id = prompt_id(&state);
+                let PromptKind::StillWorking { gap } = &mut state.prompt.as_mut().unwrap().kind
+                else {
+                    panic!()
+                };
+                gap.end = minutes_ago(18);
+                if lock {
+                    state.close_event_at("lock", minutes_ago(16));
+                } else {
+                    state.check_idle_with(960, false);
+                }
+                assert_eq!(state.prompt().is_some(), persistent);
+                if lock {
+                    state.open_event("unlock");
+                } else {
+                    state.check_idle_with(0, false);
+                }
+                assert_eq!(prompt_id(&state) == id, persistent);
+                assert!(!state.is_clocked_in());
+                answer(&mut state, PromptAnswer::SinceAsked);
+                if persistent {
+                    assert_eq!(closed(&state)[1], ("active".into(), 2));
+                }
+                assert_eq!(open_minutes(&state), 0);
+            }
+        }
+    }
+
+    #[test]
+    fn switching_to_manual_discards_the_automatic_idle_latch() {
+        let mut state = state_in_working_hours();
+        track_for(&state, 60);
+        state.check_idle_with(1200, false);
+        assert!(state.idle_out);
+        switch(&mut state, ClockIn::Manual);
+        assert!(!state.idle_out);
+        assert!(state.idle_since.is_none());
+        assert!(state.check_idle_with(0, false).is_empty());
+        assert!(!state.is_clocked_in());
+        assert!(state.prompt().is_none());
+    }
+
+    #[test]
+    fn switching_to_manual_keeps_running_time_and_past_gaps() {
+        let mut state = state_in_working_hours();
+        state.keep_questions_until_answered();
+        return_from_idle(&mut state);
+        let id = prompt_id(&state);
+        assert!(switch(&mut state, ClockIn::Manual).is_empty());
+        assert_eq!(state.manual, ManualClock::Working);
+        assert!(state.is_clocked_in());
+        state.toggle_pause();
+        assert_eq!(prompt_id(&state), id);
+        answer(&mut state, PromptAnswer::Count);
+        assert!(!state.is_clocked_in());
+        assert!(closed(&state).contains(&("reclaimed".into(), 20)));
+    }
+
+    #[test]
+    fn switching_modes_clears_start_questions_and_reapplies_open_rules() {
+        let mut state = state_outside_working_hours();
+        state.open_event("start");
+        assert_eq!(switch(&mut state, ClockIn::Manual), [Effect::PromptChanged]);
+        assert!(!state.is_clocked_in());
+        assert!(state.prompt().is_none());
+        return_from_idle(&mut state);
+        let id = prompt_id(&state);
+        assert!(switch(&mut state, ClockIn::Manual).is_empty());
+        assert_eq!(prompt_id(&state), id);
+        switch(&mut state, ClockIn::Automatic);
+        assert_ne!(prompt_id(&state), id);
+        assert!(state.after_hours_prompt_open());
+        assert_eq!(state.manual, ManualClock::Off);
+        state.toggle_pause();
+        state.toggle_pause();
+        assert!(state.is_paused());
+        switch(&mut state, ClockIn::Manual);
+        assert!(!state.is_paused());
+        assert_eq!(state.after_hours_answer, None);
+        state.config.work_start.clear();
+        assert_eq!(switch(&mut state, ClockIn::Automatic), [Effect::Sync]);
+        assert!(state.is_clocked_in());
     }
 
     #[test]
