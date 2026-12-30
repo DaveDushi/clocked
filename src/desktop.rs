@@ -561,7 +561,14 @@ impl DesktopState {
     }
 
     pub fn close_event(&mut self, reason: &'static str) -> Vec<Effect> {
-        self.close_event_at(reason, Utc::now())
+        let now = Utc::now();
+        // The key or click that locks the computer is newer than the last tick's reading.
+        #[cfg(not(test))]
+        if self.is_manual() {
+            let idle = crate::idle::idle_duration().as_secs() as i64;
+            self.last_input = Some(now - chrono::Duration::seconds(idle));
+        }
+        self.close_event_at(reason, now)
     }
 
     /// All native sleep notifications use the same close-and-upload sequence.

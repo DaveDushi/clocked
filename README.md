@@ -98,14 +98,16 @@ when the clock starts.
     clocked asks a new one when you return, however short the absence. After more
     than 4 hours you are clocked out instead. Windows and macOS also ask "Were you
     working ...?" about the earlier time.
-  - If you don't touch the computer, the question closes when it locks, sleeps or
-    goes idle, and clocked asks again about the whole time away when you return.
+  - If you don't touch the computer, the question closes when the computer locks or
+    sleeps, or when the idle timeout runs out. When you return, clocked asks again
+    about the whole time away, or clocks you out if that is more than 4 hours.
   - Before you clock in and after you clock out, clocked never asks "Are you still
     working?". On Windows and macOS, "Were you working ...?" questions about earlier
     time stay until you answer them.
   - Work hours are ignored, including hours a manager assigned. A team's inactivity
     limit still applies.
-  - Restarting the app or the computer leaves you clocked out.
+  - Restarting the app or the computer leaves you clocked out and drops unanswered
+    questions.
   - Switching to Manual while the clock is running leaves it running.
 - On Windows and macOS, questions and warnings slide in at the right edge of the screen
   without taking keyboard focus. They don't appear in screen shares and wait while
