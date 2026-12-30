@@ -575,7 +575,7 @@ define_class!(
                     let (label, fill, ink) = Snapshot::primary(state, dark, over || pressed, pressed);
                     scene.fill(r, 8., fill);
                     let x = (r.mid().x - (18. + text(label, -13., ink).size().width) / 2.).round();
-                    if state == TrayState::Tracking {
+                    if matches!(state, TrayState::Tracking | TrayState::ClockedIn) {
                         for offset in [1., 6.] {
                             scene.fill(rect(x + offset, 12., 3., 12.), 0., ink);
                         }

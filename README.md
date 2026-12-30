@@ -42,6 +42,9 @@ local database.
 
 ## Clock rules
 
+These rules describe **Automatic**, the default. **Manual mode**, below, changes
+when the clock starts.
+
 - **Clock in:** system resume, session unlock, app start, activity after idle.
 - **Clock out:** system suspend, session lock, shutdown, quit, idle timeout.
 - **Idle:** after 15 min with no keyboard/mouse input the clock stops
@@ -52,12 +55,12 @@ local database.
   leaves that time out. On Windows and macOS the question stays until you answer
   it or quit clocked, and several are asked one at a time. Tune with `idle_timeout_secs` in `config.toml` (seconds;
   `0` disables).
-- **Manual pause:** the tray **Pause tracking** / **Resume tracking** toggle
+- **Manual pause (Automatic only):** the tray **Pause tracking** / **Resume tracking** toggle
   stops the clock (`reason = manual`). The pause holds while you keep working,
   but the next time you open the machine (wake / unlock / app start) it clears
   automatically and tracking resumes — so you never have to remember to unpause
   after closing the laptop. Toggle **Resume tracking** to resume immediately.
-- **After-hours prompt:** if you wake/unlock/launch the computer outside your
+- **After-hours prompt (Automatic only):** if you wake/unlock/launch the computer outside your
   configured working hours, clocked asks whether you're working. Nothing is
   tracked until you answer. **Yes** counts from when it asked, **From now** starts
   at your answer, and **Not working** keeps you clocked out for that evening. On
@@ -67,6 +70,45 @@ local database.
   in those cases. Resuming tracking yourself closes it everywhere. Set `work_start` / `work_end` / `work_days`
   in `config.toml` (blank times disable it; overnight windows like
   `22:00`–`06:00` are supported).
+- **Manual mode:** for people without set hours. Turn it on with **Settings → Hours →
+  Clock in → Manual**, or `clock_in = "manual"` in `config.toml`, where any other
+  value means automatic. Restart clocked after editing the file. On Linux the choice
+  is in **Settings…**, above the work hours. It applies to that computer only.
+  - Nothing is tracked until you click **Clock in** on the tray card or menu.
+    **Clock out** stops it. They replace Pause and Resume.
+  - Locking, sleep and the idle timeout also stop the clock. With the idle timeout
+    off, a computer left awake and unlocked keeps counting until you clock out.
+  - A computer that wakes by itself doesn't count as you coming back. You are back
+    when you unlock it, or use the keyboard or mouse after it wakes. On Linux this
+    needs a desktop with the idle-notify protocol.
+  - When you come back after locking, sleep or the idle timeout stopped a running
+    clock, what happens depends on how long you were away:
+    - Under 3 minutes, the clock resumes and leaves the time away out.
+    - From 3 minutes to 4 hours, clocked asks "Are you still working?" and tracks
+      nothing until you answer. **Yes, since 1:02 PM** counts from when you got back.
+      **Yes, count the 45 min** also counts the time away. **Not working** clocks you
+      out. So does closing the dialog on Linux, or on Windows with a screen reader.
+    - After more than 4 hours you are clocked out. Click **Clock in** to start again.
+  - Clicking **Clock in** while that question is open starts the clock from now and
+    closes the question. On Windows and macOS, clocked then asks about the time you
+    were away and the time since you got back, for example "Were you working 12:00
+    to 12:30 PM?", each with **Count it** or **Leave it out**. A stretch under a
+    minute is skipped. Linux leaves that time out.
+  - If you use the computer and leave again without answering, the question closes and
+    clocked asks a new one when you return, however short the absence. After more
+    than 4 hours you are clocked out instead. Windows and macOS also ask "Were you
+    working ...?" about the earlier time.
+  - If you don't touch the computer, the question closes when the computer locks or
+    sleeps, or when the idle timeout runs out. When you return, clocked asks again
+    about the whole time away, or clocks you out if that is more than 4 hours.
+  - Before you clock in and after you clock out, clocked never asks "Are you still
+    working?". On Windows and macOS, "Were you working ...?" questions about earlier
+    time stay until you answer them.
+  - Work hours are ignored, including hours a manager assigned. A team's inactivity
+    limit still applies.
+  - Restarting the app or the computer leaves you clocked out and drops unanswered
+    questions.
+  - Switching to Manual while the clock is running leaves it running.
 - On Windows and macOS, questions and warnings slide in at the right edge of the screen
   without taking keyboard focus. They don't appear in screen shares and wait while
   an app is full screen. To put a question off, click the dash in its corner, or
@@ -108,7 +150,8 @@ provide the idle-notify protocol and update logind's `LockedHint`.
 
 Choose **Settings…** from the tray menu to edit sync, idle, goal, working-hours,
 privacy, and startup options in a native GTK panel. Saving applies the changes
-to the running tracker immediately.
+to the running tracker immediately. Under **Clock in**, choose **Automatic** or
+**Manual**. Manual greys out the work hours and days and keeps their values.
 
 On Arch/Omarchy, install build dependencies if needed and install for the
 current user:
@@ -146,10 +189,14 @@ Run `clocked.exe`. It creates `%APPDATA%\clocked\data\` containing:
 - `config.toml` — sync settings (written as a blank template on first run)
 - `clocked.log` — diagnostics
 
-Right-click the tray icon for a short status (tracking / today), **Pause**, **Open timesheet**,
+Right-click the tray icon for a short status (tracking / today), **Pause** (**Clock in** or **Clock out** in Manual mode), **Open timesheet**,
 **Settings**, **Sign in** until the computer is connected, optional **Sync now**, **Check for updates**, and **Quit**. When a
 newer release exists the update line becomes a download link; otherwise it
-re-checks GitHub. The **Settings** window edits `config.toml` (sync, idle, goal,
+re-checks GitHub.
+
+In **Settings**, **Hours → Clock in** switches between **Automatic** and **Manual**.
+Manual hides the work hours and days, and they come back unchanged when you switch
+to Automatic. The window edits `config.toml` (sync, idle, goal, clock-in mode,
 working hours) plus:
 
 - **Start at login** — enabled by default by the installer; a per-user
@@ -160,7 +207,8 @@ working hours) plus:
   single-instance guard, unlocking after a quit brings it back.
 
 On macOS, click the menu bar icon for the same card as on Windows, and right-click
-it for the menu. **Settings** has the same tabs, without **Keep running**.
+it for the menu. **Settings** has the same tabs, including **Clock in** under
+**Hours**, but no **Keep running**.
 
 If you belong to a team, the card shows who your hours go to in place of the app
 name. Click it to switch between your teams and **Personal**.
@@ -204,7 +252,12 @@ bearer_token = "<the clk_… token from your account's dashboard>"
 idle_timeout_secs = 900   # auto clock-out after 15 min idle; 0 disables
 target_hours      = 8     # daily goal shown in the tray; 0 hides it
 
-# Working hours — outside these, opening the computer prompts "Are you working?".
+# "automatic" clocks in when you open the computer. "manual" waits until you
+# click Clock in; locking, sleep and inactivity still stop the clock.
+clock_in = "automatic"
+
+# Working hours, ignored when clock_in is "manual". Opening the computer outside
+# these prompts "Are you working?".
 # Blank work_start/work_end (or empty work_days) disables the prompt.
 work_start = "09:00"
 work_end   = "17:00"
@@ -422,6 +475,7 @@ also be set per person.
 Hours use each computer's local timezone. Selected days name the day a shift
 starts: Friday 22:00 to 06:00 includes Saturday morning. These settings control
 the after-hours prompt; tracking does not stop automatically at shift end.
+A computer in Manual mode ignores them, and managers can't set that mode.
 
 Updated desktop apps fetch assignments on their first sync and refresh them every
 15 minutes and when the server reports a change. Use **Sync now** to fetch a

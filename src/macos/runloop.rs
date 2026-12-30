@@ -157,8 +157,10 @@ fn tick_sync() {
 fn tick_update() {
     with_state(|app| app.check_for_updates());
 }
-fn menu_toggle_pause() {
-    with_state(|app| app.toggle_pause_cmd());
+fn menu_toggle_pause(tag: isize) {
+    with_state(|app| {
+        app.toggle_shown_cmd((tag != 0).then_some(tag == 1));
+    });
 }
 fn menu_sync_now() {
     with_state(|app| app.sync_now());
@@ -234,8 +236,8 @@ mod imp {
                 super::tick_update();
             }
             #[unsafe(method(menuPause:))]
-            fn menu_pause(&self, _s: Option<&AnyObject>) {
-                super::menu_toggle_pause();
+            fn menu_pause(&self, item: &NSMenuItem) {
+                super::menu_toggle_pause(item.tag());
             }
             #[unsafe(method(menuSyncNow:))]
             fn menu_sync_now(&self, _s: Option<&AnyObject>) {
@@ -540,14 +542,13 @@ mod imp {
         if !signed_in {
             add("Sign in…", sel!(menuSignIn:));
         }
-        add(
-            if app.core.is_clocked_in() {
-                "Pause"
-            } else {
-                "Resume"
-            },
-            sel!(menuPause:),
-        );
+        let (label, tag) = match (app.core.is_manual(), app.core.is_clocked_in()) {
+            (true, true) => ("Clock out", 1),
+            (true, false) => ("Clock in", -1),
+            (false, true) => ("Pause", 0),
+            (false, false) => ("Resume", 0),
+        };
+        add(label, sel!(menuPause:)).setTag(tag);
         if !app.core.config.effective_worker_url().trim().is_empty() {
             add("Open timesheet", sel!(menuTimesheet:));
         }

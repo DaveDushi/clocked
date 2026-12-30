@@ -66,9 +66,9 @@ impl TrayIcons {
 
     pub fn for_state(&self, state: TrayState) -> HICON {
         match state {
-            TrayState::Tracking => self.tracking,
+            TrayState::Tracking | TrayState::ClockedIn => self.tracking,
             TrayState::Paused => self.paused,
-            TrayState::Idle => self.idle,
+            TrayState::Idle | TrayState::ClockedOut => self.idle,
         }
     }
 }

@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     account, clock,
-    config::Config,
+    config::{ClockIn, Config},
     edge::{RingStyle, ShowName},
     palette::{AMBER, INK},
     projects,
@@ -62,12 +62,31 @@ fn time_value(input: &str) -> Result<String, &'static str> {
     Ok(format_hhmm(minutes))
 }
 
+/// Put the clock-in choice in `cfg`, and the personal hours where they apply.
+fn set_hours(
+    cfg: &mut Config,
+    switches: Switches,
+    managed: bool,
+    times: &[String; 2],
+) -> Result<(), &'static str> {
+    cfg.clock_in = switches.clock_in;
+    // Hidden in Manual, so kept as they were for a switch back.
+    if managed || switches.clock_in == ClockIn::Manual {
+        return Ok(());
+    }
+    cfg.work_start = time_value(&times[0])?;
+    cfg.work_end = time_value(&times[1])?;
+    cfg.work_days = switches.work_days();
+    Ok(())
+}
+
 impl Form {
     fn new(app: &AppState, mtm: MainThreadMarker) -> Self {
         let c = &app.core.config;
         let prefs = app.board.rail.prefs;
         let projects = projects::view(&app.core.conn).is_ok_and(|v| v.enabled);
         let switches = Switches {
+            clock_in: c.clock_in,
             autostart: app.start_at_login_enabled(),
             projects,
             rail: !prefs.hidden,
@@ -196,24 +215,16 @@ impl Form {
         let schedule = self.schedule.get();
         cfg.idle_timeout_secs = schedule.idle_secs;
         cfg.target_hours = schedule.goal_hours;
-        if !self.managed.get() {
-            let [start, end] = self
-                .times
-                .each_ref()
-                .map(|f| time_value(&f.stringValue().to_string()));
-            if start.is_err() || end.is_err() {
-                self.tab.set(Tab::Hours);
-            }
-            cfg.work_start = start?;
-            cfg.work_end = end?;
-            cfg.work_days = switches.work_days();
-        }
+        let times = self.times.each_ref().map(|f| f.stringValue().to_string());
+        set_hours(&mut cfg, switches, self.managed.get(), &times)
+            .inspect_err(|_| self.tab.set(Tab::Hours))?;
         let failed = "Couldn’t save settings.";
         cfg.save().map_err(|e| {
             crate::logln!("settings save: {e}");
             failed
         })?;
-        app.core.reload();
+        let effects = app.core.reload();
+        app.apply_effects(effects);
         let prefs = app.board.rail.prefs;
         if switches.rail == prefs.hidden {
             app.setting(2).map_err(|_| failed)?;
@@ -486,5 +497,44 @@ mod tests {
         for s in ["24:01", "13:00 pm", "00:00 am", "noon", "12:60"] {
             assert!(time_value(s).is_err())
         }
+    }
+
+    #[test]
+    fn manual_saves_the_choice_and_keeps_the_loaded_hours() {
+        let loaded = Config {
+            work_start: "8:30".into(),
+            work_end: "16:45".into(),
+            work_days: vec!["tue".into()],
+            ..Default::default()
+        };
+        let mut switches = Switches {
+            days: selected_days(&loaded),
+            ..Default::default()
+        };
+        switches.toggle(Hit::Day(0));
+        let save = |mode, managed, times: [&str; 2]| {
+            let mut switches = switches;
+            switches.toggle(Hit::ClockIn(mode));
+            let mut cfg = loaded.clone();
+            set_hours(&mut cfg, switches, managed, &times.map(String::from)).map(|()| cfg)
+        };
+        let manual = Config {
+            clock_in: ClockIn::Manual,
+            ..loaded.clone()
+        };
+        // A time left half typed must not block a Save that ignores it.
+        for (managed, times) in [(false, ["9", "Off"]), (true, ["10:00", "18:00"])] {
+            assert_eq!(save(ClockIn::Manual, managed, times), Ok(manual.clone()));
+        }
+        assert!(save(ClockIn::Automatic, false, ["9", "Off"]).is_err());
+        let edited = save(ClockIn::Automatic, false, ["9:00 am", "Off"]).unwrap();
+        assert_eq!(edited.clock_in, ClockIn::Automatic);
+        assert_eq!(
+            (edited.work_start, edited.work_end),
+            ("09:00".into(), String::new())
+        );
+        assert_eq!(edited.work_days, ["Mon", "Tue"]);
+        let managed = save(ClockIn::Automatic, true, ["9", "Off"]);
+        assert_eq!(managed, Ok(loaded.clone()));
     }
 }

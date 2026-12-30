@@ -6,6 +6,8 @@ use crate::desktop::{format_duration, DesktopState};
 /// Visual state reflected in the system-tray icon and flyout header.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayState {
+    ClockedIn,
+    ClockedOut,
     Tracking,
     Paused,
     Idle,
@@ -13,7 +15,13 @@ pub enum TrayState {
 
 impl TrayState {
     pub fn of(core: &DesktopState) -> Self {
-        if core.is_paused() {
+        if core.is_manual() {
+            if core.is_clocked_in() {
+                Self::ClockedIn
+            } else {
+                Self::ClockedOut
+            }
+        } else if core.is_paused() {
             Self::Paused
         } else if core.is_clocked_in() {
             Self::Tracking
@@ -25,6 +33,8 @@ impl TrayState {
     /// The text shown when the pointer rests on the icon.
     pub fn tip(self, today_secs: i64) -> String {
         let state = match self {
+            Self::ClockedIn => "Clocked in",
+            Self::ClockedOut => "Clocked out",
             Self::Tracking => "tracking",
             Self::Paused => "paused",
             Self::Idle => "idle",
@@ -43,13 +53,13 @@ pub fn render_icon_bgra(size: usize, state: Option<TrayState>) -> Vec<u8> {
     }
 
     let (face, rim, hand_min, hand_hr) = match state {
-        None | Some(TrayState::Tracking) => (
+        None | Some(TrayState::Tracking | TrayState::ClockedIn) => (
             [10.0f32, 11.0, 16.0],
             [245.0, 166.0, 60.0],
             [241.0, 180.0, 107.0],
             [245.0, 166.0, 60.0],
         ),
-        Some(TrayState::Paused | TrayState::Idle) => (
+        Some(TrayState::Paused | TrayState::Idle | TrayState::ClockedOut) => (
             [31.0, 34.0, 42.0],
             [148.0, 153.0, 168.0],
             [164.0, 170.0, 184.0],

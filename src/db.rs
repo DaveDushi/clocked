@@ -393,7 +393,6 @@ fn local_today_spans(
     now: DateTime<Utc>,
     day_start: DateTime<Utc>,
 ) -> rusqlite::Result<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
-
     let mut stmt = conn.prepare(
         "SELECT start_utc, end_utc FROM sessions
           WHERE held_for IS NULL AND (end_utc IS NULL OR end_utc >= ?1)",
@@ -517,8 +516,11 @@ mod tests {
 
         // Yesterday evening into today, an overlap with this computer, and a
         // session the other device has reported past this computer's clock.
-        set_today_everywhere(&c, &[(ms(-60), ms(30)), (ms(570), ms(630)), (ms(710), ms(900))])
-            .unwrap();
+        set_today_everywhere(
+            &c,
+            &[(ms(-60), ms(30)), (ms(570), ms(630)), (ms(710), ms(900))],
+        )
+        .unwrap();
         assert_eq!(
             today_spans(&c, at(720)).unwrap(),
             [(at(0), at(30)), (at(540), at(630)), (at(700), at(720))]

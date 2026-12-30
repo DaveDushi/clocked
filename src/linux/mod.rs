@@ -265,7 +265,7 @@ impl AppState {
                 crate::logln!("projects error: {e}");
             }
         }
-        self.core.reload();
+        let effects = self.core.reload();
         if let Some(e) = autostart_error {
             notify(&format!(
                 "Settings saved, but start at login could not be updated: {e}"
@@ -274,7 +274,7 @@ impl AppState {
             notify("Settings saved.");
         }
         self.do_sync();
-        self.refresh_ui();
+        apply_effects(self, effects);
     }
 
     fn toggle_autostart(&mut self) {
@@ -334,7 +334,13 @@ impl AppState {
         }
         let status = self.status_line();
         let today = self.today_line();
-        let pause = if self.is_clocked_in() {
+        let pause = if self.is_manual() {
+            if self.is_clocked_in() {
+                "Clock out"
+            } else {
+                "Clock in"
+            }
+        } else if self.is_clocked_in() {
             "Pause tracking"
         } else {
             "Resume tracking"

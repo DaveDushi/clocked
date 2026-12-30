@@ -122,6 +122,7 @@ impl Button {
 struct Background {
     p: Palette,
     tab: Tab,
+    clock_in: ClockIn,
     connected: bool,
     logo: Retained<NSImage>,
 }
@@ -155,26 +156,29 @@ define_class!(
             for y in [87., 284.] {
                 fill(rect(0., y, 420., 1.), 0., p.border);
             }
-            for y in [138., 184., 230.] {
-                if y < 230. || bg.tab == Tab::Projects {
-                    fill(rect(20., y, 380., 1.), 0., p.border);
-                }
+            for y in separators(bg.tab, bg.clock_in) {
+                fill(rect(20., *y, 380., 1.), 0., p.border);
             }
             let field = |x, y, w| {
                 let r = rect(x, y, w, 32.);
                 fill(r, 7., p.input_border);
                 fill(inset(r), 6., p.input);
             };
+            let stepper = |y| {
+                field(250., y, 150.);
+                for x in [332., 366.] {
+                    fill(rect(x, y + 7., 1., 18.), 0., p.input_border);
+                }
+            };
             match bg.tab {
-                Tab::General | Tab::Hours => {
-                    let y = if bg.tab == Tab::Hours { 99. } else { 145. };
-                    field(250., y, 150.);
-                    for x in [332., 366.] {
-                        fill(rect(x, y + 7., 1., 18.), 0., p.input_border);
-                    }
-                    if bg.tab == Tab::Hours {
-                        field(142., 145., 116.);
-                        field(284., 145., 116.);
+                Tab::General => stepper(145.),
+                Tab::Hours => {
+                    for (hit, r) in hours_controls(bg.clock_in) {
+                        match hit {
+                            Hit::Stepper(_) => stepper(r.origin.y),
+                            Hit::Time(_) => field(r.origin.x, r.origin.y, r.size.width),
+                            _ => {}
+                        }
                     }
                 }
                 Tab::Account => {
@@ -198,6 +202,45 @@ struct Layout<'a> {
     selected: Option<Retained<Button>>,
 }
 
+/// The tops of the 46-point rows.
+const ROWS: [f64; 4] = [92., 138., 184., 230.];
+
+/// The lines between the rows of `tab`.
+fn separators(tab: Tab, clock_in: ClockIn) -> &'static [f64] {
+    match (tab, clock_in) {
+        // None between the Manual choice and its hint.
+        (Tab::Hours, ClockIn::Manual) => &ROWS[2..3],
+        (Tab::Hours | Tab::Projects, _) => &ROWS[1..],
+        (Tab::General | Tab::Account, _) => &ROWS[1..3],
+    }
+}
+
+/// The controls of the Hours tab in keyboard order, with the frames painted
+/// around the ones that have something to fill in.
+fn hours_controls(clock_in: ClockIn) -> Vec<(Hit, NSRect)> {
+    let mut controls: Vec<_> = CLOCK_IN
+        .into_iter()
+        .zip([(240., 84.), (330., 70.)])
+        .map(|((mode, _), (x, w))| (Hit::ClockIn(mode), rect(x, ROWS[0] + 8., w, 30.)))
+        .collect();
+    let manual = clock_in == ClockIn::Manual;
+    let goal = ROWS[if manual { 2 } else { 1 }];
+    controls.push((
+        Hit::Stepper(Amount::DailyGoal),
+        rect(250., goal + 7., 150., 32.),
+    ));
+    if !manual {
+        for (i, x) in [142., 284.].into_iter().enumerate() {
+            controls.push((Hit::Time(i), rect(x, ROWS[2] + 7., 116., 32.)));
+        }
+        for i in 0..DAYS.len() {
+            let x = 124. + i as f64 * 40.;
+            controls.push((Hit::Day(i), rect(x, ROWS[3] + 8., 36., 30.)));
+        }
+    }
+    controls
+}
+
 impl Layout<'_> {
     fn label(&self, r: NSRect, value: &str, size: f64, ink: u32) {
         let label =
@@ -213,6 +256,52 @@ impl Layout<'_> {
             self.page.ivars().p.text,
         );
     }
+    /// A row whose value a team sets.
+    fn team_row(&self, y: f64, value: &str) {
+        let p = self.page.ivars().p;
+        self.label(rect(18., y + 6., 104., 20.), value, 13., p.text);
+        self.label(rect(18., y + 24., 104., 16.), TEAM_HINT, 11., p.text_dim);
+    }
+
+    fn hours(&mut self, clock_in: ClockIn) {
+        let f = self.window.ivars();
+        let p = self.page.ivars().p;
+        self.row(ROWS[0], "Clock in");
+        if clock_in == ClockIn::Manual {
+            for (line, y) in MANUAL_HINT.into_iter().zip([ROWS[1], ROWS[1] + 18.]) {
+                self.label(rect(18., y, 384., 18.), line, 12., p.text_dim);
+            }
+        } else {
+            for (y, title) in [(ROWS[2], "Work hours"), (ROWS[3], "Work days")] {
+                if f.managed.get() {
+                    self.team_row(y, title);
+                } else {
+                    self.row(y, title);
+                }
+            }
+            self.label(rect(262., ROWS[2] + 15., 23., 20.), "to", 13., p.text);
+        }
+        for (hit, r) in hours_controls(clock_in) {
+            match hit {
+                Hit::ClockIn(mode) => {
+                    let title = CLOCK_IN.iter().find(|(m, _)| *m == mode);
+                    self.button(r, hit, title.map_or("", |(_, title)| title));
+                }
+                Hit::Stepper(amount) => {
+                    let y = r.origin.y - 7.;
+                    self.row(y, "Daily goal");
+                    self.stepper(amount, y);
+                }
+                Hit::Time(i) => {
+                    let text = rect(r.origin.x + 8., r.origin.y + 8., 100., 20.);
+                    self.field(&f.times[i], text, TIME_LABELS[i]);
+                }
+                Hit::Day(i) => self.button(r, hit, DAYS[i]),
+                _ => {}
+            }
+        }
+    }
+
     fn button(&mut self, r: NSRect, hit: Hit, title: &str) {
         let f = self.window.ivars();
         let choice = f.switches.get().get(hit);
@@ -241,6 +330,7 @@ impl Layout<'_> {
                     if up { "Increase" } else { "Decrease" }
                 )
             }
+            Hit::ClockIn(_) => format!("Clock in, {title}"),
             Hit::Theme(_) => format!("Colors, {title}"),
             Hit::RailRing(_) => format!("Ring on rail, {title}"),
             Hit::RailName(_) => format!("Project name, {title}"),
@@ -253,9 +343,11 @@ impl Layout<'_> {
             b.setState(on as isize);
             b.setAccessibilityRole(Some(unsafe {
                 match hit {
-                    Hit::Tab(_) | Hit::Theme(_) | Hit::RailRing(_) | Hit::RailName(_) => {
-                        NSAccessibilityRadioButtonRole
-                    }
+                    Hit::Tab(_)
+                    | Hit::ClockIn(_)
+                    | Hit::Theme(_)
+                    | Hit::RailRing(_)
+                    | Hit::RailName(_) => NSAccessibilityRadioButtonRole,
                     _ => NSAccessibilityCheckBoxRole,
                 }
             }));
@@ -331,35 +423,7 @@ impl Layout<'_> {
                     );
                 }
             }
-            Tab::Hours => {
-                self.row(92., "Daily goal");
-                self.stepper(Amount::DailyGoal, 92.);
-                self.row(138., "Work hours");
-                for (i, label) in TIME_LABELS.into_iter().enumerate() {
-                    self.field(
-                        &f.times[i],
-                        rect(150. + i as f64 * 142., 153., 100., 20.),
-                        label,
-                    );
-                }
-                self.label(rect(262., 153., 23., 20.), "to", 13., p.text);
-                self.row(184., "Work days");
-                if f.managed.get() {
-                    self.label(
-                        rect(108., 199., 272., 20.),
-                        "Your team sets hours and days",
-                        12.,
-                        p.text_dim,
-                    );
-                }
-                for (i, title) in DAYS.into_iter().enumerate() {
-                    self.button(
-                        rect(20. + i as f64 * 55., 226., 50., 30.),
-                        Hit::Day(i),
-                        title,
-                    );
-                }
-            }
+            Tab::Hours => self.hours(f.switches.get().clock_in),
             Tab::Projects => {
                 for (y, hit, title) in [
                     (92., Hit::Projects, "Projects"),
@@ -456,6 +520,7 @@ impl Window {
         let bg = Background {
             p: Palette::new(dark),
             tab: f.tab.get(),
+            clock_in: f.switches.get().clock_in,
             connected: f.connected.get(),
             logo: runloop::clock_image(24, None),
         };
@@ -479,6 +544,63 @@ impl Window {
         }
         if let Some(b) = layout.selected {
             self.makeFirstResponder(Some(&b));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MODES: [ClockIn; 2] = [ClockIn::Automatic, ClockIn::Manual];
+
+    fn bottom(r: NSRect) -> f64 {
+        r.origin.y + r.size.height
+    }
+
+    fn right(r: NSRect) -> f64 {
+        r.origin.x + r.size.width
+    }
+
+    #[test]
+    fn hours_controls_fit_and_never_overlap() {
+        for mode in MODES {
+            let controls = hours_controls(mode);
+            for (i, (hit, a)) in controls.iter().enumerate() {
+                assert!(a.origin.x >= 20. && right(*a) <= 400., "{hit:?}");
+                assert!(a.origin.y >= 88. && bottom(*a) <= 280., "{hit:?}");
+                for (other, b) in &controls[i + 1..] {
+                    let apart = right(*a) <= b.origin.x
+                        || right(*b) <= a.origin.x
+                        || bottom(*a) <= b.origin.y
+                        || bottom(*b) <= a.origin.y;
+                    assert!(apart, "{mode:?}: {hit:?} and {other:?}");
+                }
+                for y in separators(Tab::Hours, mode) {
+                    assert!(bottom(*a) <= *y || a.origin.y > *y, "{hit:?} over {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hours_tab_goes_through_the_choice_first() {
+        let hits = |mode| -> Vec<Hit> { hours_controls(mode).iter().map(|c| c.0).collect() };
+        let mut expected = MODES.map(Hit::ClockIn).to_vec();
+        expected.push(Hit::Stepper(Amount::DailyGoal));
+        assert_eq!(hits(ClockIn::Manual), expected);
+        expected.extend([Hit::Time(0), Hit::Time(1)]);
+        expected.extend((0..DAYS.len()).map(Hit::Day));
+        assert_eq!(hits(ClockIn::Automatic), expected);
+    }
+
+    #[test]
+    fn hours_choices_are_backed_by_state() {
+        for mode in MODES {
+            for (hit, _) in hours_controls(mode) {
+                let choice = matches!(hit, Hit::ClockIn(_) | Hit::Day(_));
+                assert_eq!(Switches::default().get(hit).is_some(), choice, "{hit:?}");
+            }
         }
     }
 }

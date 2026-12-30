@@ -155,7 +155,14 @@ impl AppState {
         let tracking = self.core.is_clocked_in();
         let paused = self.core.is_paused();
         let goal = self.core.goal_minutes();
-        crate::edge::set_projects(in_use.then_some(view), today, goal, tracking, paused);
+        crate::edge::set_projects(
+            in_use.then_some(view),
+            today,
+            goal,
+            tracking,
+            paused,
+            self.core.is_manual(),
+        );
         if in_use {
             match projects::morning_peek(&self.core.conn, Local::now()) {
                 Ok(Some(_)) => crate::edge::peek_project(),
@@ -566,7 +573,14 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
     if !configured {
         let _ = AppendMenuW(menu, MF_STRING, IDM_SIGN_IN, w!("Sign in"));
     }
-    let pause_label = if clocked_in {
+    let manual = (*ptr).core.is_manual();
+    let pause_label = if manual {
+        if clocked_in {
+            w!("Clock out")
+        } else {
+            w!("Clock in")
+        }
+    } else if clocked_in {
         w!("Pause")
     } else {
         w!("Resume")
@@ -612,7 +626,7 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
             (*ptr).set_rail_hidden(!hidden);
         }
         IDM_PAUSE => {
-            let effects = (*ptr).core.toggle_pause();
+            let effects = (*ptr).core.toggle_shown(manual.then_some(clocked_in));
             apply_effects(ptr, effects);
         }
         IDM_SIGN_IN => sign_in(hwnd, worker_url),
@@ -717,12 +731,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_SETTINGS_SAVED => {
-            (*ptr).core.reload();
+            let effects = (*ptr).core.reload();
             apply_theme(&(*ptr).core.conn);
             crate::edge::refresh_theme();
             crate::edge::set_rail_prefs((*ptr).rail_prefs());
             (*ptr).do_sync();
-            (*ptr).update_tooltip();
+            apply_effects(ptr, effects);
             LRESULT(0)
         }
         WM_SIGN_IN => {

@@ -13,7 +13,9 @@ use rail::{Rail, RailHit};
 pub use rail::{RailAction, Start, Strip};
 use std::time::{Duration, Instant};
 
-use crate::desktop::{Prompt, PromptAnswer, PromptKind};
+#[cfg(test)]
+use crate::desktop::PromptKind;
+use crate::desktop::{Prompt, PromptAnswer};
 
 /// The pointer rests on the pill this long before it opens, so passing by does not.
 pub(crate) const RAIL_OPEN_MS: u32 = 150;
@@ -95,9 +97,8 @@ impl Board {
     }
 
     pub(crate) fn current(&self) -> Option<Card> {
-        let after_hours = |p: &Prompt| matches!(p.kind, PromptKind::AfterHours { .. });
         let open = self.prompt.filter(|_| !self.tucked);
-        if let Some(prompt) = open.filter(after_hours) {
+        if let Some(prompt) = open.filter(Prompt::decides_start) {
             return Some(Card::Prompt(prompt.id));
         }
         if self.idle_deadline.is_some() {

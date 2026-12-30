@@ -90,14 +90,27 @@ pub struct PillStyle {
 
 pub fn pill_style(state: TrayState, dark: bool) -> PillStyle {
     let (label, dot, light_colors, dark_colors) = match state {
-        TrayState::Tracking => (
-            "Tracking",
+        TrayState::Tracking | TrayState::ClockedIn => (
+            if state == TrayState::ClockedIn {
+                "Clocked in"
+            } else {
+                "Tracking"
+            },
             GREEN,
             (0xE6F7EC, 0x15803D),
             (0x1B3527, 0x4ADE80),
         ),
         TrayState::Paused => ("Paused", AMBER, (0xFDF2E0, 0xB4690E), (0x382B19, 0xF5B95C)),
-        TrayState::Idle => ("Idle", 0x8B91A0, (0xEFEDE8, 0x646873), (0x2B2E3A, 0x9BA1B0)),
+        TrayState::Idle | TrayState::ClockedOut => (
+            if state == TrayState::ClockedOut {
+                "Clocked out"
+            } else {
+                "Idle"
+            },
+            0x8B91A0,
+            (0xEFEDE8, 0x646873),
+            (0x2B2E3A, 0x9BA1B0),
+        ),
     };
     let (bg, text) = if dark { dark_colors } else { light_colors };
     PillStyle {
@@ -123,6 +136,7 @@ impl FlyoutSnapshot {
         let config = &core.config;
         let state = TrayState::of(core);
         let subtitle = match state {
+            TrayState::ClockedIn | TrayState::ClockedOut => core.status_line(),
             TrayState::Tracking => {
                 if let Some(started) = core.session_started_local() {
                     format!("Tracking since {}", crate::clock::time(started))
@@ -156,8 +170,10 @@ impl FlyoutSnapshot {
 
     pub fn counter_color(&self, palette: &Palette) -> u32 {
         match self.state {
-            TrayState::Tracking => palette.text,
-            TrayState::Paused | TrayState::Idle => blend(palette.card, palette.text, 0.68),
+            TrayState::Tracking | TrayState::ClockedIn => palette.text,
+            TrayState::Paused | TrayState::Idle | TrayState::ClockedOut => {
+                blend(palette.card, palette.text, 0.68)
+            }
         }
     }
 
@@ -168,6 +184,12 @@ impl FlyoutSnapshot {
         pressed: bool,
     ) -> (&'static str, u32, u32) {
         let (label, fill, text) = match (state, dark) {
+            (TrayState::ClockedIn, _) => (
+                "Clock out",
+                if dark { 0x323644 } else { 0x181A22 },
+                0xFFFFFF,
+            ),
+            (TrayState::ClockedOut, _) => ("Clock in", AMBER, INK),
             (TrayState::Tracking, false) => ("Pause tracking", 0x181A22, 0xFFFFFF),
             (TrayState::Tracking, true) => ("Pause tracking", 0x323644, 0xFFFFFF),
             (TrayState::Paused, _) => ("Resume tracking", AMBER, INK),
@@ -313,6 +335,20 @@ mod tests {
         }
         for action in [OpenTimesheet, OpenSettings, SignIn, OpenMenu] {
             assert!(action.dismisses());
+        }
+    }
+
+    #[test]
+    fn manual_pill_tooltip_and_button_follow_the_session() {
+        for (state, label, action) in [
+            (TrayState::ClockedIn, "Clocked in", "Clock out"),
+            (TrayState::ClockedOut, "Clocked out", "Clock in"),
+        ] {
+            assert!(state.tip(0).contains(label));
+            for dark in [false, true] {
+                assert_eq!(pill_style(state, dark).label, label);
+                assert_eq!(FlyoutSnapshot::primary(state, dark, false, false).0, action);
+            }
         }
     }
 

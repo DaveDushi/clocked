@@ -394,7 +394,13 @@ impl Scene {
             (
                 R::Pause,
                 rect(x - 27., 7., 26., 26.),
-                if o.tracking {
+                if o.manual {
+                    if o.tracking {
+                        "Clock out"
+                    } else {
+                        "Clock in"
+                    }
+                } else if o.tracking {
                     "Pause tracking"
                 } else {
                     "Resume tracking"

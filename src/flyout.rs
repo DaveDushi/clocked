@@ -658,8 +658,10 @@ impl Flyout {
 
     fn live_secs(&self) -> i64 {
         let elapsed = match self.snapshot.state {
-            TrayState::Tracking => self.snapshot_at.elapsed().as_secs() as i64,
-            TrayState::Paused | TrayState::Idle => 0,
+            TrayState::Tracking | TrayState::ClockedIn => {
+                self.snapshot_at.elapsed().as_secs() as i64
+            }
+            TrayState::Paused | TrayState::Idle | TrayState::ClockedOut => 0,
         };
         self.snapshot.today_secs.max(0) + elapsed
     }
@@ -812,7 +814,10 @@ impl Flyout {
     }
 
     fn paint_cta(&self, canvas: &mut Canvas) {
-        let tracking = self.snapshot.state == TrayState::Tracking;
+        let tracking = matches!(
+            self.snapshot.state,
+            TrayState::Tracking | TrayState::ClockedIn
+        );
         let pressed = self.pointer.pressed == Some(FlyoutAction::TogglePause);
         let over = self.pointer.hover == Some(FlyoutAction::TogglePause);
         let (label, fill, text) = FlyoutSnapshot::primary(

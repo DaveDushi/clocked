@@ -94,6 +94,7 @@ impl AppState {
         }
         self.board.rail.tracking = self.core.is_clocked_in();
         self.board.rail.paused = self.core.is_paused();
+        self.board.rail.manual = self.core.is_manual();
     }
 
     fn start_sync(&mut self, manual: bool) {
@@ -258,7 +259,14 @@ impl AppState {
     }
 
     pub(crate) fn toggle_pause_cmd(&mut self) {
-        let effects = self.core.toggle_pause();
+        self.toggle_shown_cmd(None);
+    }
+
+    fn toggle_shown_cmd(&mut self, shown_clocked_in: Option<bool>) {
+        let effects = match shown_clocked_in {
+            Some(shown) => self.core.toggle_shown(Some(shown)),
+            None => self.core.toggle_pause(),
+        };
         self.apply_effects(effects);
         self.refresh_projects();
     }
