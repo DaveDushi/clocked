@@ -65,7 +65,6 @@ pub fn request_today() {
 }
 
 /// Something is waiting for the next sync to fetch it.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn refresh_requested() -> bool {
     POLICY.load(Ordering::Acquire)
         || TODAY.load(Ordering::Acquire)
@@ -280,7 +279,6 @@ const TODAY_IDLE_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 /// Whether the timer should start a sync at all. While nobody is there and nothing
 /// is pending, the live socket says when there is something to fetch.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn periodic_due(
     connected: bool,
     clocked_in: bool,

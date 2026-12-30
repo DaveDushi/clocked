@@ -138,11 +138,7 @@ impl AppState {
         }
         self.last_locked = locked_now;
 
-        let outcome = self.sign_in_outcome.as_ref().map(|rx| rx.try_recv());
-        if let Some(Ok(result)) = outcome {
-            self.sign_in_outcome = None;
-            effects.extend(self.core.finish_sign_in(result));
-        }
+        effects.extend(self.take_sign_in());
 
         self.ticks = self.ticks.wrapping_add(1);
         effects.extend(if self.ticks.is_multiple_of(60 / TICK_SECS as u64) {
@@ -155,12 +151,24 @@ impl AppState {
             .is_multiple_of(crate::sync::SYNC_INTERVAL.as_secs() / TICK_SECS as u64)
         {
             crate::sync::periodic_refresh();
-            effects.push(Effect::Sync);
+            if self.core.periodic_sync_due() {
+                effects.push(Effect::Sync);
+            }
         }
         if self.ticks.is_multiple_of(6 * 3600 / TICK_SECS as u64) {
             self.check_for_updates();
         }
         effects
+    }
+
+    /// The outcome of a finished browser sign-in, if one is waiting.
+    fn take_sign_in(&mut self) -> Vec<Effect> {
+        let outcome = self.sign_in_outcome.as_ref().map(|rx| rx.try_recv());
+        let Some(Ok(result)) = outcome else {
+            return Vec::new();
+        };
+        self.sign_in_outcome = None;
+        self.core.finish_sign_in(result)
     }
 
     fn resume_after_suspend(&mut self, slept: Duration, still_locked: bool) -> Vec<Effect> {
@@ -214,15 +222,17 @@ impl AppState {
         });
     }
 
-    /// Sign in through the browser; `tick` picks up the outcome.
+    /// Sign in through the browser; `sign_in_callback` picks up the outcome.
     fn sign_in(&mut self) {
         let (done, outcome) = std::sync::mpsc::channel();
         self.sign_in_outcome = Some(outcome);
+        let address = self as *mut Self as usize;
         crate::signin::start(
             self.config.effective_worker_url().to_string(),
             open_url,
             move |result| {
                 let _ = done.send(result);
+                gtk::post(sign_in_callback, address as *mut _);
             },
         );
     }
@@ -553,6 +563,17 @@ unsafe extern "C" fn sync_done(data: *mut std::ffi::c_void) -> i32 {
             app.refresh_ui();
         }
     });
+    0
+}
+
+unsafe extern "C" fn sign_in_callback(data: *mut std::ffi::c_void) -> i32 {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let app = data.cast::<AppState>();
+        if !(*app).shut_down {
+            let effects = (&mut *app).take_sign_in();
+            apply_effects(app, effects);
+        }
+    }));
     0
 }
 

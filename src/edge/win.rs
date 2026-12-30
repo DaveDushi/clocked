@@ -305,11 +305,16 @@ enum Fade {
     None,
 }
 
+/// What of the pointer a look depends on.
+type LookKey = (Option<Hit>, Option<Hit>);
+
 /// The rail on its way from one size to another.
 struct Morph {
     from: RECT,
     /// What was on screen when it began.
     old: Canvas,
+    /// The look it is heading for, with the hover and press it was painted for.
+    new: Option<(LookKey, Canvas)>,
     fade: Fade,
     closing: bool,
     /// Set once the first frame is up, so that a slow one costs no motion.
@@ -443,6 +448,7 @@ impl Shown {
                     self.frame(pointer, native_border).map(|old| Morph {
                         from,
                         old,
+                        new: None,
                         fade,
                         closing: !new.is_open() && fade == Fade::Through,
                         begun: false,
@@ -456,6 +462,10 @@ impl Shown {
         }
         self.layout = layout;
         self.content = content;
+        // Painted for the content before.
+        if let Some(morph) = &mut self.morph {
+            morph.new = None;
+        }
     }
 
     fn look(&self, pointer: &Pointer<Hit>, native_border: bool) -> Option<Canvas> {
@@ -476,15 +486,20 @@ impl Shown {
         canvas.clear(self.colors.card);
         canvas.overlay(&mut morph.old, old);
         if new > 0.0 {
-            canvas.overlay(&mut self.look(pointer, native_border)?, new);
+            let key = (pointer.hover, pointer.pressed);
+            if morph
+                .new
+                .as_ref()
+                .is_none_or(|(painted, _)| *painted != key)
+            {
+                let look = self.look(pointer, native_border)?;
+                self.morph.as_mut()?.new = Some((key, look));
+            }
+            let (_, look) = self.morph.as_mut()?.new.as_mut()?;
+            canvas.overlay(look, new);
         }
         if !native_border {
-            let all = RECT {
-                right: width,
-                bottom: height,
-                ..Default::default()
-            };
-            canvas.stroke_rounded(all, 0.0, 1.0, self.colors.border);
+            square_border(&mut canvas, width, height, self.colors.border);
         }
         Some(canvas)
     }
@@ -1877,6 +1892,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 // Painting
 // ---------------------------------------------------------------------------
 
+/// A line of one pixel just inside the edge of a canvas of this size.
+fn square_border(canvas: &mut Canvas, width: i32, height: i32, color: u32) {
+    for line in [
+        paint::rect(0, 0, width, 1),
+        paint::rect(0, height - 1, width, height),
+        paint::rect(0, 0, 1, height),
+        paint::rect(width - 1, 0, width, height),
+    ] {
+        canvas.fill_rect(line, color);
+    }
+}
+
 fn paint(shown: &Shown, pointer: &Pointer<Hit>, native_border: bool, canvas: &mut Canvas) {
     let layout = &shown.layout;
     let all = RECT {
@@ -2150,6 +2177,108 @@ mod tests {
                 let answers = answers.filter(|(hit, _)| matches!(hit, Hit::Answer(_)));
                 assert_eq!(answers.count(), content.options.len());
             }
+        }
+    }
+
+    fn rail_look(board: &Board, dpi: i32) -> Shown {
+        let content = board.content(Card::Rail);
+        let fonts = Fonts::new(dpi);
+        let layout = Layout::compute(Card::Rail, &content, &fonts, dpi);
+        let mut shown = Shown {
+            card: Card::Rail,
+            content,
+            layout,
+            fonts,
+            colors: Palette::new(true),
+            work: RECT {
+                right: 2560,
+                bottom: 1400,
+                ..Default::default()
+            },
+            dpi,
+            top: None,
+            placed: None,
+            since: Instant::now(),
+            slide: false,
+            morph: None,
+            visible: true,
+            cursor_at_start: POINT::default(),
+        };
+        shown.placed = Some(shown.rect());
+        shown
+    }
+
+    #[test]
+    fn a_morph_repaints_its_look_when_the_pointer_or_the_content_changes() {
+        for native_border in [true, false] {
+            let projects: Vec<_> = (0..6)
+                .map(|i| crate::projects::Project {
+                    id: format!("p{i}"),
+                    name: format!("Project {i}"),
+                    color: "#4f8fe8".into(),
+                    archived_at: None,
+                })
+                .collect();
+            let mut board = Board::default();
+            board.rail.set_view(Some(View {
+                enabled: true,
+                active: projects.first().cloned(),
+                projects,
+                ..Default::default()
+            }));
+            board.rail.tracking = true;
+            let pill = rail_look(&board, 144);
+            board.rail.expand();
+            let mut open = rail_look(&board, 144);
+            let mut pointer = Pointer::default();
+            open.morph = Some(Morph {
+                from: pill.rect(),
+                old: pill.look(&pointer, native_border).unwrap(),
+                new: None,
+                fade: Fade::Through,
+                closing: false,
+                begun: true,
+                // Over, so that only the new look shows.
+                start: Instant::now() - OPEN_TIME,
+                length: OPEN_TIME,
+            });
+            let picture = |open: &mut Shown, pointer: &Pointer<Hit>| {
+                let frame = open.frame(pointer, native_border).unwrap().snapshot();
+                let look = open.look(pointer, native_border).unwrap().snapshot();
+                assert!(frame == look, "stale look, native border: {native_border}");
+                frame
+            };
+
+            let first = picture(&mut open, &pointer);
+            assert!(picture(&mut open, &pointer) == first);
+            pointer.hover = Some(Hit::Rail(RailHit::Row(1)));
+            let hovered = picture(&mut open, &pointer);
+            assert!(hovered != first);
+            pointer.pressed = Some(Hit::Rail(RailHit::Grip));
+            assert!(picture(&mut open, &pointer) != hovered);
+            pointer = Pointer::default();
+            assert!(picture(&mut open, &pointer) == first);
+
+            board.rail.tracking = false;
+            open.change(board.content(Card::Rail), &pointer, native_border, true);
+            assert!(open.morph.is_some());
+            assert!(picture(&mut open, &pointer) != first);
+        }
+    }
+
+    #[test]
+    fn plain_border_matches_the_stroked_one() {
+        for (width, height) in [(1, 1), (2, 2), (3, 7), (57, 96), (426, 526)] {
+            let mut stroked = Canvas::new(width, height).unwrap();
+            let mut plain = Canvas::new(width, height).unwrap();
+            stroked.clear(0x112233);
+            plain.clear(0x112233);
+            stroked.stroke_rounded(paint::rect(0, 0, width, height), 0.0, 1.0, 0xaabbcc);
+            square_border(&mut plain, width, height, 0xaabbcc);
+            assert!(
+                plain.snapshot() == stroked.snapshot(),
+                "{width} by {height}"
+            );
         }
     }
 

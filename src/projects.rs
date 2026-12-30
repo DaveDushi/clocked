@@ -284,7 +284,6 @@ pub fn unsent(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 /// Whether [`push`] has anything to send.
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn has_unsent(conn: &Connection) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS (SELECT 1 FROM project_changes WHERE synced = 0)
@@ -831,7 +830,6 @@ pub fn request_refresh() {
     REFRESH.store(true, Ordering::SeqCst);
 }
 
-#[cfg_attr(target_os = "linux", allow(dead_code))]
 pub fn refresh_requested() -> bool {
     REFRESH.load(Ordering::SeqCst)
 }

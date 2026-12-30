@@ -245,7 +245,6 @@ pub struct DesktopState {
     after_hours_date: Option<NaiveDate>,
     managed_hours: Option<WorkingHours>,
     /// When the timer last started a sync. Other syncs do not count.
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
     periodic_sync_at: Option<std::time::Instant>,
 }
 
@@ -891,7 +890,6 @@ impl DesktopState {
     }
 
     /// Whether the sync timer has a reason to sync now.
-    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub fn periodic_sync_due(&mut self) -> bool {
         let pending = crate::sync::refresh_requested()
             || crate::db::has_unsynced(&self.conn).unwrap_or(true)

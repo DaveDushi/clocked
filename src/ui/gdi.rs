@@ -152,17 +152,25 @@ fn rounded_distance(rect: RECT, radius: f32) -> impl Fn(f32, f32) -> f32 {
     }
 }
 
-/// Like palette::blend for fractional overlays, without three round calls per pixel.
-fn overlay_pixel(under: u32, over: u32, alpha: f32) -> u32 {
-    let channel = |shift: u32| {
-        let a = ((under >> shift) & 0xff) as f32;
-        let b = ((over >> shift) & 0xff) as f32;
-        let value = a + (b - a) * alpha;
-        // Doubling is exact. Keep the half bit for rounding up, even at the
-        // f32 just below 0.5 where adding 0.5 would round to 1.0.
-        ((value * 2.0) as u32).div_ceil(2) << shift
-    };
-    channel(16) | channel(8) | channel(0)
+/// Like palette::blend for fractional overlays, written so that the compiler can
+/// do several pixels at once. `alpha` must be above 0 and below 1.
+fn overlay_row(below: &mut [u32], above: &[u32], alpha: f32) {
+    debug_assert!(alpha > 0.0 && alpha < 1.0);
+    for (px, over) in below.iter_mut().zip(above) {
+        let channel = |shift: u32| {
+            let a = ((*px >> shift) & 0xff) as f32;
+            let b = ((*over >> shift) & 0xff) as f32;
+            // Doubling is exact. Keep the half bit for rounding up, even at the
+            // f32 just below 0.5 where adding 0.5 would round to 1.0.
+            let doubled = (a + (b - a) * alpha) * 2.0;
+            // SAFETY: a and b are 0..=255 and alpha is between 0 and 1, so the
+            // value is finite and within 0..=510. The checked cast `as i32`
+            // keeps the loop from being vectorised.
+            let doubled = unsafe { doubled.to_int_unchecked::<i32>() };
+            (((doubled + 1) >> 1) as u32) << shift
+        };
+        *px = channel(16) | channel(8) | channel(0);
+    }
 }
 
 /// Off-screen 32-bit top-down surface. GDI draws the text; shapes are written
@@ -221,6 +229,11 @@ impl Canvas {
             let _ = GdiFlush();
             std::slice::from_raw_parts_mut(self.bits, (self.width * self.height) as usize)
         }
+    }
+
+    #[cfg(test)]
+    pub fn snapshot(&mut self) -> Vec<u32> {
+        self.pixels().to_vec()
     }
 
     pub fn clear(&mut self, color: u32) {
@@ -390,7 +403,7 @@ impl Canvas {
 
     /// Blend `other` over this one with `alpha`, their top right corners together.
     pub fn overlay(&mut self, other: &mut Canvas, alpha: f32) {
-        if alpha <= 0.0 {
+        if alpha.is_nan() || alpha <= 0.0 {
             return;
         }
         let (width, from) = (self.width as usize, other.width as usize);
@@ -404,9 +417,7 @@ impl Canvas {
             if alpha >= 1.0 {
                 below.copy_from_slice(above);
             } else {
-                for (px, over) in below.iter_mut().zip(above) {
-                    *px = overlay_pixel(*px, *over, alpha);
-                }
+                overlay_row(below, above, alpha);
             }
         }
     }
@@ -540,11 +551,9 @@ mod tests {
                 for b in 0..=255 {
                     let under = 0xff000000 | (b << 16) | (a << 8) | a;
                     let over = (a << 16) | ((255 - b) << 8) | b;
-                    assert_eq!(
-                        overlay_pixel(under, over, alpha),
-                        blend(under, over, alpha),
-                        "{a} to {b} at {alpha}"
-                    );
+                    let mut row = [under];
+                    overlay_row(&mut row, &[over], alpha);
+                    assert_eq!(row[0], blend(under, over, alpha), "{a} to {b} at {alpha}");
                 }
             }
         }
