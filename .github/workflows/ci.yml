@@ -1,6 +1,7 @@
 name: ci
 
 # Compile, lint, test, and link each native desktop implementation on its own OS.
+# The worker job type-checks, tests and builds the Cloudflare Worker.
 
 on:
   push:
@@ -66,3 +67,24 @@ jobs:
         run: cargo test
       - name: Build
         run: cargo build --release
+
+  worker:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: worker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: worker/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Test
+        run: npm test
+      - name: Build
+        run: npm run build

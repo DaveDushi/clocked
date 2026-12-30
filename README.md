@@ -300,7 +300,6 @@ npx wrangler secret put BETTER_AUTH_SECRET
 #      REPORT_TZ       -> your IANA timezone, e.g. "America/New_York"
 #      BETTER_AUTH_URL -> this Worker's public URL (used for sign-up/session cookies)
 #      MAIL_FROM       -> an address on your provider-verified sending domain
-#      MAIL_TO         -> default recipient (each account can override it in the dashboard)
 
 npm run deploy
 ```
@@ -383,9 +382,15 @@ Deploy and test as above. The adapter signs SES v2 requests with SigV4 using
 `aws4fetch`. It supports HTML, text, reply-to, multiple recipients, and attachments.
 See [SES production access](https://docs.aws.amazon.com/ses/latest/dg/request-production-access.html).
 
-Providers submit messages once per call. There is no automatic retry or fallback
-to another provider, because an ambiguous timeout can mean the email was already
-accepted. A successful result means provider acceptance, not inbox delivery.
+Providers submit messages once per call. A call is never repeated on its own, and
+there is no fallback to another provider. A scheduled report that did not succeed
+is tried again 5, 15 and 60 minutes after its scheduled time. An ambiguous timeout
+can mean the email was already accepted, so a retry can deliver a second copy.
+A retry goes to every recipient, including any who already got the report. The
+exception is Cloudflare refusing only some recipients for a reason a retry cannot
+fix, such as a suppressed address. That report counts as sent, so the others do
+not get it again, and the refusal is logged as a failed report.
+A successful result means provider acceptance, not inbox delivery.
 Report submissions are recorded in `sent_reports` after success; a crash between
 provider acceptance and that database write can still cause a duplicate. Switching
 providers does not transfer delivery logs, suppression lists, or bounce handling.
@@ -532,8 +537,9 @@ token; a global `BEARER_TOKEN` secret, if set, still works as a legacy fallback
 ### Automatic timesheet emails
 
 A cron checks each account's dashboard-configured **day, time, and IANA
-timezone**, emailing its **previous full calendar month** exactly once (tracked
-per account in the `sent_reports` table). Existing accounts default to the
+timezone**, emailing its **previous full calendar month**. Sends are tracked per
+account and team in the `sent_reports` table, so a person in two teams appears in
+each team's report. Existing accounts default to the
 original 06:00 UTC schedule. Each account's recipient is the address it set in
 the dashboard, falling back to its sign-up email. Team managers control the
 shared delivery schedule for their members.
@@ -549,7 +555,9 @@ dates it covers as you change the schedule.
 - **Monthly** sends the previous calendar month on your chosen day.
 
 Turn off **Email automatically** to stop scheduled delivery. Apply migrations
-through `0033_delivery_frequencies.sql` before deploying the updated Worker.
+through `0038_sent_reports_scope.sql` before deploying the updated Worker. Apply
+0038 and deploy back to back, at a time when no team's scheduled send is due.
+Otherwise a team report sent between the two steps can go out twice.
 Existing weekly and monthly schedules keep their settings.
 
 ---
