@@ -11,7 +11,7 @@ type Piece = Worked & { projectId:string|null };
 const order = (c:Switch) => c.order_ms ?? c.at_ms;
 const latest = (a:Label,b:Label) => a.created_at-b.created_at || (a.id < b.id ? -1 : a.id === b.id ? 0 : 1);
 
-function partition(work: Worked[], changes: Switch[], overrides: Override[]) {
+export function partition(work: Worked[], changes: Switch[], overrides: Override[]) {
   const events = [...changes].sort((a,b) => a.at_ms-b.at_ms || order(a)-order(b) || latest(a,b));
   const ordered = [...overrides].sort(latest).reverse();
   events.reverse();

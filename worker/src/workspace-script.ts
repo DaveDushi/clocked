@@ -233,7 +233,7 @@ async function changeWork(body) {
     if (body.action !== "preview") { location.reload(); return; }
     workRevision = data.revision;
     const next = ws.me.work.teams.find(team => team.id === data.active)?.name || "Personal";
-    $("workMsg").textContent = "Move " + wsModel.duration(data.minutes) + " of synced time from " + $("workFrom").selectedOptions[0].text + " to " + $("workTo").selectedOptions[0].text + " starting " + body.date + (body.leave ? " and leave the previous team?" : " and keep current memberships?") + " Active afterward: " + next + ". Moved hours arrive as No project.";
+    $("workMsg").textContent = "Move " + wsModel.duration(data.minutes) + " of synced time from " + $("workFrom").selectedOptions[0].text + " to " + $("workTo").selectedOptions[0].text + " starting " + body.date + (body.leave ? " and leave the previous team?" : " and keep current memberships?") + " Active afterward: " + next + "." + (data.note ? " " + data.note : "");
     $("workReview").textContent = "Confirm move";
   } catch (e) { resetMove(); $("workMsg").textContent = e.message; }
   finally { $("workReview").disabled = $("workSwitch").disabled = false; }

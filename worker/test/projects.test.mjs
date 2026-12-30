@@ -139,10 +139,98 @@ test("a move masks destination switches and overrides only for transferred work"
   assert.deepEqual((await sheet("")).projects,[]);
   const move = {from:"team",to:"",zone:"UTC",date:"2025-01-02"};
   const preview = await call("api/work",{...move,action:"preview"});
-  assert.match(preview.note,/No project/);
+  assert.equal(preview.note,"Projects move with the hours: Shared.");
   assert.equal((await call("api/work",{...move,action:"apply",revision:preview.revision})).status,200);
-  assert.deepEqual((await sheet("")).projects.map(p=>[p.name,p.minutes]),[["No project",90]]);
+  assert.deepEqual((await sheet("")).projects.map(p=>[p.name,p.minutes]),[["Shared",90]]);
   assert.deepEqual((await sheet("team")).projects,[]);
+});
+
+test("moving hours brings their projects along, matched by name", async t => {
+  const {call,sheet,sqlite} = fixture(t);
+  sqlite.prepare("DELETE FROM work_change").run();
+  const scopes = async () => Object.fromEntries((await call("api/projects?includeArchived=1")).scopes.map(s => [s.scope,s]));
+  // Worked signed out of the team: everything is personal.
+  const site = (await call("api/projects",{scope:"",name:"Site",atMs:at})).project;
+  await call("api/projects",{scope:"",name:"Admin",atMs:at+45*minute});
+  await call("api/projects/override",{scope:"",startMs:at+90*minute,endMs:at+120*minute,projectId:site.id});
+  const idle = (await call("api/projects",{scope:"",name:"Idle",activate:false})).project;
+  const theirs = (await call("api/projects",{scope:"team",name:"site",activate:false},"boss")).project;
+  assert.deepEqual((await sheet("")).projects.map(p=>[p.name,p.minutes]),[["Site",75],["Admin",15]]);
+
+  const move = {from:"",to:"team",zone:"UTC",date:"2025-01-02"};
+  const preview = await call("api/work",{...move,action:"preview"});
+  assert.equal(preview.note,"Projects move with the hours: Admin, site.");
+  assert.equal((await call("api/work",{...move,action:"apply",revision:preview.revision})).status,200);
+
+  const team = await sheet("team");
+  assert.deepEqual(team.projects.map(p=>[p.name,p.minutes]),[["site",75],["Admin",15]]);
+  assert.deepEqual(team.projectSpans.map(s=>[s.projectName,s.start,s.end]),
+    [["site","09:00","09:45"],["Admin","09:45","10:00"],["site","10:30","11:00"]]);
+  assert.equal(team.projects[0].id,theirs.id);
+  assert.deepEqual((await sheet("")).projects,[]);
+  const after = await scopes();
+  // The matching team project is reused, a missing one is added, and one with no time stays behind.
+  assert.deepEqual(after.team.projects.map(p=>p.name),["Admin","site"]);
+  assert.deepEqual(after[""].projects.map(p=>p.name),["Admin","Idle","Site"]);
+  assert.ok(idle.id);
+  // New time keeps going to the project that was active.
+  assert.equal(after.team.activeProjectId,after.team.projects[0].id);
+  // Moving back finds the originals again instead of adding copies.
+  const back = {from:"team",to:"",zone:"UTC",date:"2025-01-02"};
+  const again = await call("api/work",{...back,action:"preview"});
+  assert.equal((await call("api/work",{...back,action:"apply",revision:again.revision})).status,200);
+  assert.deepEqual((await scopes())[""].projects.map(p=>p.name),["Admin","Idle","Site"]);
+  assert.deepEqual((await sheet("")).projects.map(p=>[p.name,p.minutes]),[["Site",75],["Admin",15]]);
+});
+
+test("a project with no synced time yet still moves and stays active", async t => {
+  const {call,sheet,sqlite,env} = fixture(t);
+  sqlite.prepare("DELETE FROM work_change").run();
+  sqlite.prepare("DELETE FROM sessions WHERE id='c'").run();
+  const stale = (await call("api/projects",{scope:"team",name:"Stale",atMs:at-minute})).project;
+  await call("api/projects",{scope:"",name:"Old",atMs:at});
+  await call("api/projects",{scope:"",name:"Fresh",atMs:at+90*minute});
+  const move = {from:"",to:"team",zone:"UTC",date:"2025-01-02"};
+  const told = [];
+  const req = body => new Request("https://test.invalid/api/work",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify(body)});
+  const preview = await (await handleWork(req({...move,action:"preview"}),env,"u")).json();
+  assert.equal(preview.note,"Projects move with the hours: Fresh, Old.");
+  await handleWork(req({...move,action:"apply",revision:preview.revision}),env,"u",false,(...args) => told.push(args));
+  // Teammates hear about the projects that were added to their team.
+  assert.deepEqual(told.map(([who]) => who),[["u"],{team:"team"}]);
+  // The session that was still running arrives afterwards.
+  sqlite.exec("INSERT INTO sessions(id,user_id,start_utc,end_utc,timezone) VALUES('late','u','2025-01-02T10:30:00Z','2025-01-02T11:00:00Z','UTC')");
+  assert.deepEqual((await sheet("team")).projects.map(p=>[p.name,p.minutes]),[["Old",60],["Fresh",30]]);
+  const team = (await call("api/projects")).scopes.find(s => s.scope === "team");
+  assert.notEqual(team.activeProjectId,stale.id);
+  assert.equal(team.projects.find(p => p.id === team.activeProjectId).name,"Fresh");
+});
+
+test("a session kept past the first enrollment moves with its whole label", async t => {
+  const {call,sheet,sqlite} = fixture(t);
+  sqlite.prepare("UPDATE work_change SET at_ms=? WHERE user_id='u'").run(at+15*minute);
+  sqlite.prepare("DELETE FROM sessions WHERE id<>'a'").run();
+  await call("api/projects",{scope:"",name:"Private",atMs:at});
+  assert.deepEqual((await sheet("")).projects.map(p=>[p.name,p.minutes]),[["Private",60]]);
+  const move = {from:"",to:"team",zone:"UTC",date:"2025-01-02"};
+  const preview = await call("api/work",{...move,action:"preview"});
+  await call("api/work",{...move,action:"apply",revision:preview.revision});
+  assert.deepEqual((await sheet("team")).projects.map(p=>[p.name,p.minutes]),[["Private",60]]);
+});
+
+test("a member who may not add team projects keeps only the matching ones", async t => {
+  const {call,sheet,sqlite} = fixture(t);
+  sqlite.prepare("DELETE FROM work_change").run();
+  await call("api/team/projects-settings?organizationId=team",{membersCanCreateProjects:false},"boss");
+  await call("api/projects",{scope:"team",name:"Site",activate:false},"boss");
+  await call("api/projects",{scope:"",name:"Site",atMs:at});
+  await call("api/projects",{scope:"",name:"Secret",atMs:at+45*minute});
+  const move = {from:"",to:"team",zone:"UTC",date:"2025-01-02"};
+  const preview = await call("api/work",{...move,action:"preview"});
+  assert.equal(preview.note,"Projects move with the hours: Site. Only managers can add projects to Team, so time on Secret arrives as No project.");
+  await call("api/work",{...move,action:"apply",revision:preview.revision});
+  assert.deepEqual((await sheet("team")).projects.map(p=>[p.name,p.minutes]),[["Site",45],["No project",45]]);
+  assert.deepEqual((await call("api/projects")).scopes.find(s=>s.scope==="team").projects.map(p=>p.name),["Site"]);
 });
 
 test("all hours retain personal labels across first enrollment until a shared recording starts", async t => {
