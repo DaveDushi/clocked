@@ -180,7 +180,8 @@ private struct ClockFace: View {
                         Button(intent: BreakIntent(session)) {
                             Label(session.paused ? "Resume" : "Pause",
                                   systemImage: session.paused ? "play.fill" : "pause.fill")
-                                .font(.subheadline.bold())
+                                .labelStyle(.iconOnly)
+                                .font(.headline)
                                 .frame(maxWidth: .infinity, minHeight: 40)
                                 .foregroundStyle(Color.clockInk)
                                 .background(Color.clockAmber, in: Capsule())
