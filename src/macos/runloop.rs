@@ -159,9 +159,7 @@ fn tick_update() {
 }
 fn menu_toggle_pause(tag: isize) {
     with_state(|app| {
-        if tag == 0 || (tag == 1) == app.core.is_clocked_in() {
-            app.toggle_pause_cmd();
-        }
+        app.toggle_shown_cmd((tag != 0).then_some(tag == 1));
     });
 }
 fn menu_sync_now() {

@@ -626,10 +626,7 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
             (*ptr).set_rail_hidden(!hidden);
         }
         IDM_PAUSE => {
-            if manual && (*ptr).core.is_clocked_in() != clocked_in {
-                return;
-            }
-            let effects = (*ptr).core.toggle_pause();
+            let effects = (*ptr).core.toggle_shown(manual.then_some(clocked_in));
             apply_effects(ptr, effects);
         }
         IDM_SIGN_IN => sign_in(hwnd, worker_url),
