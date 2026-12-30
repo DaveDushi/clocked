@@ -5,6 +5,9 @@
 **Session**:
 A continuous span of recorded presence, with a clock-in and a clock-out. A session can cross local midnight.
 
+**Manual mode**:
+A setting on one computer under which a session starts only after the person clicks Clock in. Locking, sleep and inactivity still end it. It is unrelated to a manual pause, to hours typed in by hand and to phone sessions.
+
 **Timesheet**:
 An account's recorded work for a selected calendar month or seven-day period. Each session belongs to local dates in its recorded timezone, with the report timezone as the fallback.
 

@@ -1,6 +1,17 @@
-use crate::config::Config;
+use crate::config::{ClockIn, Config};
 
 pub const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+pub const CLOCK_IN: [(ClockIn, &str); 2] = [
+    (ClockIn::Automatic, "Automatic"),
+    (ClockIn::Manual, "Manual"),
+];
+/// Shown under the Manual choice, one line each.
+pub const MANUAL_HINT: [&str; 2] = [
+    "Nothing is tracked until you click Clock in.",
+    "Locking, sleep and inactivity still stop the clock.",
+];
+pub const TEAM_HINT: &str = "Set by your team";
 
 // ---------------------------------------------------------------------------
 // State
@@ -33,6 +44,7 @@ pub enum Hit {
     /// A native child control, by id.
     #[cfg(windows)]
     Child(i32),
+    ClockIn(ClockIn),
     Stepper(Amount),
     /// The − or + (true) button inside a stepper. Not a tab stop of its own.
     Step(Amount, bool),
@@ -165,6 +177,7 @@ impl Schedule {
 /// The on/off choices, which have no native control behind them.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Switches {
+    pub clock_in: ClockIn,
     pub days: [bool; 7],
     pub autostart: bool,
     #[cfg(windows)]
@@ -195,6 +208,7 @@ impl Switches {
     /// Whether `hit` is on; `None` when it is not a switch.
     pub fn get(mut self, hit: Hit) -> Option<bool> {
         match hit {
+            Hit::ClockIn(mode) => Some(self.clock_in == mode),
             Hit::RailRing(i) => Some(self.rail_ring == i),
             Hit::RailName(i) => Some(self.rail_name == i),
             Hit::Theme(i) => Some(self.theme == i),
@@ -205,6 +219,10 @@ impl Switches {
     /// Flip or choose `hit`. Returns false when it is not a switch.
     pub fn toggle(&mut self, hit: Hit) -> bool {
         match hit {
+            Hit::ClockIn(mode) => {
+                self.clock_in = mode;
+                return true;
+            }
             Hit::RailRing(i) => {
                 self.rail_ring = i;
                 return true;
@@ -344,6 +362,21 @@ mod tests {
         };
         assert_eq!(switches.work_days(), ["Tue", "Sun"]);
     }
+
+    #[test]
+    fn clock_in_is_a_choice_of_one() {
+        let mut switches = Switches::default();
+        let chosen = |s: Switches| CLOCK_IN.map(|(mode, _)| s.get(Hit::ClockIn(mode)));
+        assert_eq!(chosen(switches), [Some(true), Some(false)]);
+        // Choosing the one that is already on does not turn it off.
+        for _ in 0..2 {
+            assert!(switches.toggle(Hit::ClockIn(ClockIn::Manual)));
+            assert_eq!(chosen(switches), [Some(false), Some(true)]);
+        }
+        assert!(switches.toggle(Hit::ClockIn(ClockIn::Automatic)));
+        assert_eq!(switches, Switches::default());
+    }
+
     #[test]
     fn parses_times() {
         for (text, minutes) in [
