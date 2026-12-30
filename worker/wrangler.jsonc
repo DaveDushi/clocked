@@ -16,6 +16,10 @@
   ],
   "observability": { "enabled": true, "head_sampling_rate": 1 },
 
+  // The database's primary is in London (wrangler d1 execute reports served_by_colo LHR).
+  // A request makes 3 to 15 database round trips, so run the Worker beside it, not beside the caller.
+  "placement": { "region": "aws:eu-west-2" },
+
   "d1_databases": [
     {
       "binding": "DB",
