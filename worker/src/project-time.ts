@@ -47,18 +47,22 @@ function allocate(weights:number[], target:number) {
 }
 
 function summarize(pieces:Piece[], metadata:Map<string,Metadata>, recordedMinutes:number) {
+  // All hours covers every workspace, and two of them may each have a project
+  // with the same name. Those share one row; their spans keep their own ids.
   const groups = new Map<string|null,Piece[]>();
   for (const p of pieces.sort((a,b) => a.start-b.start)) {
     if (!p.projectId || !metadata.has(p.projectId)) p.projectId = null;
-    if (!groups.has(p.projectId)) groups.set(p.projectId,[]);
-    groups.get(p.projectId)!.push(p);
+    const key = p.projectId && metadata.get(p.projectId)!.name.trim().toLowerCase();
+    if (!groups.has(key)) groups.set(key,[]);
+    groups.get(key)!.push(p);
   }
   const duration = (p:Piece) => p.end-p.start;
   const totals = allocate([...groups.values()].map(g => g.reduce((s,p) => s+duration(p),0)),recordedMinutes);
   const minutes = new Map<Piece,number>();
   const label = (id:string|null) => id ? metadata.get(id)! : { name:"No project",color:"#89939e" };
-  const projects = [...groups].map(([id,group],i) => {
+  const projects = [...groups.values()].map((group,i) => {
     allocate(group.map(duration),totals[i]).forEach((n,j) => minutes.set(group[j],n));
+    const id = group[0].projectId;
     const {name,color} = label(id);
     return {id,name,color,minutes:totals[i]};
   }).sort((a,b) => b.minutes-a.minutes);

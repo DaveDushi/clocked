@@ -155,6 +155,18 @@ test("all hours retain personal labels across first enrollment until a shared re
   assert.equal(all.projects.reduce((n,p) => n+p.minutes,0),90);
 });
 
+test("all hours count a personal and a team project with the same name as one", async t => {
+  const {call,env,sqlite,sheet} = fixture(t);
+  sqlite.prepare("UPDATE work_change SET at_ms=? WHERE user_id='u'").run(at+15*minute);
+  const mine = (await call("api/projects",{scope:"",name:"9at",atMs:at})).project;
+  const shared = (await call("api/projects",{scope:"team",name:"9AT",atMs:at})).project;
+  assert.notEqual(mine.id,shared.id);
+  const all = await buildTimesheet({env,userId:"u",period:"2025-01",scope:{kind:"personal"}});
+  assert.deepEqual(all.projects.map(p => [p.id,p.name,p.minutes]),[[mine.id,"9at",90]]);
+  assert.deepEqual(all.projectSpans.map(s => [s.projectId,s.minutes]),[[mine.id,30],[shared.id,30],[shared.id,30]]);
+  assert.deepEqual((await sheet("team")).projects.map(p => [p.id,p.name]),[[shared.id,"9AT"]]);
+});
+
 // Each device reads its own clock; the server's is the fake one.
 function devices(t, skews) {
   const f = fixture(t);
