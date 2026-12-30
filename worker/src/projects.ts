@@ -20,17 +20,17 @@ async function listProjects(env: Env, userId: string, scope: string) {
   ).bind(scope ? null : userId,scope || null).all<Project>()).results;
 }
 
-async function currentProject(env: Env, userId: string, scope: string, now: number) {
+async function currentProject(env: Env, userId: string, scope: string) {
   return (await env.DB.prepare(
-    "SELECT p.id FROM project_change c LEFT JOIN projects p ON p.id=c.project_id AND p.archived_at IS NULL WHERE c.user_id=? AND c.organization_id IS ? AND c.at_ms<=? ORDER BY c.at_ms DESC,c.created_at DESC,c.id DESC LIMIT 1"
-  ).bind(userId,scope || null,now).first<{id:string|null}>())?.id ?? null;
+    "SELECT p.id FROM project_change c LEFT JOIN projects p ON p.id=c.project_id AND p.archived_at IS NULL WHERE c.user_id=? AND c.organization_id IS ? ORDER BY coalesce(c.order_ms,c.at_ms) DESC,c.created_at DESC,c.id DESC LIMIT 1"
+  ).bind(userId,scope || null).first<{id:string|null}>())?.id ?? null;
 }
 
 /** The active workspace's projects, as GET /mobile/projects would list them. */
 export async function activeProjects(env: Env, userId: string) {
   const { teams, active: scope } = await workState(env, userId);
   if (scope && !teams.some(t => t.id === scope)) return { projects: [], activeProjectId: null };
-  return { scope, projects: await listProjects(env,userId,scope), activeProjectId: await currentProject(env,userId,scope,Date.now()) };
+  return { scope, projects: await listProjects(env,userId,scope), activeProjectId: await currentProject(env,userId,scope) };
 }
 
 export async function handleProjects(req: Request, env: Env, userId: string, announce: Announce = silent) {
@@ -48,14 +48,27 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
       .bind(scope).first<{createAllowed:number; reports:number}>() : null;
     return { membersCanCreateProjects: row?.createAllowed !== 0, includeProjectsInReports: !!row?.reports };
   };
-  const current = (scope: string) => currentProject(env,userId,scope,now);
+  const current = (scope: string) => currentProject(env,userId,scope);
   const list = (scope: string) => listProjects(env,userId,scope);
   const affected = (scope: string) => scope ? { team:scope } : [userId];
   const toggle = (enabled: boolean) => db.prepare("INSERT INTO user_settings(userId,projects_enabled) VALUES(?,?) ON CONFLICT(userId) DO UPDATE SET projects_enabled=excluded.projects_enabled")
     .bind(userId,Number(enabled));
-  const change = (id: string, scope: string, project: string|null, at: number) =>
-    db.prepare("INSERT INTO project_change(id,user_id,organization_id,at_ms,project_id,created_at) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING")
-      .bind(id,userId,scope || null,Math.min(now,at),project,now);
+  // A device's clock may be wrong, so newer clients also say when they sent the
+  // request. The gap between their two times is how long ago the switch was made.
+  // `after` is the switch the device recorded just before this one, which keeps
+  // its own order however long each upload takes. A fast clock's times are kept so
+  // they match its sessions, but only up to ten minutes ahead: every later switch
+  // has to follow them.
+  const change = (id: string, scope: string, project: string|null, at: number, sent?: number, after?: string) =>
+    db.prepare(`WITH mine AS (SELECT id,at_ms,created_at,coalesce(order_ms,at_ms) AS o FROM project_change WHERE user_id=?1 AND organization_id IS ?2),
+        placed AS (SELECT max(?3,coalesce((SELECT o+1 FROM mine WHERE id=?4),0)) AS o)
+      INSERT INTO project_change(id,user_id,organization_id,at_ms,order_ms,project_id,created_at)
+      SELECT ?5,?1,?2,min(
+          max(min(?6,?9),coalesce((SELECT at_ms FROM mine WHERE mine.o<=placed.o ORDER BY mine.o DESC,created_at DESC,id DESC LIMIT 1),0)),
+          coalesce((SELECT at_ms FROM mine WHERE mine.o>placed.o ORDER BY mine.o,created_at,id LIMIT 1),8640000000000000)),
+        o,?7,?8 FROM placed WHERE true ON CONFLICT(id) DO NOTHING`)
+      .bind(userId,scope || null,sent === undefined ? Math.min(now,at) : now - Math.max(0,sent - at),
+        after ?? null,id,at,project,now,sent === undefined ? now : now + 10 * 60e3);
   if (req.method === "GET" && !action) {
     const enabled = !!(await db.prepare("SELECT projects_enabled AS enabled FROM user_settings WHERE userId=?").bind(userId).first<{enabled:number}>())?.enabled;
     const result = await Promise.all([...scopes].map(async ([scope, info]) => ({
@@ -104,12 +117,14 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
       .bind(JSON.stringify(ids)).all<{id:string;user_id:string;organization_id:string|null;project_id:string|null}>()).results.map(row => [row.id,row]));
     const seen = await savedSwitches(items.map(item => item?.id).filter(validId));
     const available = new Map<string,Set<string>>();
+    const sentAtMs = b.sentAtMs;
+    if (sentAtMs !== undefined && !timestamp(sentAtMs)) return error("Invalid switch");
     let last = active;
     for (const [index, item] of items.entries()) {
       if (!item || typeof item !== "object") return error("Invalid switch");
-      const { id = crypto.randomUUID(), scope = active, atMs = now, projectId } = item;
+      const { id = crypto.randomUUID(), scope = active, atMs = now, projectId, afterId } = item;
       if (!scopes.has(scope)) return error("Unknown scope",403);
-      if (!validId(id) || !timestamp(atMs)) return error("Invalid switch");
+      if (!validId(id) || !timestamp(atMs) || (afterId != null && !validId(afterId))) return error("Invalid switch");
       const previous = seen.get(id);
       if (previous) {
         if (previous.user_id !== userId || previous.project_id !== projectId || (previous.organization_id ?? "") !== scope) return error("Conflicting switch id",409);
@@ -118,8 +133,9 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
           if (!available.has(scope)) available.set(scope,new Set((await list(scope)).filter(p => p.archivedAt === null).map(p => p.id)));
           if (!available.get(scope)!.has(projectId)) return error("Invalid switch");
         }
-        // A fast clock can put several of these in the future. Capping them all at `now` would lose their order.
-        writes.push(change(id,scope,projectId,Math.min(atMs,now - (items.length - 1 - index))));
+        // Without `sentAtMs`, a fast clock can put several of these in the future. Capping them all at `now` would lose their order.
+        writes.push(sentAtMs === undefined || item.atMs === undefined ? change(id,scope,projectId,Math.min(atMs,now - (items.length - 1 - index)))
+          : change(id,scope,projectId,atMs,sentAtMs,afterId ?? undefined));
         seen.set(id,{id,user_id:userId,organization_id:scope || null,project_id:projectId});
       }
       accepted.push(id);
@@ -165,9 +181,10 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
   if (!manager && (patch || !(await settings(scope)).membersCanCreateProjects)) return error("Manager access required",403);
   const projects = await list(scope);
   const original = patch ? projects.find(p => p.id === action) : undefined;
-  const { name = original?.name, color, archived, activate = true, changeId = crypto.randomUUID(), atMs = now } = b;
+  const { name = original?.name, color, archived, activate = true, changeId = crypto.randomUUID(), atMs = now, sentAtMs, afterId } = b;
   if (!validId(name) || (color !== undefined && (typeof color !== "string" || !/^#[0-9a-f]{6}$/i.test(color))) ||
-    (archived !== undefined && typeof archived !== "boolean") || typeof activate !== "boolean" || !validId(changeId) || !timestamp(atMs)) return error("Invalid project");
+    (archived !== undefined && typeof archived !== "boolean") || typeof activate !== "boolean" || !validId(changeId) || !timestamp(atMs) ||
+    (sentAtMs !== undefined && !timestamp(sentAtMs)) || (afterId != null && !validId(afterId))) return error("Invalid project");
   const match = projects.find(p => p.name.toLowerCase() === name.trim().toLowerCase());
   if (match && (patch ? match.id !== action : match.archivedAt === null)) return error("Project name already exists",409);
   const existing = original ?? match;
@@ -179,7 +196,7 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
     : db.prepare("INSERT INTO projects(id,owner_user_id,organization_id,name,color,created_by,created_at) VALUES(?,?,?,?,?,?,?)")
       .bind(id,scope ? null : userId,scope || null,project.name,project.color,userId,now)];
   if (!patch && !scope) writes.push(toggle(true));
-  if (!patch && activate) writes.push(change(changeId,scope,id,atMs));
+  if (!patch && activate) writes.push(change(changeId,scope,id,atMs,b.atMs === undefined ? undefined : sentAtMs,afterId ?? undefined));
   if (patch && archived && await current(scope) === id) writes.push(change(crypto.randomUUID(),scope,null,now));
   await db.batch(writes);
   announce(affected(scope),["projects"],{urgent:patch ? archived !== undefined : activate});

@@ -3,15 +3,16 @@ import type { Env } from "./types";
 import { changesFor, scopedRows, workScope } from "./team-scope.js";
 
 type Label = { id:string; project_id:string|null; created_at:number };
-export type Switch = Label & { at_ms:number };
+export type Switch = Label & { at_ms:number; order_ms?:number|null };
 export type Override = Label & { start_ms:number; end_ms:number };
 export type Metadata = { name:string; color:string };
 export type Worked = { date:string; start:number; end:number; startTimezone:string; endTimezone:string; scope?:string };
 type Piece = Worked & { projectId:string|null };
+const order = (c:Switch) => c.order_ms ?? c.at_ms;
 const latest = (a:Label,b:Label) => a.created_at-b.created_at || (a.id < b.id ? -1 : a.id === b.id ? 0 : 1);
 
 function partition(work: Worked[], changes: Switch[], overrides: Override[]) {
-  const events = [...changes].sort((a,b) => a.at_ms-b.at_ms || latest(a,b));
+  const events = [...changes].sort((a,b) => a.at_ms-b.at_ms || order(a)-order(b) || latest(a,b));
   const ordered = [...overrides].sort(latest).reverse();
   events.reverse();
   const cuts = [...new Set([...events.map(c => c.at_ms), ...ordered.flatMap(o => [o.start_ms,o.end_ms])])].sort((a,b) => a-b);

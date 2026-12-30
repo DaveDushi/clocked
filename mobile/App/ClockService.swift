@@ -76,6 +76,8 @@ actor ClockService {
     /// What the server last returned, without `breaks`.
     private var confirmed: SessionList?
 
+    private var lastSwitch: String?
+
     init(screen: any LockScreen, send: @escaping Send = { try await ClockService.client.data(for: $0) },
          openSocket: @escaping @Sendable (URLRequest) -> any LiveSocket = { WebSocket($0) }) {
         self.screen = screen
@@ -375,19 +377,21 @@ actor ClockService {
     }
 
     func switchProject(id: String?, scope: String? = nil, atMs: Int64? = nil) async throws {
-        let change = ProjectSwitch(projectId: id, scope: scope, atMs: atMs ?? Int64(Date().timeIntervalSince1970 * 1000))
-        try await act(.project(path: "/switch", method: "POST", body: JSONEncoder().encode(change), scope: scope))
+        let change = ProjectSwitch(projectId: id, scope: scope, atMs: atMs ?? Int64(Date().timeIntervalSince1970 * 1000),
+                                   afterId: lastSwitch)
+        lastSwitch = change.id
+        try await act(.project(path: "/switch", method: "POST", body: { try JSONEncoder().encode(change) }, scope: scope))
     }
 
     func createProject(name: String, scope: String, activate: Bool) async throws {
         let body = try JSONSerialization.data(withJSONObject: ["name": name, "scope": scope, "activate": activate])
-        try await act(.project(path: "", method: "POST", body: body, scope: scope))
+        try await act(.project(path: "", method: "POST", body: { body }, scope: scope))
     }
 
     func archiveProject(id: String) async throws {
         let scope = SessionStore.projects?.scopes.first { $0.projects.contains { $0.id == id } }?.scope
         try await act(.project(path: "/" + id, method: "PATCH",
-                               body: JSONEncoder().encode(["archived": true]), scope: scope))
+                               body: { try JSONEncoder().encode(["archived": true]) }, scope: scope))
     }
 
     /// The account's timesheet, computers included. Never cached on the phone.
@@ -519,7 +523,7 @@ actor ClockService {
 
     private enum Action {
         case session(Change)
-        case project(path: String, method: String, body: Data, scope: String?)
+        case project(path: String, method: String, body: () throws -> Data, scope: String?)
     }
 
     private struct ProjectReply: Decodable {
@@ -558,7 +562,7 @@ actor ClockService {
                 throw try await record(error)
             }
         case .project(let path, let method, let body, let scope):
-            let data = try await projectRequest(path, method: method, body: body, token: token.get())
+            let data = try await projectRequest(path, method: method, body: body(), token: token.get())
             reply = try JSONDecoder().decode(ProjectReply.self, from: data)
             workspace = scope
         }

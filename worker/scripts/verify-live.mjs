@@ -186,7 +186,9 @@ try {
   assert.equal(await phone.next(), hint("sessions"));
   await send("phone", "/mobile/activity", { shiftId, token: "ab".repeat(40), environment: "sandbox" });
   assert.equal((await pushed(1)).headers["apns-priority"], "5");
-  await send("laptop", "/desktop/projects/switch", { scope: "", projectId: "design" });
+  // This laptop's clock is an hour slow, and its pick still wins.
+  const slow = Date.now() - 3600e3;
+  await send("laptop", "/desktop/projects/switch", { scope: "", projectId: "design", atMs: slow, sentAtMs: slow });
   const update = await pushed(2);
   assert.equal(update.path, "/3/device/" + "ab".repeat(40));
   assert.equal(update.headers["apns-priority"], "10");

@@ -48,8 +48,10 @@ struct ProjectSwitch: Encodable {
     let projectId: String?
     let scope: String?
     let atMs: Int64?
+    /// The switch this phone made just before, which this one must follow however slow each upload was.
+    var afterId: String? = nil
 
-    private enum CodingKeys: CodingKey { case id, projectId, scope, atMs }
+    private enum CodingKeys: CodingKey { case id, projectId, scope, atMs, sentAtMs, afterId }
 
     func encode(to encoder: Encoder) throws {
         var values = encoder.container(keyedBy: CodingKeys.self)
@@ -58,5 +60,8 @@ struct ProjectSwitch: Encodable {
         try values.encode(projectId, forKey: .projectId)
         try values.encodeIfPresent(scope, forKey: .scope)
         try values.encodeIfPresent(atMs, forKey: .atMs)
+        try values.encodeIfPresent(afterId, forKey: .afterId)
+        // The server compares this with atMs to learn how long ago the switch was, so encode when sending.
+        try values.encode(Int64(Date().timeIntervalSince1970 * 1000), forKey: .sentAtMs)
     }
 }

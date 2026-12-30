@@ -134,7 +134,7 @@ export async function buildTeamOverview(
     .bind(organizationId).all<Metadata & {id:string}>();
   const metadata = new Map(labels.results.map(p => [p.id,p]));
   const switches = metadata.size ? (await env.DB.prepare(
-    "SELECT * FROM project_change WHERE organization_id=? AND at_ms<? AND (at_ms>=? OR id IN (SELECT id FROM (SELECT id,row_number() OVER (PARTITION BY user_id ORDER BY at_ms DESC,created_at DESC,id DESC) AS n FROM project_change WHERE organization_id=? AND at_ms<?) WHERE n=1))"
+    "SELECT * FROM project_change WHERE organization_id=? AND at_ms<? AND (at_ms>=? OR id IN (SELECT id FROM (SELECT id,row_number() OVER (PARTITION BY user_id ORDER BY at_ms DESC,coalesce(order_ms,at_ms) DESC,created_at DESC,id DESC) AS n FROM project_change WHERE organization_id=? AND at_ms<?) WHERE n=1))"
   ).bind(organizationId,end.getTime(),start.getTime(),organizationId,start.getTime()).all<Switch & {user_id:string}>()).results : [];
   const overrides = metadata.size ? (await env.DB.prepare(
     "SELECT * FROM project_override WHERE organization_id=? AND end_ms>? AND start_ms<?"

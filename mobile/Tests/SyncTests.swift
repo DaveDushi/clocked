@@ -29,6 +29,7 @@ enum SyncTests {
         try await hintsRefresh()
         try await startWithoutProjects()
         try await repeatedPick()
+        try await quickPicksKeepTheirOrder()
         try await secondPushWins()
         try await switchAccounts()
         try await revokedTokenSignsOut()
@@ -225,7 +226,21 @@ enum SyncTests {
         let before = Int64(Date().timeIntervalSince1970 * 1000)
         for _ in 0..<2 { try await service.switchProject(id: "design", scope: scope) }
         let picks = await server.picks
-        precondition(picks.count == 2 && picks[0].0 != picks[1].0 && picks.allSatisfy { $0.1 >= before })
+        precondition(picks.count == 2 && picks[0].0 != picks[1].0 && picks.allSatisfy { $0.1 >= before && $0.2 >= $0.1 })
+    }
+
+    private static func quickPicksKeepTheirOrder() async throws {
+        let (service, server, _, _) = try await setUp(server: "design")
+        await server.edit { $0.writeDelay = .milliseconds(200) }
+        let first = Task { try await service.switchProject(id: "research", scope: scope) }
+        try await until { await server.log.count == 1 }
+        try await service.switchProject(id: "writing", scope: scope)
+        try await first.value
+        let picks = await server.picks
+        let followed = await server.followed
+        let switches = await server.switches
+        precondition(switches == ["team/research", "team/writing"])
+        precondition(followed == [nil, picks[0].0])
     }
 
     private static func secondPushWins() async throws {
@@ -276,7 +291,8 @@ enum SyncTests {
 private actor FakeServer {
     var sessions: [PhoneSession]
     var projects: ProjectSnapshot
-    var picks: [(String, Int64)] = []
+    var picks: [(String, Int64, Int64)] = []
+    var followed: [String?] = []
     var failReads = false
     var failWrites = false
     var writeDelay: Duration = .zero
@@ -322,7 +338,8 @@ private actor FakeServer {
         case "/mobile/projects/switch":
             let id = body["projectId"] as! String
             let scope = body["scope"] as! String
-            picks.append((body["id"] as! String, body["atMs"] as? Int64 ?? 0))
+            picks.append((body["id"] as! String, body["atMs"] as? Int64 ?? 0, body["sentAtMs"] as? Int64 ?? 0))
+            followed.append(body["afterId"] as? String)
             switches.append(scope + "/" + id)
             projects.apply(scope: scope, project: nil, activeId: id)
             let data = try JSONSerialization.data(withJSONObject: ["ok": true, "activeProjectId": id])

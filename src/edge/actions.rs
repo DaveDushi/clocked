@@ -131,7 +131,7 @@ mod tests {
             actions
                 .apply(&conn, RailAction::UndoSwitch(id.clone()))
                 .unwrap();
-            let rows = conn.prepare("SELECT project_id,at_ms FROM project_changes WHERE synced=0 ORDER BY at_ms DESC LIMIT 2").unwrap()
+            let rows = conn.prepare("SELECT project_id,at_ms FROM project_changes WHERE synced=0 ORDER BY at_ms DESC, rowid DESC LIMIT 2").unwrap()
                 .query_map([], |row| Ok((row.get::<_,Option<String>>(0)?, row.get::<_,i64>(1)?))).unwrap()
                 .collect::<rusqlite::Result<Vec<_>>>().unwrap();
             assert_eq!(rows[0].0, id);
