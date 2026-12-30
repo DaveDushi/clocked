@@ -23,8 +23,15 @@ enum SyncTests {
         try await failedBreakIsUndone()
         try await failedRefetchKeepsWhatIsShown()
         try await failedSwapRefetchDrawsTheSwap()
+        try await revokedFollowUpSignsOut()
+        try await partialRefetchRetriesWithoutAHint()
+        try await supersededRefetchRetriesWithoutAHint()
+        try await intentWaitsForItsFollowUp()
+        try await intentLeavesNoRefreshInFlight()
         try await startUploadsItsToken()
         try await refreshesOverlap()
+        try await widgetReloads()
+        try await failedFirstPollReloadsOnce()
         try await actionOvertakesRefresh()
         try await hintsRefresh()
         try await startWithoutProjects()
@@ -32,6 +39,7 @@ enum SyncTests {
         try await quickPicksKeepTheirOrder()
         try await secondPushWins()
         try await switchAccounts()
+        try await unauthorizedWritesAndHours()
         try await revokedTokenSignsOut()
         print("Sync tests passed")
     }
@@ -135,6 +143,15 @@ enum SyncTests {
         precondition(SessionStore.lastError != nil)
     }
 
+    /// A refresh queues behind the follow-up, so the follow-up has finished when this one returns.
+    private static func followUpWasQuiet(_ service: ClockService, _ server: FakeServer,
+                                         _ screen: FakeLockScreen) async throws {
+        await server.edit { $0.failReads = false }
+        try await service.refresh()
+        let flagged = await screen.errorReloads
+        precondition(flagged == 0 && SessionStore.lastError == nil)
+    }
+
     private static func failedRefetchKeepsWhatIsShown() async throws {
         // A push has drawn Research, but the cache still says Design.
         let (service, server, screen, _) = try await setUp(server: "research", shown: "research")
@@ -143,6 +160,10 @@ enum SyncTests {
         let state = await screen.state
         precondition(state.projectName == "Research" && state.alternateProjectId == "design")
         precondition(state.current?.paused == true && SessionStore.active(at: .now)?.paused == true)
+        try await until { await server.log.count == 5 }
+        let log = await server.log
+        precondition(log.count == 5 && log.filter { $0 == "POST /mobile/sessions" }.count == 1)
+        try await followUpWasQuiet(service, server, screen)
     }
 
     private static func failedSwapRefetchDrawsTheSwap() async throws {
@@ -158,6 +179,86 @@ enum SyncTests {
         unknown.alternateProjectName = "New"
         let drawn = unknown.switched(to: "new", in: nil)
         precondition(drawn.projectName == "New" && drawn.projectColor == nil && drawn.alternateProjectId == nil)
+        try await until { await server.log.count == 5 }
+        try await followUpWasQuiet(service, server, screen)
+    }
+
+    private static func revokedFollowUpSignsOut() async throws {
+        let (service, server, _, _) = try await setUp(server: "design")
+        await server.edit { $0.revokeAfterWrite = true }
+        try await service.runIntent { try await $0.setPaused(true, sessionID: "s") }
+        try await until { !SessionStore.isConnected }
+        precondition(SessionStore.lastError == ClockError.unauthorized.localizedDescription)
+    }
+
+    private static func partialRefetchRetriesWithoutAHint() async throws {
+        for path in ["/mobile/projects", "/mobile/sessions"] {
+            let (service, server, screen, sockets) = try await setUp(server: "design")
+            await server.edit {
+                $0.failNextRead = path
+                $0.laterSwitch = "writing"
+                $0.sessions[0].pausedMs = $0.sessions[0].startMs + 60_000
+            }
+            try await service.switchProject(id: "research", scope: scope)
+            try await until {
+                let state = await screen.state
+                return state.projectName == "Writing" && state.current?.paused == true
+            }
+            let log = await server.log
+            precondition(sockets.count == 0 && log.count == 5 && log.first == "POST /mobile/projects/switch")
+            precondition(Set(log.suffix(2)) == ["GET /mobile/sessions", "GET /mobile/projects"])
+            precondition(SessionStore.projects?.activeProjectId == "writing" && SessionStore.lastError == nil)
+        }
+    }
+
+    private static func supersededRefetchRetriesWithoutAHint() async throws {
+        let (service, server, screen, _) = try await setUp(server: "design")
+        let pushes = ["research", "writing"]
+        await server.edit {
+            $0.afterProjectRead = { server in
+                let index = await screen.history.count
+                guard index < pushes.count else { return }
+                server.projects = snapshot(pushes[index])
+                let state = ClockAttributes.ContentState.running(session(), scope: server.projects.current)
+                await screen.update("activity", to: state, staleDate: .now)
+            }
+        }
+        try await service.switchProject(id: "design", scope: scope)
+        try await until { await screen.history.count >= 3 }
+        let history = await screen.history
+        let log = await server.log
+        precondition(history == ["Research", "Writing", "Writing"] && SessionStore.projects?.activeProjectId == "writing")
+        precondition(log.count == 7 && log.first == "POST /mobile/projects/switch")
+        precondition(Set(log.suffix(2)) == ["GET /mobile/sessions", "GET /mobile/projects"])
+    }
+
+    private static func intentWaitsForItsFollowUp() async throws {
+        let (service, server, screen, _) = try await setUp(server: "design")
+        await server.edit {
+            $0.failNextRead = "/mobile/projects"
+            $0.laterSwitch = "writing"
+        }
+        try await service.runIntent { try await $0.switchProject(id: "research", scope: scope) }
+        let log = await server.log
+        let state = await screen.state
+        precondition(log.count == 5 && state.projectName == "Writing" && SessionStore.lastError == nil)
+    }
+
+    private static func intentLeavesNoRefreshInFlight() async throws {
+        let (service, server, _, _) = try await setUp(server: "design")
+        await server.edit {
+            $0.failNextRead = "/mobile/projects"
+            $0.projects = snapshot("research")
+            $0.delay = .seconds(1)
+        }
+        try await service.runIntent({ try await $0.setPaused(true, sessionID: "s") }, within: .milliseconds(100))
+        // Only the next foreground refresh should finish reading the new project.
+        precondition(SessionStore.projects?.activeProjectId == "design" && SessionStore.lastError == nil)
+        await server.edit { $0.delay = .zero }
+        let before = ContinuousClock.now
+        try await service.refresh()
+        precondition(ContinuousClock.now - before < .milliseconds(500))
+        precondition(SessionStore.projects?.activeProjectId == "research" && SessionStore.lastError == nil)
     }
 
     private static func startUploadsItsToken() async throws {
@@ -185,6 +286,58 @@ enum SyncTests {
         for other in others { _ = try await other.value }
         let count = await server.log.count
         precondition(count == 4 && SessionStore.projects?.activeProjectId == "writing")
+    }
+
+    private static func widgetReloads() async throws {
+        let (service, server, screen, _) = try await setUp(server: "design")
+        try await service.refresh()
+        var reloads = await screen.reloads
+        precondition(reloads == 1)
+        try await service.refresh()
+        reloads = await screen.reloads
+        let history = await screen.history
+        precondition(reloads == 1 && history == ["Design", "Design"])
+
+        await server.edit { $0.sessions[0].pausedMs = $0.sessions[0].startMs + 60_000 }
+        try await service.refresh()
+        reloads = await screen.reloads
+        precondition(reloads == 2 && SessionStore.active(at: .now)?.paused == true)
+
+        await server.edit { $0.projects = snapshot("research") }
+        try await service.refresh()
+        reloads = await screen.reloads
+        precondition(reloads == 3)
+
+        await server.edit { $0.failReads = true }
+        do {
+            try await service.refresh()
+            fatalError("Expected the refresh to fail")
+        } catch ClockError.unavailable {}
+        reloads = await screen.reloads
+        precondition(reloads == 4 && SessionStore.lastError != nil)
+        await server.edit { $0.failReads = false }
+        try await service.refresh()
+        reloads = await screen.reloads
+        precondition(reloads == 5 && SessionStore.lastError == nil)
+    }
+
+    private static func failedFirstPollReloadsOnce() async throws {
+        for revoked in [false, true] {
+            let (service, server, screen, _) = try await setUp(server: "design")
+            await server.edit {
+                $0.revoked = revoked
+                $0.failReads = !revoked
+            }
+            let expected: ClockError = revoked ? .unauthorized : .unavailable
+            do {
+                try await service.refresh()
+                fatalError("Expected the refresh to fail")
+            } catch let error as ClockError {
+                precondition(error == expected)
+            }
+            let reloads = await screen.reloads
+            precondition(reloads == 1 && SessionStore.lastError == expected.localizedDescription)
+        }
     }
 
     private static func actionOvertakesRefresh() async throws {
@@ -219,6 +372,8 @@ enum SyncTests {
         try await service.runIntent { try await $0.start() }
         let state = await screen.state
         precondition(state.current != nil && state.projectName == nil && state.alternateProjectId == nil)
+        try await until { await server.log.filter { $0.hasPrefix("GET ") }.count == 4 }
+        try await followUpWasQuiet(service, server, screen)
     }
 
     private static func repeatedPick() async throws {
@@ -274,6 +429,31 @@ enum SyncTests {
         try await until { replacement.isClosed }
     }
 
+    private static func unauthorizedWritesAndHours() async throws {
+        let (service, server, _, _) = try await setUp(server: "design")
+        await server.edit { $0.revoked = true }
+        do {
+            try await service.archiveProject(id: "design")
+            fatalError("Expected an unauthorized project request")
+        } catch ClockError.unauthorized {}
+        let log = await server.log
+        precondition(log == ["PATCH /mobile/projects/design"])
+        precondition(SessionStore.isConnected && SessionStore.lastError == nil)
+
+        for read in [true, false] {
+            let (service, server, _, _) = try await setUp(server: "design")
+            await server.edit { $0.revoked = true }
+            do {
+                if read { _ = try await service.hours(period: nil, work: nil) }
+                else { try await service.deleteEntry(id: "x", work: "") }
+                fatalError("Expected an unauthorized timesheet request")
+            } catch ClockError.unauthorized {}
+            let log = await server.log
+            precondition(log.count == 3 && !SessionStore.isConnected)
+            precondition(Set(log.dropFirst()) == ["GET /mobile/sessions", "GET /mobile/projects"])
+        }
+    }
+
     private static func revokedTokenSignsOut() async throws {
         let (service, server, screen, _) = try await setUp(server: "research")
         await server.edit { $0.revoked = true }
@@ -294,9 +474,12 @@ private actor FakeServer {
     var picks: [(String, Int64, Int64)] = []
     var followed: [String?] = []
     var failReads = false
+    var failNextRead: String?
+    var afterProjectRead: (@Sendable (isolated FakeServer) async -> Void)?
     var failWrites = false
     var writeDelay: Duration = .zero
     var revoked = false
+    var revokeAfterWrite = false
     var delay: Duration = .zero
     var laterSwitch: String?
     private(set) var log: [String] = []
@@ -322,15 +505,21 @@ private actor FakeServer {
         if revoked { return answer(Data(), 401) }
         if method == "GET" {
             if failReads { throw URLError(.timedOut) }
+            if failNextRead == path {
+                failNextRead = nil
+                throw URLError(.timedOut)
+            }
             // Read before the delay, so a slow reply is an old one.
             let data = path == "/mobile/projects" ? try JSONEncoder().encode(projects)
                 : try JSONEncoder().encode(SessionList(sessions: sessions))
+            if path == "/mobile/projects" { await afterProjectRead?(self) }
             if delay > .zero { try await Task.sleep(for: delay) }
             return answer(data)
         }
         if failWrites { throw URLError(.timedOut) }
         if writeDelay > .zero { try await Task.sleep(for: writeDelay) }
         let body = try JSONSerialization.jsonObject(with: request.httpBody ?? Data()) as! [String: Any]
+        if revokeAfterWrite { revoked = true }
         switch path {
         case "/mobile/sessions":
             change(body["action"] as! String, body["id"] as! String)
@@ -380,6 +569,8 @@ private actor FakeLockScreen: LockScreen {
     private var watching: Set<String>
     /// Every project drawn, in order.
     private(set) var history: [String] = []
+    private(set) var reloads = 0
+    private(set) var errorReloads = 0
 
     init(_ activities: [ShownActivity]) {
         self.activities = activities
@@ -415,5 +606,8 @@ private actor FakeLockScreen: LockScreen {
         }
     }
 
-    func reloadWidgets() {}
+    func reloadWidgets() {
+        reloads += 1
+        if SessionStore.lastError != nil { errorReloads += 1 }
+    }
 }

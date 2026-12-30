@@ -43,7 +43,7 @@ struct PhoneSession: Codable, Hashable, Sendable, Identifiable {
     }
 }
 
-struct SessionList: Codable, Sendable {
+struct SessionList: Codable, Equatable, Sendable {
     let sessions: [PhoneSession]
     /// Time worked since this phone's midnight on every device, merged, as start and end
     /// in milliseconds. Missing from servers that do not send it.
@@ -79,6 +79,43 @@ struct SessionList: Codable, Sendable {
         let minutes = Int(workedToday(at: date, calendar: calendar) / 60)
         guard minutes > 0, minutes > Int((session?.elapsed(at: date) ?? 0) / 60) else { return nil }
         return (minutes < 60 ? "\(minutes)m" : "\(minutes / 60)h \(minutes % 60)m") + " today"
+    }
+
+    struct Moment {
+        let date: Date
+        let session: PhoneSession?
+        let today: String?
+    }
+
+    func moments(from now: Date, everyMinute: Bool, calendar: Calendar = .current) -> [Moment] {
+        func moment(_ date: Date) -> Moment {
+            let session = resolved(at: date).first { $0.end == nil }
+            return Moment(date: date, session: session, today: todayLabel(at: date, beside: session, calendar: calendar))
+        }
+
+        var last = moment(now)
+        var dates: [Date] = []
+        if let session = last.session, session.deadline > now {
+            if everyMinute && !session.paused {
+                dates += stride(from: now.addingTimeInterval(60), to: session.deadline, by: 60)
+            }
+            dates.append(session.deadline)
+        }
+        // A day total left by a session that ran past midnight ends with the day of its deadline.
+        for day in [now, last.session?.deadline ?? now] {
+            if let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: day)) {
+                dates.append(midnight)
+            }
+        }
+
+        var result = [last]
+        for date in dates.sorted() {
+            let next = moment(date)
+            guard next.session != last.session || next.today != last.today else { continue }
+            result.append(next)
+            last = next
+        }
+        return result
     }
 
     func resolved(at date: Date) -> [PhoneSession] {

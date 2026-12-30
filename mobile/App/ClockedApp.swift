@@ -17,11 +17,6 @@ struct ClockedApp: App {
     }
 }
 
-extension Color {
-    static let clockAmber = Color(red: 0.96, green: 0.65, blue: 0.235)
-    static let clockInk = Color(red: 0.04, green: 0.043, blue: 0.063)
-}
-
 private struct ClockScreen: View {
     @Environment(\.scenePhase) private var phase
     @State private var connected = SessionStore.isConnected

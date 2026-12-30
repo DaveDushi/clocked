@@ -33,11 +33,7 @@ enum PhoneLogin {
         } catch ASWebAuthenticationSessionError.canceledLogin {
             return
         }
-        guard callback.scheme == scheme, callback.host() == "signin",
-              let items = URLComponents(url: callback, resolvingAgainstBaseURL: false)?.queryItems,
-              items.filter({ $0.name == "state" }).map(\.value) == [state],
-              items.filter({ $0.name == "code" }).count == 1,
-              let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty
+        guard let code = LoginCallback.code(from: callback, state: state, scheme: scheme)
         else { throw ClockError.signIn }
         try await ClockService.shared.exchange(code: code, verifier: verifier)
     }

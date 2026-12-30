@@ -12,11 +12,6 @@ struct ClockedWidgets: WidgetBundle {
     }
 }
 
-extension Color {
-    static let clockAmber = Color(red: 0.96, green: 0.65, blue: 0.24)
-    static let clockInk = Color(red: 0.04, green: 0.045, blue: 0.065)
-}
-
 struct ElapsedTime: View {
     let start: Date
     let deadline: Date
@@ -115,22 +110,16 @@ private struct ClockProvider: TimelineProvider {
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<ClockEntry>) -> Void) {
-        let current = entry(at: .now)
-        var entries = [current]
-        // The day total is plain text, so it needs an entry whenever it changes: each minute
-        // of running work, at the 8-hour limit and at midnight.
-        var changes: [Date] = []
-        if let session = current.session, session.deadline > current.date {
-            if !session.paused {
-                changes += stride(from: current.date.addingTimeInterval(60), to: session.deadline, by: 60)
-            }
-            changes.append(session.deadline)
+        let connected = SessionStore.isConnected
+        let hasError = SessionStore.lastError != nil
+        let project = SessionStore.projects?.current?.selected
+        // Only the small widget shows the day total while the session timer runs.
+        let moments = SessionStore.list?.moments(from: .now, everyMinute: context.family == .systemSmall)
+            ?? [SessionList.Moment(date: .now, session: nil, today: nil)]
+        let entries = moments.map { moment in
+            ClockEntry(date: moment.date, connected: connected, session: moment.session,
+                       hasError: hasError, project: project, today: moment.today)
         }
-        if let midnight = Calendar.current.date(byAdding: .day, value: 1,
-                                                to: Calendar.current.startOfDay(for: current.date)) {
-            changes.append(midnight)
-        }
-        entries += changes.sorted().map(entry(at:))
         completion(Timeline(entries: entries, policy: .never))
     }
 }

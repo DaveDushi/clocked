@@ -40,8 +40,10 @@ struct SessionTests {
         precondition(list.sessions[0].onBreak(true, atMs: 7000) == list.sessions[0])
         try dayTotal()
         print("Phone session tests passed")
+        LoginTests.run()
         try ProjectTests.run()
         try HoursTests.run()
+        try await ClockAPITests.run()
         try await LiveTests.run()
         try await SyncTests.run()
     }
@@ -71,5 +73,26 @@ struct SessionTests {
         let onBreak = SessionList(sessions: [paused], today: list.today).onBreak(false, atMs: ms(21))
         precondition(onBreak.today?.count == 2 && onBreak.workedToday(at: at(21.5), calendar: utc) == 5.5 * 3600)
         precondition(SessionList(sessions: []).todayLabel(at: at(12), beside: nil, calendar: utc) == nil)
+
+        let now = at(24).addingTimeInterval(-180)
+        let phone = SessionList(sessions: [running]).moments(from: now, everyMinute: true, calendar: utc)
+        precondition(phone.map(\.date) == [now, running.deadline, at(48)])
+        precondition(phone.map(\.today) == [nil, "4h 0m today", nil])
+        precondition(phone[0].session == running && phone[0].today == nil && phone[1].session == nil)
+
+        // At midnight the day total disappears until the running session ends.
+        let small = list.moments(from: now, everyMinute: true, calendar: utc)
+        precondition(small.map(\.date) == [now, now.addingTimeInterval(60), now.addingTimeInterval(120),
+                                           at(24), running.deadline, at(48)])
+        precondition(small.map(\.today) == ["8h 57m today", "8h 58m today", "8h 59m today", nil, "4h 0m today", nil])
+        let accessory = list.moments(from: now, everyMinute: false, calendar: utc)
+        precondition(accessory.map(\.date) == [now, at(24), running.deadline, at(48)])
+        let onPause = SessionList(sessions: [paused], today: list.today).moments(from: now, everyMinute: true, calendar: utc)
+        precondition(onPause.map(\.date) == [now, at(24), running.deadline])
+
+        let earlier = PhoneSession(id: "early", startMs: ms(14), endMs: nil, needsReview: false)
+        let day = SessionList(sessions: [earlier], today: list.today)
+        let end = day.moments(from: earlier.deadline.addingTimeInterval(-120), everyMinute: true, calendar: utc)
+        precondition(end.map(\.today) == ["12h 58m today", "12h 59m today", "13h 0m today", nil])
     }
 }
