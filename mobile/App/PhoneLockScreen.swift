@@ -46,18 +46,14 @@ actor PhoneLockScreen: LockScreen {
         await tokens.began(activity.id, shift: activity.attributes.sessionID)
         let updates = Task {
             // The first token can arrive before this starts listening.
-            if let token = activity.pushToken { await tokens.received(hex(token), for: activity.id) }
+            if let token = activity.pushToken { await tokens.received(token.hex, for: activity.id) }
             for await token in activity.pushTokenUpdates {
-                await tokens.received(hex(token), for: activity.id)
+                await tokens.received(token.hex, for: activity.id)
             }
         }
         for await state in activity.activityStateUpdates where state == .ended || state == .dismissed { break }
         updates.cancel()
         await tokens.ended(activity.id)
-    }
-
-    private static func hex(_ token: Data) -> String {
-        token.map { String(format: "%02x", $0) }.joined()
     }
 
     func reloadWidgets() {

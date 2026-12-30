@@ -40,6 +40,8 @@ targets:
         ClockedServer: https://$(CLOCKED_HOST)
         ClockedPushEnvironment: $(APS_ENVIRONMENT)
         NSSupportsLiveActivities: true
+        UIBackgroundModes: [fetch, remote-notification]
+        BGTaskSchedulerPermittedIdentifiers: [$(CLOCKED_ID).refresh]
         ITSAppUsesNonExemptEncryption: false
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true

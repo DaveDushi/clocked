@@ -23,15 +23,21 @@ struct PhoneSession: Codable, Hashable, Sendable, Identifiable {
     var deadline: Date { shiftStart.addingTimeInterval(8 * 3600) }
     var end: Date? { endMs.map { Date(timeIntervalSince1970: Double($0) / 1000) } }
 
+    /// When the eight hours are up. Nil if a damaged start is too large to add them to.
+    private var capMs: Int64? {
+        let (cap, overflow) = (shiftStartMs ?? startMs).addingReportingOverflow(28_800_000)
+        return overflow ? nil : cap
+    }
+
     func resolved(at date: Date) -> Self {
-        guard endMs == nil, date >= deadline else { return self }
-        return Self(id: id, startMs: startMs, endMs: pausedMs ?? ((shiftStartMs ?? startMs) + 28_800_000),
+        guard endMs == nil, date >= deadline, let capMs else { return self }
+        return Self(id: id, startMs: startMs, endMs: pausedMs ?? capMs,
                     needsReview: !paused, shiftId: shiftId, shiftStartMs: shiftStartMs, workedMs: workedMs)
     }
 
     /// What the server will return for a pause or resume, except that it gives a resumed session a new id.
     func onBreak(_ pause: Bool, atMs: Int64) -> Self {
-        guard endMs == nil, paused != pause, atMs < (shiftStartMs ?? startMs) + 28_800_000 else { return self }
+        guard endMs == nil, paused != pause, atMs < capMs ?? .max else { return self }
         guard let pausedMs else {
             var session = self
             session.pausedMs = max(startMs, atMs)
@@ -39,7 +45,7 @@ struct PhoneSession: Codable, Hashable, Sendable, Identifiable {
         }
         return Self(id: id, startMs: max(pausedMs, atMs), endMs: nil, needsReview: needsReview,
                     shiftId: shiftId ?? id, shiftStartMs: shiftStartMs ?? startMs,
-                    workedMs: (workedMs ?? 0) + pausedMs - startMs)
+                    workedMs: (workedMs ?? 0) + (pausedMs - startMs))
     }
 }
 
@@ -84,25 +90,34 @@ struct SessionList: Codable, Equatable, Sendable {
     struct Moment {
         let date: Date
         let session: PhoneSession?
-        let today: String?
+        /// Set while no timer runs, so the day total stands still.
+        var today: String?
+        /// Set while a session runs beside other time today. The day total counts up from here, so
+        /// the widget can keep it current without an entry for every minute.
+        var totalSince: Date?
     }
 
-    func moments(from now: Date, everyMinute: Bool, calendar: Calendar = .current) -> [Moment] {
+    /// The dates at which what the widget shows changes in a way it cannot count by itself.
+    /// Apple asks for entries at least five minutes apart, and hundreds may leave only the placeholder, so keep it a handful.
+    func moments(from now: Date, calendar: Calendar = .current) -> [Moment] {
         func moment(_ date: Date) -> Moment {
             let session = resolved(at: date).first { $0.end == nil }
-            return Moment(date: date, session: session, today: todayLabel(at: date, beside: session, calendar: calendar))
+            guard let session, !session.paused else {
+                return Moment(date: date, session: session, today: todayLabel(at: date, beside: session, calendar: calendar))
+            }
+            let total = workedToday(at: date, calendar: calendar)
+            // Both grow together, so what holds now holds until midnight or the deadline.
+            guard total - session.elapsed(at: date) >= 60 else { return Moment(date: date, session: session) }
+            return Moment(date: date, session: session, totalSince: date.addingTimeInterval(-total))
         }
 
         var last = moment(now)
         var dates: [Date] = []
-        if let session = last.session, session.deadline > now {
-            if everyMinute && !session.paused {
-                dates += stride(from: now.addingTimeInterval(60), to: session.deadline, by: 60)
-            }
-            dates.append(session.deadline)
-        }
+        // A deadline more than a day away comes from a damaged start.
+        let deadline = last.session.map(\.deadline).flatMap { $0 > now && $0 < now.addingTimeInterval(86_400) ? $0 : nil }
+        if let deadline { dates.append(deadline) }
         // A day total left by a session that ran past midnight ends with the day of its deadline.
-        for day in [now, last.session?.deadline ?? now] {
+        for day in [now, deadline ?? now] {
             if let midnight = calendar.date(byAdding: .day, value: 1, to: calendar.startOfDay(for: day)) {
                 dates.append(midnight)
             }
@@ -111,11 +126,19 @@ struct SessionList: Codable, Equatable, Sendable {
         var result = [last]
         for date in dates.sorted() {
             let next = moment(date)
-            guard next.session != last.session || next.today != last.today else { continue }
+            guard next.session != last.session || next.today != last.today
+                    || (next.totalSince == nil) != (last.totalSince == nil) else { continue }
             result.append(next)
             last = next
         }
         return result
+    }
+
+    /// When the widget should ask again by itself, in case a load failed or the app never ran.
+    /// WidgetKit allows a widget that is looked at often 40 to 70 reloads a day. An eight-hour
+    /// session and the hours around it take about 32, which leaves room for real changes.
+    static func reload(after now: Date, idle: Bool) -> Date {
+        now.addingTimeInterval(idle ? 3600 : 1800)
     }
 
     func resolved(at date: Date) -> [PhoneSession] {

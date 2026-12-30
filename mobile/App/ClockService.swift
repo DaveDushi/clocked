@@ -52,6 +52,9 @@ actor ClockService {
     private let api: ClockAPI
     private let openSocket: @Sendable (URLRequest) -> any LiveSocket
     private var tokens: ActivityTokens?
+    private var push: PushToken?
+    /// What iOS last reported as this phone's own push token.
+    private var pushToken: String?
     private var listener: Task<Void, Never>?
     private var listeningID: UUID?
     private var connection: LiveConnection?
@@ -135,6 +138,7 @@ actor ClockService {
         SessionStore.accountEmail = email
         reloadedAt = nil
         try await publish(list, try? latest.projects.get())
+        Task { await self.uploadPushToken() }
     }
 
     func disconnect() async throws {
@@ -142,6 +146,8 @@ actor ClockService {
         defer { leave() }
         revision += 1
         fetching?.cancel()
+        await push?.remove()
+        push = nil
         if SessionStore.accountEmail != nil {
             do { try await api.revoke(DeviceToken.read()) }
             catch ClockError.unauthorized { /* Already signed out locally. */ }
@@ -196,20 +202,34 @@ actor ClockService {
     /// follow-up refresh in flight that could delay the next foreground refresh.
     func runIntent(_ action: @Sendable (ClockService) async throws -> Void,
                    within limit: Duration = .seconds(3)) async throws {
+        await (try await perform(action, within: limit))?.value
+    }
+
+    /// Runs `action` and returns what is still on its way to the server: the push token of a Live
+    /// Activity it started and any follow-up refresh. The caller keeps the app running until that
+    /// ends, which `limit` bounds.
+    func perform(_ action: @Sendable (ClockService) async throws -> Void,
+                 within limit: Duration = .seconds(3)) async throws -> Task<Void, Never>? {
         try await action(self)
         let deadline = ContinuousClock.now + limit
+        var upload: (shift: String, tokens: ActivityTokens)?
         if let shift = unregistered, let tokens {
             unregistered = nil
-            _ = await tokens.uploaded(shift, within: limit)
+            upload = (shift, tokens)
         }
-        guard let retry = followUp else { return }
+        let retry = followUp
         followUp = nil
-        let timer = Task {
-            try? await Task.sleep(until: deadline, clock: .continuous)
-            if !Task.isCancelled { await self.cancelRefresh() }
+        guard upload != nil || retry != nil else { return nil }
+        return Task { [upload] in
+            if let upload { _ = await upload.tokens.uploaded(upload.shift, within: limit) }
+            guard let retry else { return }
+            let timer = Task {
+                try? await Task.sleep(until: deadline, clock: .continuous)
+                if !Task.isCancelled { await self.cancelRefresh() }
+            }
+            await retry.value
+            timer.cancel()
         }
-        await retry.value
-        timer.cancel()
     }
 
     /// iOS wakes the app in the background when an activity gets a new push token.
@@ -230,6 +250,24 @@ actor ClockService {
         if let tokens { await screen.watch(tokens) }
     }
 
+    /// iOS reports the token at launch and whenever it changes.
+    func receivedPushToken(_ token: String) async {
+        pushToken = token
+        await uploadPushToken()
+    }
+
+    private func uploadPushToken() async {
+        guard SessionStore.isConnected, let pushToken, let credential = try? DeviceToken.read() else { return }
+        if push?.credential != credential {
+            push = PushToken(credential: credential) { [api] in try await api.registerPush($0, credential: credential) }
+        }
+        await push?.received(pushToken)
+    }
+
+    /// Call when the app comes to the front. Its next refresh then reloads the widgets even if
+    /// nothing changed, which is free for an open app and repairs one that missed a reload.
+    func cameToFront() { reloadedAt = nil }
+
     /// Returns whether both projects and sessions are now up to date. A request made during another
     /// refresh runs once more after it.
     @discardableResult
@@ -243,13 +281,32 @@ actor ClockService {
         return try await refreshes.run { try await self.performRefresh(reporting: reporting) }
     }
 
+    /// For a push or app refresh with the app closed, which iOS gives about 30 seconds. Returns
+    /// whether anything changed. A failure is not shown and is left for the next run.
+    @discardableResult
+    func refreshInBackground(within limit: Duration = .seconds(25)) async -> Bool {
+        guard SessionStore.isConnected else { return false }
+        let before = (SessionStore.list, SessionStore.projects)
+        let timer = Task {
+            try await Task.sleep(for: limit)
+            await self.cancelRefresh()
+        }
+        defer { timer.cancel() }
+        await withTaskCancellationHandler {
+            _ = try? await refreshes.run { try await self.performRefresh(reporting: false, background: true) }
+        } onCancel: {
+            Task { await self.cancelRefresh() }
+        }
+        return before != (SessionStore.list, SessionStore.projects)
+    }
+
     /// Requests in flight when iOS suspends the app would only delay the refresh made on return.
     func cancelRefresh() async {
         fetching?.cancel()
         await refreshes.cancel()
     }
 
-    private func performRefresh(reporting: Bool) async throws -> Bool {
+    private func performRefresh(reporting: Bool, background: Bool = false) async throws -> Bool {
         while !Task.isCancelled {
             await enter()
             let version = revision
@@ -278,12 +335,13 @@ actor ClockService {
             var failure: ClockError?
             if case .failure(let error) = latest.sessions { failure = error as? ClockError ?? .unavailable }
             let recording = failure != nil && (reporting || failure == .unauthorized)
-            try await publish(list, projects, willRecordError: recording)
+            try await publish(list, projects, willRecordError: recording, background: background)
             if let failure {
                 guard recording else { throw failure }
                 throw try await record(failure)
             }
             Task { [tokens] in await tokens?.retry() }
+            Task { await self.uploadPushToken() }
             if projects != nil { await connection?.refreshed() }
             return projects != nil
         }
@@ -432,7 +490,7 @@ actor ClockService {
         case project(ClockAPI.ProjectChange, scope: String?)
     }
 
-    /// Sends one change, then draws what the server holds rather than what this phone last saw.
+    /// Sends one change and draws the reply, then draws what the server holds rather than what this phone last saw.
     /// Once the change itself succeeded, a failed refetch does not undo it.
     private func act(_ action: Action, settling drawn: BreakChange? = nil) async throws {
         await enter()
@@ -443,6 +501,7 @@ actor ClockService {
         var list: SessionList?
         var reply: ClockAPI.ProjectReply?
         var workspace: String?
+        let before = await screen.shown()
         switch action {
         case .session(var change):
             do {
@@ -465,6 +524,11 @@ actor ClockService {
         case .project(let change, let scope):
             reply = try await api.updateProject(change, token: token.get())
             workspace = scope
+        }
+        // Draw the reply without waiting for the refetch, unless a push redrew the activity during
+        // the request. That push can be newer than the reply.
+        if await screen.shown() == before {
+            try await publish(list, nil, confirmed: reply, in: workspace)
         }
         await connection?.refreshed()
         let latest = await fetchLatest(token: try token.get(), timeout: 5)
@@ -509,6 +573,7 @@ actor ClockService {
         listener = nil
         await tokens?.reset()
         tokens = nil
+        push = nil
         breaks = []
         confirmed = nil
         try SessionStore.save(nil)
@@ -523,9 +588,11 @@ actor ClockService {
     }
 
     /// Saves and draws what a request returned. Nil means that part could not be loaded.
+    /// With the app closed, WidgetKit counts every reload and iOS refuses to start a Live Activity,
+    /// so `background` leaves the repair reload and a missing activity to the next foreground refresh.
     private func publish(_ list: SessionList?, _ projects: ProjectSnapshot?,
                          confirmed: ClockAPI.ProjectReply? = nil, in workspace: String? = nil,
-                         willRecordError: Bool = false) async throws {
+                         willRecordError: Bool = false, background: Bool = false) async throws {
         var changed = false
         if let projects {
             if projects != SessionStore.projects {
@@ -546,7 +613,7 @@ actor ClockService {
             try SessionStore.save(next)
         }
         // Periodically repair widgets that missed a reload, even if the cache is unchanged.
-        let overdue = reloadedAt.map { ContinuousClock.now - $0 > .seconds(600) } ?? true
+        let overdue = !background && reloadedAt.map { ContinuousClock.now - $0 > .seconds(600) } ?? true
         if !willRecordError && (changed || overdue) { await reloadWidgets() }
 
         let cached = SessionStore.projects
@@ -574,7 +641,7 @@ actor ClockService {
             state.current = session
             await screen.update(activity.id, to: state, staleDate: session.deadline)
         }
-        if let active, list != nil, !running {
+        if let active, list != nil, !running, !background {
             let shift = active.shiftId ?? active.id
             let attributes = ClockAttributes(sessionID: shift, start: active.shiftStart, deadline: active.deadline)
             do {

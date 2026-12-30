@@ -3,7 +3,7 @@ import Foundation
 
 #if !WIDGET_EXTENSION
 private func inApp(_ action: @escaping @Sendable (ClockService) async throws -> Void) async throws {
-    try await ClockService.shared.runIntent(action)
+    try await ClockService.intent(action)
 }
 #endif
 

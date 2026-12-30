@@ -3,7 +3,7 @@ import SwiftUI
 struct HoursScreen: View {
     let hasRunningSession: Bool
 
-    private struct Query: Equatable {
+    private struct Query: Hashable {
         /// nil is the current month in the timesheet's time zone.
         var period: String?
         /// nil is every hour, "" is personal time, otherwise a team id.
@@ -26,6 +26,8 @@ struct HoursScreen: View {
     @State private var query = Query()
     @State private var loaded: Query?
     @State private var hours: Hours?
+    /// Months loaded in this run of the app, drawn while a fresh copy loads. Memory only.
+    @State private var cache: [Query: Hours] = [:]
     @State private var teams: [Hours.Team] = []
     @State private var current: String?
     @State private var message: String?
@@ -40,7 +42,11 @@ struct HoursScreen: View {
     @State private var visible = false
 
     private var isCombined: Bool { query.work == nil && !teams.isEmpty }
-    private var shown: Hours? { loaded == query ? hours : nil }
+    private var shown: Hours? { loaded == query ? hours : cache[query] }
+    /// The hours on screen are an earlier copy and the fresh one has not arrived.
+    private var stale: Bool { loaded != query && cache[query] != nil }
+    /// What the day screen and the entry form read. It differs from `hours` only while a kept copy is shown.
+    private var front: Hours? { shown ?? hours }
     private var currentPeriod: String {
         if let current { return current }
         let now = Calendar(identifier: .gregorian).dateComponents([.year, .month], from: .now)
@@ -78,16 +84,19 @@ struct HoursScreen: View {
             .toolbar(.hidden, for: .navigationBar)
             .refreshable { await load() }
             .navigationDestination(for: String.self) { date in
-                if let hours {
+                if let hours = front {
                     DayScreen(date: date, hours: hours, isCombined: isCombined, message: message,
-                              notice: notice, outdated: outdated, retry: load, open: open)
+                              notice: notice, outdated: outdated || stale, retry: load, open: open)
                 }
             }
         }
         .sheet(item: $editing) { editing in
-            if let hours {
+            if let hours = front {
                 EntryEditor(draft: editing.draft, hours: hours, work: editing.work, onSaved: saved,
-                            onUncertain: { Task { await load() } })
+                            onUncertain: {
+                                cache.removeAll()
+                                Task { await load() }
+                            })
             }
         }
         .onChange(of: query.work) { notice = nil }
@@ -145,7 +154,7 @@ struct HoursScreen: View {
                     }
                     .fontWeight(.medium)
                     .frame(minHeight: 44)
-                    .disabled(outdated)
+                    .disabled(outdated || stale)
                 }
                 if let hint { Text(hint).foregroundStyle(.secondary) }
             }
@@ -154,12 +163,13 @@ struct HoursScreen: View {
     }
 
     private func open(_ entry: EntryDraft) {
-        guard let work = hours?.editWork else { return }
+        guard let work = front?.editWork else { return }
         notice = nil
         editing = Editing(draft: entry, work: work)
     }
 
     private func saved(month: String, text: String) {
+        cache.removeAll()
         notice = text
         outdated = true
         settled = loads
@@ -298,6 +308,8 @@ struct HoursScreen: View {
             guard !Task.isCancelled, request == query, version > settled else { return }
             settled = version
             hours = result
+            if cache.count >= 12 { cache.removeAll() }
+            cache[request] = result
             teams = result.teams
             current = String(result.today.prefix(7))
             loaded = request

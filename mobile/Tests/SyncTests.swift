@@ -19,6 +19,7 @@ enum SyncTests {
     static func run() async throws {
         defer { UserDefaults.standard.removePersistentDomain(forName: SessionStore.testGroup) }
         try await actionsDrawTheServersProject()
+        try await repliesDrawBeforeTheRefetch()
         try await breaksDrawBeforeTheServerAnswers()
         try await failedBreakIsUndone()
         try await failedRefetchKeepsWhatIsShown()
@@ -29,8 +30,10 @@ enum SyncTests {
         try await intentWaitsForItsFollowUp()
         try await intentLeavesNoRefreshInFlight()
         try await startUploadsItsToken()
+        try await startReturnsBeforeItsTokenUpload()
         try await refreshesOverlap()
         try await widgetReloads()
+        try await backgroundRefreshes()
         try await failedFirstPollReloadsOnce()
         try await actionOvertakesRefresh()
         try await hintsRefresh()
@@ -39,6 +42,8 @@ enum SyncTests {
         try await quickPicksKeepTheirOrder()
         try await secondPushWins()
         try await switchAccounts()
+        try await pushTokenFollowsTheAccount()
+        try await pushTokenRetries()
         try await unauthorizedWritesAndHours()
         try await revokedTokenSignsOut()
         print("Sync tests passed")
@@ -101,6 +106,68 @@ enum SyncTests {
         state = await screen.state
         let sent = await server.switches
         precondition(state.projectName == "Writing" && sent == ["team/research"])
+    }
+
+    private static func repliesDrawBeforeTheRefetch() async throws {
+        // Clock in. The phone last saw Design and the laptop has moved to Research.
+        do {
+            let (service, server, screen, _) = try await setUp(server: "research", running: false)
+            await server.edit { $0.delay = .milliseconds(400) }
+            let tap = Task { try await service.start() }
+            try await until { await screen.shown().count == 1 }
+            let early = await screen.state
+            // Drawn from the reply alone, without a project from the old cache.
+            precondition(early.current != nil && early.projectName == nil && SessionStore.active(at: .now) != nil)
+            precondition(SessionStore.projects?.activeProjectId == "design")
+            try await tap.value
+            let state = await screen.state
+            precondition(state.projectName == "Research" && SessionStore.projects?.activeProjectId == "research")
+        }
+        // Clock out.
+        do {
+            let (service, server, screen, _) = try await setUp(server: "research")
+            await server.edit { $0.delay = .milliseconds(400) }
+            let tap = Task { try await service.stop(sessionID: "s") }
+            try await until { await screen.shown().isEmpty }
+            precondition(SessionStore.active(at: .now) == nil && SessionStore.projects?.activeProjectId == "design")
+            try await tap.value
+            precondition(SessionStore.projects?.activeProjectId == "research")
+        }
+        // A swap shows the project the reply names, then whatever the server holds.
+        do {
+            let (service, server, screen, _) = try await setUp(server: "design")
+            await server.edit {
+                $0.delay = .milliseconds(400)
+                $0.laterSwitch = "writing"
+            }
+            let tap = Task { try await service.switchProject(id: "research", scope: scope) }
+            try await until { await screen.state.projectName == "Research" }
+            precondition(SessionStore.projects?.activeProjectId == "research")
+            try await tap.value
+            let state = await screen.state
+            let log = await server.log
+            precondition(state.projectName == "Writing" && SessionStore.projects?.activeProjectId == "writing")
+            precondition(log.count == 3)
+        }
+        // A failed refetch does not hide a change the server confirmed.
+        do {
+            let (service, server, _, _) = try await setUp(server: "design", running: false)
+            await server.edit { $0.failReads = true }
+            try await service.start()
+            precondition(SessionStore.active(at: .now) != nil && SessionStore.lastError == nil)
+        }
+        // A push that lands during the request may be newer than the reply, so only the refetch is drawn.
+        do {
+            let (service, server, screen, _) = try await setUp(server: "design")
+            await server.edit { $0.writeDelay = .milliseconds(200) }
+            let tap = Task { try await service.setPaused(true, sessionID: "s") }
+            try await until { await server.log.count == 1 }
+            await screen.update("activity", to: .running(session(), scope: snapshot("writing").current), staleDate: .now)
+            try await tap.value
+            let history = await screen.history
+            // The break drawn at the tap, the push, then the refetch.
+            precondition(history == ["Design", "Writing", "Design"])
+        }
     }
 
     private static func breaksDrawBeforeTheServerAnswers() async throws {
@@ -216,18 +283,19 @@ enum SyncTests {
         let pushes = ["research", "writing"]
         await server.edit {
             $0.afterProjectRead = { server in
-                let index = await screen.history.count
-                guard index < pushes.count else { return }
+                // The reply to the swap is drawn first, before any read.
+                let index = await screen.history.count - 1
+                guard index >= 0, index < pushes.count else { return }
                 server.projects = snapshot(pushes[index])
                 let state = ClockAttributes.ContentState.running(session(), scope: server.projects.current)
                 await screen.update("activity", to: state, staleDate: .now)
             }
         }
         try await service.switchProject(id: "design", scope: scope)
-        try await until { await screen.history.count >= 3 }
+        try await until { await screen.history.count >= 4 }
         let history = await screen.history
         let log = await server.log
-        precondition(history == ["Research", "Writing", "Writing"] && SessionStore.projects?.activeProjectId == "writing")
+        precondition(history == ["Design", "Research", "Writing", "Writing"] && SessionStore.projects?.activeProjectId == "writing")
         precondition(log.count == 7 && log.first == "POST /mobile/projects/switch")
         precondition(Set(log.suffix(2)) == ["GET /mobile/sessions", "GET /mobile/projects"])
     }
@@ -274,6 +342,29 @@ enum SyncTests {
         precondition(ContinuousClock.now - before < .seconds(1))
     }
 
+    private static func startReturnsBeforeItsTokenUpload() async throws {
+        let (service, server, screen, _) = try await setUp(server: "research", running: false)
+        let sending = try await service.perform { try await $0.start() }
+        let state = await screen.state
+        var uploads = await server.uploads
+        // The fake issues the push token 150 ms after the activity starts.
+        precondition(state.current != nil && uploads.isEmpty && sending != nil)
+        await sending!.value
+        uploads = await server.uploads
+        precondition(uploads.count == 1 && uploads[0]["shiftId"] == state.current!.id)
+        // Nothing was started this time, so there is nothing to wait for.
+        let none = try await service.perform { try await $0.setPaused(true, sessionID: state.current!.id) }
+        precondition(none == nil)
+
+        // A failed refetch leaves a follow-up, which the caller waits for in the same way.
+        await server.edit { $0.failNextRead = "/mobile/projects" }
+        let retry = try await service.perform { try await $0.setPaused(false, sessionID: state.current!.id) }
+        precondition(retry != nil)
+        await retry!.value
+        let log = await server.log
+        precondition(Set(log.suffix(2)) == ["GET /mobile/sessions", "GET /mobile/projects"])
+    }
+
     private static func refreshesOverlap() async throws {
         let (service, server, _, _) = try await setUp(server: "research")
         await server.edit { $0.delay = .milliseconds(200) }
@@ -298,15 +389,23 @@ enum SyncTests {
         let history = await screen.history
         precondition(reloads == 1 && history == ["Design", "Design"])
 
+        // Opening the app repairs a widget that missed a reload. Staying open does not repeat it.
+        await service.cameToFront()
+        for _ in 0..<2 {
+            try await service.refresh()
+            reloads = await screen.reloads
+            precondition(reloads == 2)
+        }
+
         await server.edit { $0.sessions[0].pausedMs = $0.sessions[0].startMs + 60_000 }
         try await service.refresh()
         reloads = await screen.reloads
-        precondition(reloads == 2 && SessionStore.active(at: .now)?.paused == true)
+        precondition(reloads == 3 && SessionStore.active(at: .now)?.paused == true)
 
         await server.edit { $0.projects = snapshot("research") }
         try await service.refresh()
         reloads = await screen.reloads
-        precondition(reloads == 3)
+        precondition(reloads == 4)
 
         await server.edit { $0.failReads = true }
         do {
@@ -314,11 +413,70 @@ enum SyncTests {
             fatalError("Expected the refresh to fail")
         } catch ClockError.unavailable {}
         reloads = await screen.reloads
-        precondition(reloads == 4 && SessionStore.lastError != nil)
+        precondition(reloads == 5 && SessionStore.lastError != nil)
         await server.edit { $0.failReads = false }
         try await service.refresh()
         reloads = await screen.reloads
-        precondition(reloads == 5 && SessionStore.lastError == nil)
+        precondition(reloads == 6 && SessionStore.lastError == nil)
+    }
+
+    private static func backgroundRefreshes() async throws {
+        let (service, server, screen, _) = try await setUp(server: "design")
+        // Nothing changed, so not even the repair of a fresh process reloads the widgets.
+        var changed = await service.refreshInBackground()
+        var reloads = await screen.reloads
+        precondition(!changed && reloads == 0)
+        await server.edit { $0.projects = snapshot("research") }
+        changed = await service.refreshInBackground()
+        reloads = await screen.reloads
+        let state = await screen.state
+        precondition(changed && reloads == 1 && state.projectName == "Research")
+
+        // Being offline is not worth an error on the widget, and a refresh cannot outlive its time.
+        await server.edit { $0.failReads = true }
+        changed = await service.refreshInBackground()
+        reloads = await screen.reloads
+        precondition(!changed && reloads == 1 && SessionStore.lastError == nil)
+        await server.edit {
+            $0.failReads = false
+            $0.projects = snapshot("writing")
+            $0.delay = .seconds(5)
+        }
+        let began = ContinuousClock.now
+        changed = await service.refreshInBackground(within: .milliseconds(100))
+        precondition(!changed && ContinuousClock.now - began < .seconds(2))
+        // iOS ends an app refresh early by cancelling it.
+        let run = Task { await service.refreshInBackground() }
+        try await Task.sleep(for: .milliseconds(50))
+        run.cancel()
+        changed = await run.value
+        precondition(!changed && ContinuousClock.now - began < .seconds(2))
+        await server.edit { $0.delay = .zero }
+        try await service.refresh()
+        reloads = await screen.reloads
+        precondition(reloads == 2 && SessionStore.projects?.activeProjectId == "writing")
+
+        // iOS starts a Live Activity only for an open app or a button.
+        do {
+            let (service, server, screen, _) = try await setUp(server: "design", running: false)
+            await server.edit { $0.sessions = [session()] }
+            let changed = await service.refreshInBackground()
+            var shown = await screen.shown()
+            precondition(changed && shown.isEmpty && SessionStore.active(at: .now) != nil && SessionStore.lastError == nil)
+            try await service.refresh()
+            shown = await screen.shown()
+            precondition(shown.count == 1)
+        }
+        // A phone revoked on the web signs out without being opened.
+        do {
+            let (service, server, screen, _) = try await setUp(server: "design")
+            await server.edit { $0.revoked = true }
+            let changed = await service.refreshInBackground()
+            let reloads = await screen.reloads
+            precondition(changed && !SessionStore.isConnected && reloads == 1)
+            let again = await service.refreshInBackground()
+            precondition(!again)
+        }
     }
 
     private static func failedFirstPollReloadsOnce() async throws {
@@ -429,6 +587,65 @@ enum SyncTests {
         try await until { replacement.isClosed }
     }
 
+    private static func pushTokenFollowsTheAccount() async throws {
+        let (service, server, _, _) = try await setUp(server: "design")
+        await service.receivedPushToken("aa")
+        await service.receivedPushToken("aa")
+        try await service.refresh()
+        var pushes = await server.pushes
+        precondition(pushes == ["aa clk_test sandbox"])
+        await service.receivedPushToken("bb")
+        try await service.exchange(code: "new", verifier: "test")
+        try await until { await server.pushes.count == 3 }
+        try await service.disconnect()
+        pushes = await server.pushes
+        precondition(pushes == ["aa clk_test sandbox", "bb clk_test sandbox", "bb new sandbox", "removed new"])
+        let log = await server.log
+        precondition(log.suffix(2) == ["DELETE /mobile/push", "POST /mobile/disconnect"])
+        // Signed out, a new token has nowhere to go.
+        await service.receivedPushToken("cc")
+        let after = await server.log.count
+        precondition(after == log.count)
+    }
+
+    private static func pushTokenRetries() async throws {
+        // A server without the route is no error to anyone, and is not asked again at every refresh.
+        let (service, server, screen, _) = try await setUp(server: "design")
+        await server.edit { $0.hasPush = false }
+        await service.receivedPushToken("aa")
+        for _ in 0..<3 { try await service.refresh() }
+        try await Task.sleep(for: .milliseconds(50))
+        let asked = await server.log.filter { $0 == "POST /mobile/push" }.count
+        let flagged = await screen.errorReloads
+        precondition(asked == 1 && flagged == 0 && SessionStore.lastError == nil)
+
+        await server.edit { $0.hasPush = true }
+        let push = PushToken(credential: "clk_test", pause: .milliseconds(100)) { token in
+            let current = await server.hasPush
+            guard current else { throw ClockError.unavailable }
+            await server.edit { $0.pushes.append(token ?? "removed") }
+        }
+        await server.edit { $0.hasPush = false }
+        await push.received("aa")
+        await server.edit { $0.hasPush = true }
+        await push.retry()
+        var pushes = await server.pushes
+        precondition(pushes.isEmpty)
+        try await Task.sleep(for: .milliseconds(150))
+        await push.retry()
+        await push.retry()
+        // A new token does not wait for the old one's pause.
+        await server.edit { $0.hasPush = false }
+        await push.received("bb")
+        await server.edit { $0.hasPush = true }
+        await push.received("cc")
+        await push.remove()
+        await push.received("dd")
+        pushes = await server.pushes
+        precondition(pushes == ["aa", "cc", "removed"])
+        precondition(Data([0, 171, 255]).hex == "00abff")
+    }
+
     private static func unauthorizedWritesAndHours() async throws {
         let (service, server, _, _) = try await setUp(server: "design")
         await server.edit { $0.revoked = true }
@@ -482,6 +699,8 @@ private actor FakeServer {
     var revokeAfterWrite = false
     var delay: Duration = .zero
     var laterSwitch: String?
+    var hasPush = true
+    var pushes: [String] = []
     private(set) var log: [String] = []
     private(set) var switches: [String] = []
     private(set) var uploads: [[String: String]] = []
@@ -503,6 +722,13 @@ private actor FakeServer {
         if path == "/mobile/exchange" { return answer(Data(#"{"token":"new","email":"test@example.invalid"}"#.utf8)) }
         if path == "/mobile/disconnect" { return answer(Data(), 204) }
         if revoked { return answer(Data(), 401) }
+        if path == "/mobile/push" {
+            guard hasPush else { return answer(Data(), 404) }
+            let device = request.value(forHTTPHeaderField: "Authorization")!.replacingOccurrences(of: "Bearer ", with: "")
+            let sent = try request.httpBody.map { try JSONDecoder().decode([String: String].self, from: $0) }
+            pushes.append(sent.map { $0["token"]! + " " + device + " " + $0["environment"]! } ?? "removed " + device)
+            return answer(Data(#"{"ok":true}"#.utf8))
+        }
         if method == "GET" {
             if failReads { throw URLError(.timedOut) }
             if failNextRead == path {

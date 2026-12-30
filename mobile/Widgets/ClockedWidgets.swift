@@ -17,10 +17,42 @@ struct ElapsedTime: View {
     let deadline: Date
 
     var body: some View {
-        Text(timerInterval: start...deadline, countsDown: false)
+        // A range that ends before it starts would crash the widget.
+        Text(timerInterval: start...max(start, deadline), countsDown: false)
             .monospacedDigit()
             .lineLimit(1)
             .minimumScaleFactor(0.65)
+    }
+}
+
+/// "3h 11m today", kept current by the system. It redraws an archived copy of the widget and cannot
+/// load a format style defined here, so this uses only Apple's own.
+private struct DayTotal: View {
+    let since: Date
+    let date: Date
+    let trailing: Bool
+
+    private static let style = Date.ComponentsFormatStyle(style: .narrow, fields: [.hour, .minute])
+
+    private var ticking: Text {
+        let worked: TimeDataSource<Range<Date>> = .dateRange(startingAt: since)
+        return Text("\(worked, format: Self.style) today")
+    }
+
+    /// The most the total can read in the next hour, by when the widget has asked for a new timeline.
+    private var widest: String {
+        let hours = max(0, (date.timeIntervalSince(since) / 3600).rounded(.down)) + 1
+        return Self.style.format(since..<since.addingTimeInterval(hours * 3600 + 59 * 60)) + " today"
+    }
+
+    var body: some View {
+        // In a widget the ticking text fills whatever width it is given, so a hidden copy sizes it.
+        Text(widest)
+            .fixedSize()
+            .hidden()
+            .overlay(alignment: trailing ? .trailing : .leading) {
+                ticking.multilineTextAlignment(trailing ? .trailing : .leading)
+            }
     }
 }
 
@@ -90,6 +122,8 @@ private struct ClockEntry: TimelineEntry {
     var project: ClockProject?
     /// The day's time on every device, when it is more than this session's.
     var today: String?
+    /// Where that time counts up from while the session runs. `today` is then nil.
+    var totalSince: Date?
 }
 
 private struct ClockProvider: TimelineProvider {
@@ -97,30 +131,30 @@ private struct ClockProvider: TimelineProvider {
         ClockEntry(date: .now, connected: true, session: nil, hasError: false)
     }
 
-    private func entry(at date: Date) -> ClockEntry {
-        let session = SessionStore.active(at: date)
-        return ClockEntry(date: date, connected: SessionStore.isConnected,
-                          session: session, hasError: SessionStore.lastError != nil,
-                          project: SessionStore.projects?.current?.selected,
-                          today: SessionStore.list?.todayLabel(at: date, beside: session))
+    /// Never empty. A store that cannot be read gives one entry that asks to open Clocked.
+    private func entries(from now: Date) -> [ClockEntry] {
+        let connected = SessionStore.isConnected
+        let list = SessionStore.list
+        // Signed in without a readable list says nothing about whether a session is running.
+        let hasError = SessionStore.lastError != nil || (connected && list == nil)
+        let project = SessionStore.projects?.current?.selected
+        let moments = list?.moments(from: now) ?? [SessionList.Moment(date: now, session: nil)]
+        return moments.map { moment in
+            ClockEntry(date: moment.date, connected: connected, session: moment.session, hasError: hasError,
+                       project: project, today: moment.today, totalSince: moment.totalSince)
+        }
     }
 
     func getSnapshot(in context: Context, completion: @escaping (ClockEntry) -> Void) {
-        completion(context.isPreview ? placeholder(in: context) : entry(at: .now))
+        let shown = context.isPreview ? nil : entries(from: .now).first
+        completion(shown ?? placeholder(in: context))
     }
 
     func getTimeline(in context: Context, completion: @escaping (Timeline<ClockEntry>) -> Void) {
-        let connected = SessionStore.isConnected
-        let hasError = SessionStore.lastError != nil
-        let project = SessionStore.projects?.current?.selected
-        // Only the small widget shows the day total while the session timer runs.
-        let moments = SessionStore.list?.moments(from: .now, everyMinute: context.family == .systemSmall)
-            ?? [SessionList.Moment(date: .now, session: nil, today: nil)]
-        let entries = moments.map { moment in
-            ClockEntry(date: moment.date, connected: connected, session: moment.session,
-                       hasError: hasError, project: project, today: moment.today)
-        }
-        completion(Timeline(entries: entries, policy: .never))
+        let now = Date.now
+        let timeline = entries(from: now)
+        let idle = timeline.allSatisfy { $0.connected && !$0.hasError && $0.session == nil }
+        completion(Timeline(entries: timeline, policy: .after(SessionList.reload(after: now, idle: idle))))
     }
 }
 
@@ -215,15 +249,19 @@ private struct ClockFace: View {
             .font(.subheadline.bold()).foregroundStyle(Color.clockAmber)
         Spacer(minLength: 0)
         if let session = entry.session {
-            if entry.project != nil || entry.today != nil {
+            if entry.project != nil || entry.today != nil || entry.totalSince != nil {
                 HStack(spacing: 5) {
                     if let project = entry.project {
                         Circle().fill(Color.project(project.color)).frame(width: 7, height: 7)
                         Text(project.name)
                     }
-                    if let today = entry.today {
+                    if entry.today != nil || entry.totalSince != nil {
                         if entry.project != nil { Spacer(minLength: 0) }
-                        Text(today).fixedSize().layoutPriority(1)
+                        if let since = entry.totalSince {
+                            DayTotal(since: since, date: entry.date, trailing: entry.project != nil).layoutPriority(1)
+                        } else if let today = entry.today {
+                            Text(today).fixedSize().layoutPriority(1)
+                        }
                     }
                 }
                 .font(.caption)

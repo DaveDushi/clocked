@@ -7,7 +7,7 @@ private final class BackgroundTime {
     var granted: Bool { id != .invalid }
 
     init() {
-        id = UIApplication.shared.beginBackgroundTask(withName: "Pause or resume") { [weak self] in
+        id = UIApplication.shared.beginBackgroundTask(withName: "Clocked button") { [weak self] in
             MainActor.assumeIsolated { self?.end() }
         }
     }
@@ -41,5 +41,27 @@ extension ClockService {
         }
         if await !time.granted { try await sending.value }
         return sending
+    }
+
+    /// For widget, control and Live Activity buttons. Returns once `action` is drawn, because a widget
+    /// redraws only after its intent returns. What is still on its way to the server then finishes
+    /// under background time, so iOS does not suspend the app first.
+    static func intent(_ action: @escaping @Sendable (ClockService) async throws -> Void) async throws {
+        let time = await BackgroundTime()
+        let sending: Task<Void, Never>?
+        do { sending = try await shared.perform(action) }
+        catch {
+            await time.end()
+            throw error
+        }
+        guard let sending else {
+            await time.end()
+            return
+        }
+        let finishing = Task {
+            await sending.value
+            await time.end()
+        }
+        if await !time.granted { await finishing.value }
     }
 }

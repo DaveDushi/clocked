@@ -4,6 +4,8 @@ import SwiftUI
 
 @main
 struct ClockedApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var delegate
+
     init() {
         Task { await ClockService.shared.watchActivities() }
     }
@@ -14,11 +16,14 @@ struct ClockedApp: App {
                 .preferredColorScheme(.dark)
                 .tint(Color.clockAmber)
         }
+        .backgroundTask(.appRefresh(BackgroundRefresh.id)) { await BackgroundRefresh.run() }
     }
 }
 
 private struct ClockScreen: View {
     @Environment(\.scenePhase) private var phase
+    /// iOS can also create this screen while it wakes the app in the background.
+    @State private var opened = false
     @State private var connected = SessionStore.isConnected
     @State private var sessions = SessionStore.sessions(at: .now)
     @State private var list = SessionStore.list
@@ -61,12 +66,18 @@ private struct ClockScreen: View {
         .task(id: phase) {
             switch phase {
             case .active:
+                opened = true
                 readCache()
+                await ClockService.shared.cameToFront()
                 await refresh()
-            case .background: await ClockService.shared.cancelRefresh()
+            case .background:
+                guard opened else { return }
+                BackgroundRefresh.schedule()
+                await ClockService.shared.cancelRefresh()
             default: break
             }
         }
+        .onChange(of: connected) { BackgroundRefresh.connected() }
         .task(id: phase == .active && connected) {
             guard phase == .active, connected else { return }
             await ClockService.shared.listen()

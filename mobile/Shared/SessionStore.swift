@@ -38,18 +38,13 @@ extension Notification.Name {
 }
 
 enum SessionStore {
-    private static var defaults: UserDefaults {
-        #if SESSION_TESTS
-        return testDefaults
-        #else
-        let group = Bundle.main.object(forInfoDictionaryKey: "ClockedGroup") as! String
-        return UserDefaults(suiteName: group)!
-        #endif
-    }
-
     #if SESSION_TESTS
     static let testGroup = "ClockedTests." + UUID().uuidString
-    private static let testDefaults = UserDefaults(suiteName: testGroup)!
+    private static let defaults = UserDefaults(suiteName: testGroup)!
+    #else
+    // Without the shared group a widget reads an empty store and asks to open Clocked.
+    private static let defaults = (Bundle.main.object(forInfoDictionaryKey: "ClockedGroup") as? String)
+        .flatMap { UserDefaults(suiteName: $0) } ?? .standard
     #endif
 
     static var projects: ProjectSnapshot? {

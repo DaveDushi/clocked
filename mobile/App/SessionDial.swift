@@ -80,7 +80,7 @@ struct SessionDial: View {
                     if session.paused {
                         Text(Duration.seconds(session.elapsed(at: .now)), format: .time(pattern: .hourMinuteSecond))
                     } else {
-                        Text(timerInterval: session.timerStart...session.deadline, countsDown: false)
+                        Text(timerInterval: session.timerStart...max(session.timerStart, session.deadline), countsDown: false)
                     }
                 } else {
                     Text(verbatim: "0:00:00")

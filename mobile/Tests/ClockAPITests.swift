@@ -6,6 +6,7 @@ enum ClockAPITests {
     static func run() async throws {
         try await account()
         try await activity()
+        try await push()
         try await projects()
         try await sessions()
         try await timesheet()
@@ -61,6 +62,15 @@ enum ClockAPITests {
             precondition($0.httpBody == Data(#"{"shiftId":"s"}"#.utf8))
         }
         try await remove.register(.init(shiftId: "s", token: nil), credential: "original")
+    }
+
+    private static func push() async throws {
+        let upload = client(200, #"{"ok":true}"#) {
+            try check($0, "POST", "push", token: "original", body: ["token": "c0ffee", "environment": "sandbox"])
+        }
+        try await upload.registerPush("c0ffee", credential: "original")
+        let remove = client(200, #"{"ok":true}"#) { try check($0, "DELETE", "push", timeout: 5, token: "original") }
+        try await remove.registerPush(nil, credential: "original")
     }
 
     private static func projects() async throws {
@@ -155,6 +165,7 @@ enum ClockAPITests {
         try await expect(.unavailable) {
             try await client(404).register(.init(shiftId: "s", token: "c0ffee"), credential: "device")
         }
+        try await expect(.unavailable) { try await client(404).registerPush("c0ffee", credential: "device") }
         try await expect(.duplicateProject) {
             try await client(409).updateProject(.create(name: "UI", scope: "", activate: false), token: "device")
         }

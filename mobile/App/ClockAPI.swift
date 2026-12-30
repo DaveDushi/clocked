@@ -60,6 +60,14 @@ struct ClockAPI: Sendable {
         }
     }
 
+    /// Where background pushes reach this phone. A nil token removes the server's row.
+    func registerPush(_ token: String?, credential: String) async throws {
+        let body = try token.map { try JSONEncoder().encode(["token": $0, "environment": Self.pushEnvironment]) }
+        let (_, status) = try await call("push", method: token == nil ? "DELETE" : "POST", token: credential,
+                                         body: body, timeout: token == nil ? 5 : 10)
+        guard (200..<300).contains(status) else { throw ClockError.unavailable }
+    }
+
     enum ProjectChange: Sendable {
         case pick(ProjectSwitch)
         case create(name: String, scope: String, activate: Bool)
