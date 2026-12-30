@@ -930,6 +930,10 @@ unsafe fn activate(hwnd: HWND, ctx: &Ctx, hit: Hit) {
             if matches!(hit, Hit::ClockIn(_)) {
                 ctx.layout
                     .replace(Layout::compute(ctx.view(), ctx.dpi.get()));
+                // The pointer may now be over something else without having moved.
+                if ctx.tracking_mouse.get() {
+                    ctx.hover.set(ctx.hit(client_cursor_pos(hwnd)));
+                }
             }
             if animations_enabled() {
                 ctx.switch_anim.set(Some((hit, Instant::now())));

@@ -71,19 +71,31 @@ when the clock starts.
   in `config.toml` (blank times disable it; overnight windows like
   `22:00`–`06:00` are supported).
 - **Manual mode:** for people without set hours. Turn it on with **Settings → Hours →
-  Clock in → Manual**, or `clock_in = "manual"` in `config.toml`. On Linux the
-  choice is in **Settings…**, above the work hours. It applies to that computer only.
+  Clock in → Manual**, or `clock_in = "manual"` in `config.toml`, where any other
+  value means automatic. On Linux the choice is in **Settings…**, above the work
+  hours. It applies to that computer only.
   - Nothing is tracked until you click **Clock in** on the tray card or menu.
     **Clock out** stops it. They replace Pause and Resume.
-  - Locking, sleep and the idle timeout still stop the clock, so a laptop left open
-    can't run all night.
-  - If one of those stopped it, what happens next depends on how long you were away.
-    Under 3 minutes, the clock resumes and leaves the time away out. From 3 minutes
-    to 4 hours, clocked asks "Are you still working?" and tracks nothing until you
-    answer. **Yes, since 1:02 PM** counts from when you got back. **Yes, count the
-    45 min** also counts the time away. **Not working** clocks you out. After more
-    than 4 hours you are clocked out, and you start again with **Clock in**.
-  - Before you clock in and after you clock out, clocked never asks anything.
+  - Locking, sleep and the idle timeout also stop the clock. With the idle timeout
+    off, a computer left awake and unlocked keeps counting until you clock out.
+  - When you come back after one of those stopped a running clock, what happens
+    depends on how long you were away:
+    - Under 3 minutes, the clock resumes and leaves the time away out.
+    - From 3 minutes to 4 hours, clocked asks "Are you still working?" and tracks
+      nothing until you answer. **Yes, since 1:02 PM** counts from when you got back.
+      **Yes, count the 45 min** also counts the time away. **Not working** clocks you
+      out. So does closing the dialog on Linux, or on Windows with a screen reader.
+    - After more than 4 hours you are clocked out. Click **Clock in** to start again.
+  - Clicking **Clock in** while that question is open starts the clock from now and
+    closes the question. On Windows and macOS, clocked then asks about the time you
+    skipped, for example "Were you working 12:00 PM-12:30 PM?", with **Count it** or
+    **Leave it out**. Linux leaves it out.
+  - If you use the computer and leave again without answering, the question closes and
+    clocked asks a new one when you return, however short the absence. Windows and
+    macOS also ask "Were you working ...?" about the earlier time. If nobody touched the
+    computer, for example because it woke by itself, the question just goes away.
+  - Before you clock in and after you clock out, clocked never asks whether you're
+    working.
   - Work hours are ignored, including hours a manager assigned. A team's inactivity
     limit still applies.
   - Restarting the app or the computer leaves you clocked out.
