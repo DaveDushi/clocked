@@ -6,13 +6,17 @@ on:
       - "mobile/**"
       - ".github/workflows/iphone.yml"
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner image, for when macos-latest has no capacity
+        default: macos-latest
 
 permissions:
   contents: read
 
 jobs:
   simulator:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
     steps:
       - uses: actions/checkout@v4
       - run: brew install xcodegen
