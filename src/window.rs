@@ -717,12 +717,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_SETTINGS_SAVED => {
-            (*ptr).core.reload();
+            let effects = (*ptr).core.reload();
             apply_theme(&(*ptr).core.conn);
             crate::edge::refresh_theme();
             crate::edge::set_rail_prefs((*ptr).rail_prefs());
             (*ptr).do_sync();
-            (*ptr).update_tooltip();
+            apply_effects(ptr, effects);
             LRESULT(0)
         }
         WM_SIGN_IN => {

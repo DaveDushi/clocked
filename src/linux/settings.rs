@@ -122,6 +122,7 @@ pub(super) fn show(current: &Config, autostart: bool, projects: bool) -> Option<
                     .filter(|(button, _)| gtk::checked(**button))
                     .map(|(_, day)| day.to_string())
                     .collect(),
+                clock_in: current.clock_in,
             },
             autostart: gtk::checked(start_at_login),
             projects: gtk::checked(enable_projects),

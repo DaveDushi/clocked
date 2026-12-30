@@ -213,7 +213,8 @@ impl Form {
             crate::logln!("settings save: {e}");
             failed
         })?;
-        app.core.reload();
+        let effects = app.core.reload();
+        app.apply_effects(effects);
         let prefs = app.board.rail.prefs;
         if switches.rail == prefs.hidden {
             app.setting(2).map_err(|_| failed)?;

@@ -6,6 +6,41 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_WORKER_URL: &str = "https://clocked.easytomanage.com";
 
+/// Whether opening the computer clocks in by itself.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClockIn {
+    #[default]
+    Automatic,
+    /// Nothing is tracked until the person clocks in.
+    Manual,
+}
+
+impl ClockIn {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Automatic => "automatic",
+            Self::Manual => "manual",
+        }
+    }
+}
+
+// `Config::load` falls back to every default when the file fails to parse, so a
+// value this build does not know must not be an error.
+fn lenient_clock_in<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<ClockIn, D::Error> {
+    let value = toml::Value::deserialize(deserializer)?;
+    let manual = value
+        .as_str()
+        .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("manual"));
+    Ok(if manual {
+        ClockIn::Manual
+    } else {
+        ClockIn::Automatic
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -30,6 +65,9 @@ pub struct Config {
     /// after-hours.
     #[serde(default = "default_work_days")]
     pub work_days: Vec<String>,
+    /// `automatic` clocks in when the computer opens; `manual` waits to be told.
+    #[serde(default, deserialize_with = "lenient_clock_in")]
+    pub clock_in: ClockIn,
 }
 
 fn default_idle_timeout_secs() -> u64 {
@@ -65,6 +103,7 @@ impl Default for Config {
             work_start: default_work_start(),
             work_end: default_work_end(),
             work_days: default_work_days(),
+            clock_in: ClockIn::default(),
         }
     }
 }
@@ -144,13 +183,18 @@ impl Config {
              # Blank work_start/work_end (or no work_days) disables the prompt. Overnight OK.\n\
              work_start = \"{work_start}\"\n\
              work_end   = \"{work_end}\"\n\
-             work_days  = [{days}]\n",
+             work_days  = [{days}]\n\
+             \n\
+             # \"automatic\" clocks in when you open the computer. \"manual\" waits until you\n\
+             # click Clock in; locking, sleep and inactivity still stop the clock.\n\
+             clock_in = \"{clock_in}\"\n",
             worker_url = escape_toml(&self.worker_url),
             idle = self.idle_timeout_secs,
             target = self.target_hours,
             work_start = escape_toml(&self.work_start),
             work_end = escape_toml(&self.work_end),
             days = days,
+            clock_in = self.clock_in.as_str(),
         )
     }
 
@@ -283,8 +327,10 @@ mod tests {
             work_start: "08:30".to_string(),
             work_end: "16:30".to_string(),
             work_days: vec!["Mon".into(), "Wed".into(), "Fri".into()],
+            clock_in: ClockIn::Manual,
         };
         let reloaded: Config = toml::from_str(&c.to_toml()).unwrap();
+        assert_eq!(reloaded.clock_in, ClockIn::Manual);
         assert_eq!(reloaded.worker_url, c.worker_url);
         assert_eq!(reloaded.idle_timeout_secs, c.idle_timeout_secs);
         assert_eq!(reloaded.target_hours, c.target_hours);
@@ -314,6 +360,31 @@ mod tests {
         for removed in ["track_projects", "store_titles", "activity_retention_days"] {
             assert!(!saved.contains(removed), "{removed}");
         }
+    }
+
+    #[test]
+    fn clock_in_defaults_to_automatic_and_never_fails_the_file() {
+        let load = |line: &str| -> Config {
+            toml::from_str(&format!("worker_url = \"https://x.example\"\n{line}\n")).unwrap()
+        };
+        assert_eq!(load("").clock_in, ClockIn::Automatic);
+        assert_eq!(
+            load("clock_in = \"automatic\"").clock_in,
+            ClockIn::Automatic
+        );
+        for manual in ["manual", "Manual", " MANUAL "] {
+            let c = load(&format!("clock_in = \"{manual}\""));
+            assert_eq!(c.clock_in, ClockIn::Manual, "{manual}");
+        }
+        // A typo or a value from a newer build keeps the rest of the file.
+        for unknown in ["\"hybrid\"", "\"\"", "3", "true", "[\"manual\"]"] {
+            let c = load(&format!("clock_in = {unknown}"));
+            assert_eq!(c.clock_in, ClockIn::Automatic, "{unknown}");
+            assert_eq!(c.worker_url, "https://x.example", "{unknown}");
+        }
+        assert!(Config::default()
+            .to_toml()
+            .contains("clock_in = \"automatic\""));
     }
 
     #[test]

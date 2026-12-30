@@ -2113,6 +2113,7 @@ unsafe fn save_and_close(hwnd: HWND, ctx: &Ctx) {
         work_start: schedule.time_text(0),
         work_end: schedule.time_text(1),
         work_days: switches.work_days(),
+        clock_in: existing.clock_in,
     };
 
     // Apply the "start at login" choice (registry, not config.toml).

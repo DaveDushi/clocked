@@ -737,9 +737,12 @@ impl DesktopState {
         self.clock_out_at(reason, Utc::now())
     }
 
-    pub fn reload(&mut self) {
+    /// Read the saved settings again. The caller applies the returned effects.
+    #[must_use]
+    pub fn reload(&mut self) -> Vec<Effect> {
         self.config = Config::load();
         crate::live::configure(&self.config);
+        Vec::new()
     }
 
     /// Store the account a browser sign-in connected, keeping other settings.
@@ -766,12 +769,13 @@ impl DesktopState {
                 email: signed_in.email.clone(),
             },
         );
-        self.reload();
+        let mut effects = self.reload();
         crate::sync::settle_account(&self.conn, &self.config);
-        vec![
+        effects.extend([
             Effect::Notify(format!("Signed in as {}.", signed_in.email)),
             Effect::Sync,
-        ]
+        ]);
+        effects
     }
 
     fn clock_in(&mut self, reason: &str) {
