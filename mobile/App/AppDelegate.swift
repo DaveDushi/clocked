@@ -15,9 +15,13 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         Task { await ClockService.shared.receivedPushToken(token) }
     }
 
-    func application(_ application: UIApplication,
-                     didReceiveRemoteNotification userInfo: [AnyHashable: Any]) async -> UIBackgroundFetchResult {
-        await ClockService.shared.refreshInBackground() ? .newData : .noData
+    func application(_ application: UIApplication, didReceiveRemoteNotification userInfo: [AnyHashable: Any],
+                     fetchCompletionHandler completionHandler: @escaping (UIBackgroundFetchResult) -> Void) {
+        Task {
+            // Never throws and stops itself before iOS runs out of patience, so the handler is always called.
+            let changed = await ClockService.shared.refreshInBackground()
+            completionHandler(changed ? .newData : .noData)
+        }
     }
 }
 

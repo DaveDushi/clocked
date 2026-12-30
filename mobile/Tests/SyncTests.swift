@@ -467,6 +467,48 @@ enum SyncTests {
             shown = await screen.shown()
             precondition(shown.count == 1)
         }
+        // A foreground refresh that joins a queued background one is still a foreground refresh.
+        for failing in [false, true] {
+            let (service, server, screen, _) = try await setUp(server: "design", running: false)
+            await server.edit { $0.delay = .milliseconds(200) }
+            let first = Task { await service.refreshInBackground() }
+            try await until { await server.log.count == 2 }
+            let second = Task { await service.refreshInBackground() }
+            // Time for the second to queue behind the first.
+            try await Task.sleep(for: .milliseconds(50))
+            await server.edit {
+                $0.sessions = failing ? [] : [session()]
+                $0.failReads = failing
+            }
+            await service.cameToFront()
+            let opened = try? await service.refresh()
+            _ = await first.value
+            _ = await second.value
+            let shown = await screen.shown()
+            let reloads = await screen.reloads
+            let count = await server.log.count
+            precondition(count == 4 && reloads == 1)
+            if failing {
+                precondition(opened == nil && SessionStore.lastError != nil)
+            } else {
+                precondition(opened == true && shown.count == 1)
+            }
+        }
+        // Opening the app repairs the widgets even when the refresh it joins was queued in the background.
+        do {
+            let (service, server, screen, _) = try await setUp(server: "design")
+            await server.edit { $0.delay = .milliseconds(200) }
+            let first = Task { await service.refreshInBackground() }
+            try await until { await server.log.count == 2 }
+            let second = Task { await service.refreshInBackground() }
+            try await Task.sleep(for: .milliseconds(50))
+            await service.cameToFront()
+            try await service.refresh()
+            _ = await first.value
+            _ = await second.value
+            let reloads = await screen.reloads
+            precondition(reloads == 1)
+        }
         // A phone revoked on the web signs out without being opened.
         do {
             let (service, server, screen, _) = try await setUp(server: "design")
@@ -609,6 +651,17 @@ enum SyncTests {
     }
 
     private static func pushTokenRetries() async throws {
+        // A token that iOS delivered while the Keychain could not be read goes out with the next refresh.
+        do {
+            let (service, server, _, _) = try await setUp(server: "design")
+            try DeviceToken.remove()
+            await service.receivedPushToken("aa")
+            let early = await server.pushes
+            precondition(early.isEmpty)
+            try DeviceToken.save("clk_test")
+            try await service.refresh()
+            try await until { await server.pushes == ["aa clk_test sandbox"] }
+        }
         // A server without the route is no error to anyone, and is not asked again at every refresh.
         let (service, server, screen, _) = try await setUp(server: "design")
         await server.edit { $0.hasPush = false }

@@ -59,6 +59,10 @@ actor ClockService {
     private var listeningID: UUID?
     private var connection: LiveConnection?
     private let refreshes = RefreshQueue()
+    /// Set by a foreground request and taken by the next run to start. That can be a run a
+    /// background request queued, which then must not keep the limits of a background run.
+    private var frontWaiting = false
+    private var reportWaiting = false
 
     // Held by an action from its request until the redraw, and by a refresh only while it publishes.
     private var changing = false
@@ -278,6 +282,8 @@ actor ClockService {
     /// Without reporting, a failed read is thrown but not shown. A revoked token still signs out.
     private func refresh(reporting: Bool) async throws -> Bool {
         guard SessionStore.isConnected else { return false }
+        frontWaiting = true
+        if reporting { reportWaiting = true }
         return try await refreshes.run { try await self.performRefresh(reporting: reporting) }
     }
 
@@ -307,6 +313,10 @@ actor ClockService {
     }
 
     private func performRefresh(reporting: Bool, background: Bool = false) async throws -> Bool {
+        let reporting = reporting || reportWaiting
+        let background = background && !frontWaiting
+        frontWaiting = false
+        reportWaiting = false
         while !Task.isCancelled {
             await enter()
             let version = revision

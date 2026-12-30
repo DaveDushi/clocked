@@ -8,7 +8,7 @@ The **Timesheet** tab shows the same month as the web dashboard, including compu
 
 While the app is open it holds a WebSocket to `/mobile/live`. The server sends a hint such as `{"type":"changed","what":["projects"]}` when something changes on another device, and the app then fetches projects and sessions again. An open Timesheet reloads too. The hint never carries data. The phone sends the text `ping` every 60 seconds and reconnects if `pong` does not come back within 15. While disconnected it refreshes every 60 seconds. The socket closes when the app leaves the foreground or you sign out.
 
-With the app closed or the phone locked, the server updates the Live Activity through Apple's push service. The app uploads each activity's push token to `/mobile/activity`. If an upload fails, the next refresh repeats it. Lock Screen buttons draw the server's reply, then fetch its projects and sessions. A project is never drawn from an old cache, so an earlier one cannot come back. Clock In does not wait for the new activity's push token to upload. That finishes afterwards, while iOS keeps the app running for a few more seconds.
+With the app closed or the phone locked, the server updates the Live Activity through Apple's push service. The app uploads each activity's push token to `/mobile/activity`. If an upload fails, the next refresh repeats it. Lock Screen buttons draw the server's reply, then fetch its projects and sessions. Until that fetch returns, the Live Activity keeps the project it already shows, or shows none if Clock In just started it, so an old cache cannot bring an earlier project back there. The small Home Screen widget and the Clock tab show the project the phone last saved for that moment. Clock In does not wait for the new activity's push token to upload. That finishes afterwards, while iOS keeps the app running for a few more seconds.
 
 An activity that was already running when you installed a version without push has no push token. It keeps running and its buttons work, but only the app updates it. The next session gets pushes.
 
@@ -18,7 +18,7 @@ The widgets and controls draw what the app last saved on the phone. They never f
 
 - Each time you open it, and while it is open as soon as something they show has changed.
 - When one of its buttons runs.
-- When the server sends a background push after a change on another device, such as a project switch or a finished computer session. The push carries no data and only tells the app to refresh. The app uploads its push token to `/mobile/push` at launch and removes it when you sign out. The server sends a phone at most one push every 10 minutes.
+- When the server sends a background push after a change on another device, such as a project switch or a finished computer session. The push carries no data and only tells the app to refresh. The app uploads its push token to `/mobile/push` at launch and removes it when you sign out. The server sends a phone at most one push every 20 minutes.
 - When iOS gives the closed app a background refresh. The app asks for one no sooner than 30 minutes ahead. iOS picks the time, and can wait much longer for an app you rarely open.
 
 Pushes and background refreshes do not run after you force-quit Clocked, until you open it again. A refresh in the background reloads the widgets only if something changed, because WidgetKit limits how often that may happen in a day.
@@ -71,7 +71,7 @@ Check these by hand on a phone, because Simulator cannot prove them:
 6. Sign out during a session. Later switches must not reach this phone.
 7. Repeat the first check with a TestFlight build, which uses the production push environment.
 8. With time from a computer today, clock in and look at the small Home Screen widget after an hour. It must show the timer, the project and the day total, not grey bars, and the total must go up each minute.
-9. Leave Clocked closed but not force-quit, and switch projects on a computer. The small widget should follow within a few minutes. iOS can delay a background push, and a second switch within 10 minutes waits for the next one.
+9. Leave Clocked closed but not force-quit, and switch projects on a computer. The small widget should follow within a few minutes. iOS can delay a background push, and a second switch within 20 minutes waits for the next one.
 
 ## Session rules
 

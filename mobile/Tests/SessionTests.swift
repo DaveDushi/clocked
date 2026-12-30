@@ -104,6 +104,18 @@ struct SessionTests {
         // Under a minute of other time is not worth a second number.
         let close = SessionList(sessions: [earlier], today: [[ms(9), ms(9) + 59_000]])
         precondition(close.moments(from: at(15), calendar: utc)[0].totalSince == nil)
+
+        // A phone whose clock is two minutes slow resumes after a break. The start is still ahead
+        // of its clock, and that is not other time today.
+        let morning = PhoneSession(id: "morning", startMs: ms(9), endMs: ms(11), needsReview: false)
+        let back = PhoneSession(id: "back", startMs: ms(11.5), endMs: nil, needsReview: false,
+                                shiftId: "morning", shiftStartMs: ms(9), workedMs: 7_200_000)
+        let slow = SessionList(sessions: [back, morning]).moments(from: at(11.5).addingTimeInterval(-119), calendar: utc)
+        precondition(slow[0].session == back && slow[0].totalSince == nil && slow[0].today == nil)
+        // An earlier session that is not part of this one still counts.
+        let again = PhoneSession(id: "again", startMs: ms(11.5), endMs: nil, needsReview: false)
+        let other = SessionList(sessions: [again, morning]).moments(from: at(11.5).addingTimeInterval(-119), calendar: utc)
+        precondition(other[0].totalSince == at(11.5).addingTimeInterval(-119 - 7200))
     }
 
     /// The widget was seen as a bare placeholder when its timeline had about 400 entries.
@@ -150,7 +162,12 @@ struct SessionTests {
             var session = PhoneSession(id: "far", startMs: far, endMs: nil, needsReview: false)
             session.shiftStartMs = shift
             session.workedMs = 60_000
-            for session in [session, session.onBreak(true, atMs: far), session.onBreak(true, atMs: .max).onBreak(false, atMs: .max)] {
+            let paused = session.onBreak(true, atMs: far)
+            let resumed = paused.onBreak(false, atMs: far)
+            // At shift 0 the eight hours are long over, so neither is drawn.
+            precondition(shift == 0 ? paused == session && resumed == session
+                         : paused.pausedMs == far && !resumed.paused && resumed.shiftId == "far" && resumed.workedMs == 60_000)
+            for session in [session, paused, resumed] {
                 let list = SessionList(sessions: [session], today: [[0, .max]])
                 for date in [Date.now, session.deadline, .distantFuture] {
                     precondition(list.resolved(at: date).count == 1)

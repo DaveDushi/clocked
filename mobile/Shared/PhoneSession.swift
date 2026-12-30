@@ -107,7 +107,8 @@ struct SessionList: Codable, Equatable, Sendable {
             }
             let total = workedToday(at: date, calendar: calendar)
             // Both grow together, so what holds now holds until midnight or the deadline.
-            guard total - session.elapsed(at: date) >= 60 else { return Moment(date: date, session: session) }
+            // A start still ahead of this phone's clock is not in the total yet, so leave it out here too.
+            guard total - session.elapsed(at: max(date, session.start)) >= 60 else { return Moment(date: date, session: session) }
             return Moment(date: date, session: session, totalSince: date.addingTimeInterval(-total))
         }
 
