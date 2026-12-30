@@ -314,13 +314,9 @@ fn has_pending(conn: &Connection, scope: &str) -> rusqlite::Result<bool> {
     )
 }
 
-/// Record a switch. Two for the same moment must not travel together, because
-/// the Worker could not tell which came last; the newer one replaces the older.
+/// Record a switch. An older one for the same moment stays: the Worker may already
+/// have it, and `AFTER_ID` says which came last.
 fn put(conn: &Connection, scope: &str, project: Option<&str>, at_ms: i64) -> rusqlite::Result<()> {
-    conn.execute(
-        "DELETE FROM project_changes WHERE scope = ?1 AND at_ms = ?2 AND synced = 0",
-        params![scope, at_ms],
-    )?;
     insert(conn, scope, project, at_ms, false)
 }
 
@@ -1470,11 +1466,6 @@ mod tests {
         set_since(&conn, &to_b, Some(30)).unwrap();
         set_since(&conn, &to_b, None).unwrap();
         assert_eq!(rows("synced = 1"), sent);
-        // Never two for one moment in the queue: the Worker breaks ties by id.
-        let queued = rows("synced = 0");
-        let mut moments: Vec<i64> = queued.iter().map(|(_, at, _)| *at).collect();
-        moments.sort_unstable();
-        assert_eq!(moments, [ms(70), ms(100)]);
         assert_eq!(timeline(&conn, &[80, 101]), [some("A"), some("A")]);
     }
 
@@ -1768,6 +1759,32 @@ mod tests {
             assert!(pair[0]["atMs"].as_i64() < pair[1]["atMs"].as_i64());
             assert_eq!(pair[1]["afterId"], pair[0]["id"]);
         }
+    }
+
+    #[test]
+    fn an_undo_keeps_the_unconfirmed_switch_and_follows_it() {
+        let conn = mem();
+        choose_new(&conn, "A", 0);
+        let b = choose_new(&conn, "B", 30);
+        let queued = || -> Vec<(String, Option<String>, i64)> {
+            conn.prepare(&format!(
+                "SELECT id, {AFTER_ID}, at_ms FROM project_changes c
+                  WHERE synced = 0 ORDER BY at_ms, rowid"
+            ))
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let before = queued();
+        set_since(&conn, &b, None).unwrap();
+        let after = queued();
+        assert_eq!(after[..2], before[..]);
+        assert_eq!(after.len(), 3);
+        assert_eq!(after[2].1.as_deref(), Some(before[1].0.as_str()));
+        assert_eq!(after[2].2, before[1].2);
+        assert_eq!(timeline(&conn, &[25, 35]), [some("A"), some("A")]);
     }
 
     #[test]

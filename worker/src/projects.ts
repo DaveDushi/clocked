@@ -56,17 +56,19 @@ export async function handleProjects(req: Request, env: Env, userId: string, ann
   // A device's clock may be wrong, so newer clients also say when they sent the
   // request. The gap between their two times is how long ago the switch was made.
   // `after` is the switch the device recorded just before this one, which keeps
-  // its own order however long each upload takes.
+  // its own order however long each upload takes. A fast clock's times are kept so
+  // they match its sessions, but only up to ten minutes ahead: every later switch
+  // has to follow them.
   const change = (id: string, scope: string, project: string|null, at: number, sent?: number, after?: string) =>
     db.prepare(`WITH mine AS (SELECT id,at_ms,created_at,coalesce(order_ms,at_ms) AS o FROM project_change WHERE user_id=?1 AND organization_id IS ?2),
         placed AS (SELECT max(?3,coalesce((SELECT o+1 FROM mine WHERE id=?4),0)) AS o)
       INSERT INTO project_change(id,user_id,organization_id,at_ms,order_ms,project_id,created_at)
       SELECT ?5,?1,?2,min(
-          max(min(?6,?8),coalesce((SELECT at_ms FROM mine WHERE mine.o<=placed.o ORDER BY mine.o DESC,created_at DESC,id DESC LIMIT 1),0)),
+          max(min(?6,?9),coalesce((SELECT at_ms FROM mine WHERE mine.o<=placed.o ORDER BY mine.o DESC,created_at DESC,id DESC LIMIT 1),0)),
           coalesce((SELECT at_ms FROM mine WHERE mine.o>placed.o ORDER BY mine.o,created_at,id LIMIT 1),8640000000000000)),
         o,?7,?8 FROM placed WHERE true ON CONFLICT(id) DO NOTHING`)
       .bind(userId,scope || null,sent === undefined ? Math.min(now,at) : now - Math.max(0,sent - at),
-        after ?? null,id,at,project,now);
+        after ?? null,id,at,project,now,sent === undefined ? now : now + 10 * 60e3);
   if (req.method === "GET" && !action) {
     const enabled = !!(await db.prepare("SELECT projects_enabled AS enabled FROM user_settings WHERE userId=?").bind(userId).first<{enabled:number}>())?.enabled;
     const result = await Promise.all([...scopes].map(async ([scope, info]) => ({

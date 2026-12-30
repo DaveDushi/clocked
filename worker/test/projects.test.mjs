@@ -276,6 +276,43 @@ test("picks made offline with a fast clock keep their minutes on that clock", as
   assert.deepEqual(await d.minutes(clock, clock + 1800e3), { A: 10, B: 10, C: 10 });
 });
 
+test("a correction made with a fast clock keeps its minutes on that clock", async t => {
+  const d = devices(t, { laptop: 540 });
+  const clock = d.start + 540e3;
+  await d.send("laptop", d.pick("laptop", "A"));
+  d.go(1800);
+  const c = d.pick("laptop", "C");
+  await d.send("laptop", c);
+  d.go(3000);
+  const b = d.pick("laptop", "B");
+  await d.send("laptop", b);
+  // "Since 30 minutes ago": B takes over from minute 20, including C's switch at minute 30.
+  const since = d.pick("laptop", "B", { at: clock + 1200e3, afterId: "laptop1" });
+  assert.equal(await d.send("laptop", [since, d.pick("laptop", "B", { at: c.atMs, afterId: c.id })]), "B");
+  assert.deepEqual(await d.minutes(clock, clock + 3600e3), { A: 20, B: 40 });
+});
+
+test("a clock far in the future cannot hold later picks there", async t => {
+  const d = devices(t, { phone: 0, laptop: 365 * 86400 });
+  await d.send("laptop", d.pick("laptop", "A"));
+  d.go(1200);
+  assert.equal(await d.send("phone", d.pick("phone", "B")), "B");
+  assert.deepEqual(await d.minutes(d.start + 1200e3, d.start + 1800e3), { B: 10 });
+});
+
+test("an undo lands after the switch it replaces when that switch's reply was lost", async t => {
+  const d = devices(t, { laptop: 0 });
+  await d.send("laptop", d.pick("laptop", "C"));
+  d.go(2400);
+  const b = d.pick("laptop", "B"), sentAtMs = Date.now();
+  d.go(2402.5);
+  await d.call("desktop/projects/switch", { changes: [b], sentAtMs });
+  d.go(2700);
+  const undo = d.pick("laptop", "C", { at: b.atMs });
+  assert.equal(await d.send("laptop", [b, undo]), "C");
+  assert.deepEqual(await d.minutes(d.start, d.start + 3600e3), { C: 60 });
+});
+
 test("an offline correction does not jump over a newer pick from a slow phone", async t => {
   const d = devices(t, { phone: -600, laptop: 0 });
   const a = d.pick("laptop", "A");

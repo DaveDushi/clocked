@@ -76,6 +76,8 @@ actor ClockService {
     /// What the server last returned, without `breaks`.
     private var confirmed: SessionList?
 
+    private var lastSwitch: String?
+
     init(screen: any LockScreen, send: @escaping Send = { try await ClockService.client.data(for: $0) },
          openSocket: @escaping @Sendable (URLRequest) -> any LiveSocket = { WebSocket($0) }) {
         self.screen = screen
@@ -375,7 +377,9 @@ actor ClockService {
     }
 
     func switchProject(id: String?, scope: String? = nil, atMs: Int64? = nil) async throws {
-        let change = ProjectSwitch(projectId: id, scope: scope, atMs: atMs ?? Int64(Date().timeIntervalSince1970 * 1000))
+        let change = ProjectSwitch(projectId: id, scope: scope, atMs: atMs ?? Int64(Date().timeIntervalSince1970 * 1000),
+                                   afterId: lastSwitch)
+        lastSwitch = change.id
         try await act(.project(path: "/switch", method: "POST", body: { try JSONEncoder().encode(change) }, scope: scope))
     }
 
