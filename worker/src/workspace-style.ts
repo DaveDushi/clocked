@@ -384,7 +384,7 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-settings details[open] > summary { padding-bottom:0; }
   .ws-settings .body { display:grid; gap:16px; padding:16px 0 24px; }
   .ws-settings .body > *, .ws-settings .row > div { min-width:0; }
-  .ws-settings .body .hint, .ws-settings .token-help { font-size:13px; color:var(--wsmuted); margin:0; line-height:1.6; }
+  .ws-settings .body .hint { font-size:13px; color:var(--wsmuted); margin:0; line-height:1.6; }
   .ws-settings .body .hint:empty, .ws-settings .msg:empty, .ws-settings .ws-feedback:empty { display:none; }
   .ws-settings #emailEdit, .ws-settings #workingHoursEditor { display:grid; gap:16px; min-width:0; }
   .ws-settings label, .ws-settings .field-label { display:block; margin:0 0 6px; line-height:1.5; }
@@ -396,9 +396,9 @@ export const WORKSPACE_STYLE = /* css */ `
   .ws-settings input[type=checkbox], .ws-settings input[type=radio] { flex:none; width:16px; height:16px; margin:2px 0 0; padding:0; accent-color:var(--amber); }
   .ws-settings .ws-settings-days { display:flex; flex-wrap:wrap; gap:10px 16px; }
   .ws-settings .recipients { gap:10px; margin:0; }
-  .ws-settings .recipient, .ws-settings .mentry { gap:var(--settings-button-gap); min-width:0; }
+  .ws-settings .recipient { gap:var(--settings-button-gap); min-width:0; }
   .ws-settings .recipient input { min-width:0; }
-  .ws-settings .recipient .del, .ws-settings .mentry .del { flex:none; width:38px; padding:8px 0; }
+  .ws-settings .recipient .del { flex:none; width:38px; padding:8px 0; }
   .ws-settings .schedule { gap:12px; margin:0; }
   .ws-settings .sendday { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); align-items:end; gap:12px; padding:0 0 0 24px; }
   .ws-settings .sendday > div { min-width:0; }

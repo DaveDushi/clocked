@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { dashboardResponse } from "../.tmp-test/dashboard.js";
 import {
-  DOWNLOAD_URL,
   DOWNLOAD_URL_LINUX,
   DOWNLOAD_URL_MAC,
   DOWNLOAD_URL_WIN,
@@ -14,14 +13,14 @@ import {
 
 test("download route redirects to the GitHub release installer", () => {
   assert.equal(
-    DOWNLOAD_URL,
+    DOWNLOAD_URL_WIN,
     "https://github.com/DaveDushi/clocked/releases/latest/download/clocked-setup.exe",
   );
 
   const response = downloadResponse(null);
 
   assert.equal(response.status, 302);
-  assert.equal(response.headers.get("location"), DOWNLOAD_URL);
+  assert.equal(response.headers.get("location"), DOWNLOAD_URL_WIN);
   assert.equal(response.headers.get("cache-control"), "no-store");
 });
 
@@ -54,7 +53,9 @@ test("the Linux route always redirects to the stable release archive", () => {
 test("extension download explains retirement and token revocation", async () => {
   const response = downloadExtensionResponse();
   assert.equal(response.status, 200);
-  assert.match(await response.text(), /retired.*uninstall.*revoke.*device token/i);
+  const html = await response.text();
+  assert.match(html, /retired.*uninstall.*revoke.*device token/i);
+  assert.match(html, /<a href="\/">Open dashboard<\/a>/);
 });
 
 test("download route accepts browser GETs and HEAD probes", () => {

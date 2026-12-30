@@ -1,3 +1,5 @@
+import { formatDateLabel } from "./time.js";
+
 export interface CalendarDayHours {
   date: string;
   label: string;
@@ -53,11 +55,5 @@ function daysInMonth(year: number, month: number): number {
 }
 
 function formatUtcDateLabel(year: number, month: number, day: number): string {
-  return new Intl.DateTimeFormat("en-US", {
-    timeZone: "UTC",
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-    year: "numeric",
-  }).format(new Date(Date.UTC(year, month - 1, day)));
+  return formatDateLabel(new Date(Date.UTC(year, month - 1, day)), "UTC");
 }

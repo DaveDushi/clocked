@@ -9,7 +9,7 @@ import { parsePeriodParam } from "./security.js";
 import { readSent } from "./sent-log.js";
 import { mergeTimeIntervals } from "./session-intervals.js";
 import { workScope } from "./team-scope.js";
-import { localYMD, previousMonthPeriod } from "./time.js";
+import { localDateString, previousMonthPeriod } from "./time.js";
 import type { Env } from "./types";
 import { payrollDocuments } from "./tzav8-documents.js";
 import { workState } from "./work-teams.js";
@@ -27,9 +27,9 @@ export function resolvePeriod(url: URL, timezone: string): string | null {
 }
 
 /** Report options for the account's own hours: all of them, or the `work` team ("" is personal). */
-export async function ownReport(env: Env, user: Account, url: URL) {
+export async function ownReport(env: Env, user: Account, url: URL, loaded?: Awaited<ReturnType<typeof workState>>) {
   const selected = url.searchParams.get("work");
-  const work = selected === null ? null : await workState(env, user.id);
+  const work = selected === null ? null : loaded ?? await workState(env, user.id);
   const organizationId = work?.teams.find((t) => t.id === selected)?.id;
   const { schedule } = organizationId ? await getTeamDelivery(env, organizationId)
     : await getEffectiveDelivery(env, { userId: user.id, email: user.email });
@@ -37,28 +37,22 @@ export async function ownReport(env: Env, user: Account, url: URL) {
   return { scope, organizationId, timezone: schedule.timezone };
 }
 
-function localDate(now: Date, timezone: string): string {
-  const { y, m, d } = localYMD(now, timezone);
-  return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-}
-
 async function ownHours(env: Env, user: Account, options: Awaited<ReturnType<typeof ownReport>>, period: string, now: Date, includeProjects = true) {
-  const { report, projects, projectSpans, sessions, recordedDays } = await buildTimesheet({
-    env, period, userId: user.id, now, ...options, includeProjects,
+  const today = localDateString(now, options.timezone);
+  const membership = options.organizationId ? undefined : await getPrimaryMembership(env, user.id);
+  const teamId = options.organizationId ?? membership?.organizationId;
+  const { report, projects, projectSpans, sessions, recordedDays, weekMinutes } = await buildTimesheet({
+    env, period, userId: user.id, now, ...options, includeProjects, membership,
+    weekOf: today.startsWith(period) ? weekStart(today) : undefined,
   });
-  const documents = await payrollDocuments(env, user.id, report.tzav8 ?? [], options.organizationId);
-  const today = localDate(now, options.timezone);
-  // The week can begin in the previous month, so it is totalled on its own.
-  const week = today.startsWith(period)
-    ? (await buildTimesheet({ env, period: weekStart(today), userId: user.id, now, ...options, includeProjects: false })).report.totalMinutes : null;
-  const membership = await getPrimaryMembership(env, user.id);
-  const [own, team] = await Promise.all([
+  const [documents, own, team] = await Promise.all([
+    payrollDocuments(env, user.id, report.tzav8 ?? [], options.organizationId, membership),
     readSent(env, { kind: "personal", id: user.id }, period),
-    membership ? readSent(env, { kind: "team", id: membership.organizationId }, period) : Promise.resolve<Record<string, string>>({}),
+    teamId ? readSent(env, { kind: "team", id: teamId }, period) : Promise.resolve<Record<string, string>>({}),
   ]);
   const sent = [own[user.id], team[user.id]].filter(Boolean).sort().at(-1) ?? null;
   return { ...report, documents, projects, projectSpans, sessions, recordedDays, stats: breakStats(recordedDays),
-    today, sent, ...(week === null ? {} : { weekMinutes: week }),
+    today, sent, ...(weekMinutes === undefined ? {} : { weekMinutes }),
     vacation: recordedDays.length || report.tzav8 ? vacationDates(report.days) : [] };
 }
 
@@ -112,6 +106,23 @@ export async function workedSince(env: Env, userId: string, since: number, now: 
   }))).map(({ start, end }) => [start, end]);
 }
 
+/**
+ * The same day total for the reply to POST /sessions?since=<instant>. Empty when it
+ * cannot be given: the upload is already stored, and the computer can still ask
+ * /desktop/today.
+ */
+export async function uploadedToday(url: URL, env: Env, userId: string, now = Date.now()): Promise<{ today?: [number, number][] }> {
+  const since = url.searchParams.get("since");
+  if (!since) return {};
+  try {
+    const today = await workedSince(env, userId, Date.parse(since), now);
+    return today ? { today } : {};
+  } catch (e) {
+    console.error("day total after upload failed:", String((e as Error)?.message ?? e));
+    return {};
+  }
+}
+
 /** GET /desktop/today?since=<instant> for a computer's day total. */
 export async function handleDesktopToday(url: URL, env: Env, userId: string, now = Date.now()): Promise<Response> {
   const spans = await workedSince(env, userId, Date.parse(url.searchParams.get("since") ?? ""), now);
@@ -123,14 +134,16 @@ export async function handleDesktopToday(url: URL, env: Env, userId: string, now
  * data including projects, plus the teams it can be filtered by. Defaults to the current month.
  */
 export async function handleMobileHours(url: URL, env: Env, userId: string, now = new Date()): Promise<Response> {
-  const row = await env.DB.prepare("SELECT email FROM user WHERE id = ?").bind(userId).first<{ email: string }>();
+  const [row, work] = await Promise.all([
+    env.DB.prepare("SELECT email FROM user WHERE id = ?").bind(userId).first<{ email: string }>(),
+    workState(env, userId),
+  ]);
   if (!row) return json({ error: "unauthorized" }, 401);
   const user = { id: userId, email: row.email };
-  const options = await ownReport(env, user, url);
+  const options = await ownReport(env, user, url, work);
   const raw = url.searchParams.get("period");
-  const period = raw ? parsePeriodParam(raw) : localDate(now, options.timezone).slice(0, 7);
+  const period = raw ? parsePeriodParam(raw) : localDateString(now, options.timezone).slice(0, 7);
   if (!period) return json({ error: "invalid period" }, 400);
-  const work = await workState(env, userId);
   const { teams, active, changes } = work;
   // Same rule as the dashboard: one team and nothing unusual needs no filter.
   const filter = teams.length > 1 || (teams.length === 1 && (!active || changes.length > 1));

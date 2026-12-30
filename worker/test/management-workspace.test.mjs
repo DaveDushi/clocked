@@ -163,3 +163,22 @@ test("the roster separates non-tracking managers without displaying zero hours",
   assert.match($("wsRosterBody").innerHTML, /Morgan Hale/);
   assert.doesNotMatch($("wsUntracked").innerHTML, /Morgan Hale/);
 });
+
+test("tracking already in the account response is shown without another request", async () => {
+  const elements = new Map(), requests = [];
+  const $ = (id) => { if (!elements.has(id)) elements.set(id, {}); return elements.get(id); };
+  const context = { $, ws: { me: { manager: true } }, api: async (path) => {
+    requests.push(path);
+    return { ok: true, json: async () => ({ status: "no_device" }) };
+  } };
+  runInNewContext(between("function wsTrackingLabel(status)", '$("trackMyTime").addEventListener'), context);
+  await context.wsRefreshTracking({ status: "tracking" });
+  assert.deepEqual(requests, []);
+  assert.equal($("trackMyTime").checked, true);
+  assert.equal($("trackingStatus").textContent, "Cloud sync enabled");
+  await context.wsRefreshTracking();
+  assert.deepEqual(requests, ["/api/tracking"]);
+  assert.equal($("trackMyTime").disabled, true);
+  assert.equal(context.ws.me.tracking.status, "no_device");
+  assert.match(script, /wsRefreshTracking\(me\.tracking\)/);
+});

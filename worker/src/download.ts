@@ -7,9 +7,6 @@ export const DOWNLOAD_URL_MAC =
 export const DOWNLOAD_URL_LINUX =
   "https://github.com/DaveDushi/clocked/releases/latest/download/clocked-linux-x86_64-ubuntu-24.04.tar.gz";
 
-// Back-compat: existing callers/links import DOWNLOAD_URL for the Windows installer.
-export const DOWNLOAD_URL = DOWNLOAD_URL_WIN;
-
 export function isDownloadMethod(method: string): boolean {
   return method === "GET" || method === "HEAD";
 }
@@ -59,5 +56,5 @@ export function downloadWinResponse(): Response {
 }
 
 export function downloadExtensionResponse(): Response {
-  return new Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clocked extension retired</title><main style="max-width:36rem;margin:12vh auto;padding:1rem;font:18px/1.6 system-ui"><h1>The Clocked Chrome extension is retired</h1><p>If you installed it, uninstall it from your browser. In Clocked Settings, revoke its device token and generate a replacement for any device that shared it.</p><p>The current desktop release does not read app names, window titles, or websites.</p><a href="/dashboard">Open dashboard</a></main>', { headers: { "content-type": "text/html; charset=utf-8" } });
+  return new Response('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>Clocked extension retired</title><main style="max-width:36rem;margin:12vh auto;padding:1rem;font:18px/1.6 system-ui"><h1>The Clocked Chrome extension is retired</h1><p>If you installed it, uninstall it from your browser. In Clocked Settings, revoke its device token and generate a replacement for any device that shared it.</p><p>The current desktop release does not read app names, window titles, or websites.</p><a href="/">Open dashboard</a></main>', { headers: { "content-type": "text/html; charset=utf-8" } });
 }

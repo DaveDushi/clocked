@@ -54,14 +54,45 @@ export function scopedRows<T extends {start_utc:string; end_utc:string}>(rows: T
   });
 }
 
+type ScopeMember = { role: string; metadata: string | null };
+
+function personalOwner(member: ScopeMember) {
+  return member.metadata && orgPlan(member.metadata) === "single" && member.role.split(",").includes("owner");
+}
+
+export function teamScope(member: ScopeMember, changes: Change[], organizationId: string): SessionScope {
+  return personalOwner(member) ? { kind: "personal" } : workScope(changes, organizationId);
+}
+
+/** A current member with no switches has an empty history. A former member has no entry. */
+export async function teamHistories(env: Env, organizationId: string, userIds: readonly string[]) {
+  const histories = new Map<string, Change[]>();
+  if (!userIds.length) return histories;
+  const rows = await env.DB.prepare(
+    `SELECT m.userId, c.at_ms, c.org, c.initial
+       FROM (SELECT DISTINCT userId FROM member
+              WHERE organizationId = ? AND userId IN (SELECT value FROM json_each(?))) m
+       LEFT JOIN work_change c ON c.user_id = m.userId
+      ORDER BY c.at_ms`,
+  ).bind(organizationId, JSON.stringify(userIds)).all<
+    { userId: string } & (Change | { at_ms: null; org: null; initial: null })
+  >();
+  for (const row of rows.results) {
+    const history = histories.get(row.userId) ?? [];
+    if (row.at_ms !== null) history.push(row);
+    histories.set(row.userId, history);
+  }
+  return histories;
+}
+
 export async function getTeamSessionScope(env: Env, userId: string, organizationId: string): Promise<SessionScope | null> {
-  const member = await env.DB.prepare(`SELECT m.role, m.createdAt, o.metadata
+  const member = await env.DB.prepare(`SELECT m.role, o.metadata
     FROM member m JOIN organization o ON o.id = m.organizationId
     WHERE m.userId = ? AND m.organizationId = ?`)
-    .bind(userId, organizationId).first<{ role: string; createdAt: string | number; metadata: string | null }>();
+    .bind(userId, organizationId).first<ScopeMember>();
   if (!member) return null;
-  if (member.metadata && orgPlan(member.metadata) === "single" && member.role.split(",").includes("owner")) return {kind:"personal"};
-  return workScope(await changesFor(env,userId), organizationId);
+  const changes = personalOwner(member) ? [] : await changesFor(env, userId);
+  return teamScope(member, changes, organizationId);
 }
 
 export async function getEffectiveSessionScope(env: Env, userId: string): Promise<SessionScope> {

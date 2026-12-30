@@ -1,5 +1,5 @@
 import { dutyEnabled } from "./worker-permissions.js";
-import { getPrimaryMembership } from "./memberships.js";
+import { getPrimaryMembership, type PrimaryMembership } from "./memberships.js";
 import { ownDocuments } from "./tzav8-documents.js";
 import type { Env } from "./types";
 import { silent, type Announce } from "./live.js";
@@ -20,8 +20,10 @@ function validDate(value: unknown): value is string {
   return Number.isFinite(date.getTime()) && date.toISOString().startsWith(value);
 }
 
-export async function listDuty(env: Env, userId: string, organizationId?: string) {
-  const membership = organizationId ? await env.DB.prepare("SELECT id FROM member WHERE userId = ? AND organizationId = ?").bind(userId, organizationId).first<{ id: string }>() : await getPrimaryMembership(env, userId);
+/** `primary` follows the same rule as in dutyEnabled. */
+export async function listDuty(env: Env, userId: string, organizationId?: string, primary?: PrimaryMembership | null) {
+  const membership = organizationId ? await env.DB.prepare("SELECT id FROM member WHERE userId = ? AND organizationId = ?").bind(userId, organizationId).first<{ id: string }>()
+    : primary === undefined ? await getPrimaryMembership(env, userId) : primary;
   if (organizationId && !membership) return [];
   return (await env.DB.prepare("SELECT start, end, weekdays FROM tzav8 WHERE user_id = ? AND membership_id IS ? ORDER BY start DESC, end DESC")
     .bind(userId, membership?.id ?? null).all<DutyRange>()).results;

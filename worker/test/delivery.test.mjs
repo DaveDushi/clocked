@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { getEffectiveDelivery, getTeamDelivery, handleDeliverySettings, listDeliveries } from "../.tmp-test/delivery.js";
 import { buildAndSendReport, sendScheduledReports } from "../.tmp-test/email.js";
 import { sendTeamTimesheets } from "../.tmp-test/team-overview.js";
-import { testDatabase } from "./helpers/database.mjs";
+import { recordQueries, testDatabase } from "./helpers/database.mjs";
 import { read } from "xlsx";
 
 const defaults = { day: 1, time: "06:00", timezone: "UTC" };
@@ -277,6 +277,190 @@ test("scheduled team delivery bundles members, retries failures and skips a succ
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM sent_reports").get().n, 3);
   await sendScheduledReports(env, due);
   assert.equal(messages.length, 2);
+});
+
+function scheduledMail(t, env, send) {
+  const errors = [];
+  t.mock.method(console, "error", (...args) => errors.push(args));
+  Object.assign(env, { MAIL_FROM: "reports@example.test", EMAIL_PROVIDER: "cloudflare", EMAIL: { send } });
+  return errors;
+}
+
+test("the scope migration protects old periods for personal and all current team deliveries", t => {
+  const { sqlite } = testDatabase({ beforeMigration(name, db) {
+    if (name !== "0038_sent_reports_scope.sql") return;
+    db.exec(`INSERT INTO user (id,name,email,emailVerified,createdAt,updatedAt) VALUES ('u','User','u@example.test',1,1,1);
+      INSERT INTO organization (id,name,slug,createdAt) VALUES ('a','Acme','acme',1),('b','Other','other',1);
+      INSERT INTO member (id,organizationId,userId,role,createdAt) VALUES
+        ('one','a','u','member',1),('two','b','u','member',2),('three','b','u','admin',3);
+      INSERT INTO sent_reports VALUES ('2026-09','u','original'),('2026-08','former','earlier')`);
+  } });
+  t.after(() => sqlite.close());
+  sqlite.exec("INSERT INTO sent_reports (period,userId,sent_utc) VALUES ('2026-10','u','legacy')");
+  const rows = sqlite.prepare("SELECT * FROM sent_reports ORDER BY period, scope").all();
+  assert.deepEqual(rows.map(r => [r.period, r.userId, r.scope, r.sent_utc]), [
+    ["2026-08", "former", "", "earlier"],
+    ["2026-09", "u", "", "original"], ["2026-09", "u", "a", "original"], ["2026-09", "u", "b", "original"],
+    ["2026-10", "u", "", "legacy"],
+  ]);
+});
+
+test("both teams receive their share of a member's hours once on the same schedule", async t => {
+  const { env, sqlite } = fixture(t);
+  sqlite.exec(`UPDATE member SET role='member' WHERE id='admin-a';
+    INSERT INTO member (id,organizationId,userId,role,createdAt) VALUES ('worker-b','b','worker','member',2);
+    INSERT INTO work_change (user_id,at_ms,org) VALUES ('worker',${Date.parse("2026-09-01T10:00:00Z")},'b');
+    INSERT INTO sessions (id,user_id,start_utc,end_utc) VALUES ('shared','worker','2026-09-01T09:00:00Z','2026-09-01T12:00:00Z')`);
+  const messages = [];
+  scheduledMail(t, env, async message => { messages.push(message); });
+  const due = new Date("2026-10-01T06:00:00Z");
+  await sendScheduledReports(env, due);
+  assert.equal(messages.length, 3);
+  assert.match(messages.find(m => m.to.includes("owner@example.test")).text, /worker <worker@example.test>: 1:00/);
+  assert.match(messages.find(m => m.to.includes("otherOwner@example.test")).text, /worker <worker@example.test>: 2:00/);
+  assert.deepEqual(sqlite.prepare("SELECT scope FROM sent_reports WHERE userId='worker' ORDER BY scope").all().map(r => r.scope), ["a", "b"]);
+  await sendScheduledReports(env, due);
+  assert.equal(messages.length, 3);
+});
+
+test("cron reads only schedules on idle minutes and includes accounts with no settings when due", async t => {
+  const { env } = fixture(t);
+  const messages = [];
+  scheduledMail(t, env, async message => { messages.push(message); });
+  const queries = recordQueries(t, env.DB);
+  await sendScheduledReports(env, new Date("2026-10-01T05:59:00Z"));
+  assert.equal(queries.length, 1);
+  assert.match(queries[0], /FROM org_settings\s+UNION SELECT .* FROM user_settings/);
+  assert.doesNotMatch(queries[0], /first_membership/);
+  assert.equal(messages.length, 0);
+  await sendScheduledReports(env, new Date("2026-10-01T06:00:00Z"));
+  assert.equal(queries.filter(sql => sql.includes("first_membership")).length, 1);
+  assert.deepEqual(messages.flatMap(m => m.to).sort(),
+    ["admin@example.test", "otherOwner@example.test", "owner@example.test", "solo@example.test"]);
+  for (const time of ["06:05", "06:15", "07:00"]) {
+    await sendScheduledReports(env, new Date(`2026-10-01T${time}:00Z`));
+  }
+  assert.equal(messages.length, 4);
+});
+
+for (const retry of [5, 15, 60]) {
+  test(`scheduled reports retry at +${retry} minutes across midnight with the original period`, async (t) => {
+    const { env, request, sqlite } = fixture(t);
+    const settings = { ...chosen, sendFrequency: "weekly", sendDay: 1, sendTime: "23:58", sendTimezone: "UTC" };
+    await request(personal, settings);
+    await request(team, settings);
+    const messages = [];
+    const errors = scheduledMail(t, env, async message => {
+      messages.push(message);
+      if (messages.length <= 2) throw new Error("provider rejected reports@example.test");
+    });
+    const run = minutes => sendScheduledReports(env, new Date(Date.parse("2026-10-05T23:58:00Z") + minutes * 60_000));
+    await run(0);
+    assert.deepEqual(errors.filter(([label]) => label === "scheduled report failed").map(([, detail]) => detail), [
+      { userId: "solo", period: "2026-09-28", error: "email send failed" },
+      { organizationId: "a", period: "2026-09-28", error: "email send failed" },
+    ]);
+    await run(4);
+    assert.equal(messages.length, 2);
+    await run(retry);
+    assert.equal(messages.length, 4);
+    assert.deepEqual(messages.slice(2).map(m => m.subject), messages.slice(0, 2).map(m => m.subject));
+    for (const minutes of [5, 15, 60]) if (minutes > retry) await run(minutes);
+    assert.equal(messages.length, 4);
+    sqlite.exec("DELETE FROM sent_reports");
+    await run(61);
+    assert.equal(messages.length, 4);
+    assert.equal(errors.length, 4);
+  });
+}
+
+test("a retry run that starts while the first run is still sending does not send a report twice", async t => {
+  const { env, sqlite } = fixture(t);
+  const messages = [];
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  scheduledMail(t, env, async message => {
+    messages.push(message);
+    if (messages.length === 1) await gate;
+  });
+  const first = sendScheduledReports(env, new Date("2026-10-01T06:00:00Z"));
+  for (let i = 0; i < 500 && !messages.length; i++) await new Promise(resolve => setImmediate(resolve));
+  assert.equal(messages.length, 1);
+  await sendScheduledReports(env, new Date("2026-10-01T06:05:00Z"));
+  release();
+  await first;
+  assert.deepEqual(messages.flatMap(m => m.to).sort(),
+    ["admin@example.test", "otherOwner@example.test", "owner@example.test", "solo@example.test"]);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM settings WHERE key LIKE 'report-claim:%'").get().n, 0);
+});
+
+test("a claim left by a run that died does not block the report", async t => {
+  const { env, sqlite } = fixture(t);
+  const messages = [];
+  scheduledMail(t, env, async message => { messages.push(message); });
+  sqlite.prepare("INSERT INTO settings (key, value) VALUES ('report-claim:2026-09:user:solo', ?)").run(String(Date.now() - 5 * 60_000));
+  await sendScheduledReports(env, new Date("2026-10-01T06:00:00Z"));
+  assert.equal(messages.filter(m => m.to.includes("solo@example.test")).length, 1);
+});
+
+test("a recipient the provider refuses for good does not make the others get the report at every retry", async t => {
+  const { env, sqlite } = fixture(t);
+  sqlite.exec("INSERT INTO org_settings (organizationId, mail_to) VALUES ('a', 'payroll@example.test\nleft@example.test')");
+  const messages = [];
+  const errors = scheduledMail(t, env, async message => {
+    if (message.to.includes("left@example.test")) throw Object.assign(new Error("suppressed"), { code: "E_RECIPIENT_SUPPRESSED" });
+    messages.push(message);
+  });
+  for (const time of ["06:00", "06:05", "06:15", "07:00"]) await sendScheduledReports(env, new Date(`2026-10-01T${time}:00Z`));
+  assert.equal(messages.filter(m => m.to.includes("payroll@example.test")).length, 1);
+  assert.deepEqual(errors.filter(([label]) => label === "scheduled report failed").map(([, detail]) => detail),
+    [{ organizationId: "a", period: "2026-09", error: "email send failed" }]);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM sent_reports WHERE scope='a'").get().n, 3);
+});
+
+test("a passing failure for one recipient is still retried for the whole list", async t => {
+  const { env, sqlite } = fixture(t);
+  sqlite.exec("INSERT INTO org_settings (organizationId, mail_to) VALUES ('a', 'payroll@example.test\nsecond@example.test')");
+  const messages = [];
+  let fail = true;
+  scheduledMail(t, env, async message => {
+    if (fail && message.to.includes("second@example.test")) throw Object.assign(new Error("busy"), { code: "E_INTERNAL_SERVER_ERROR" });
+    messages.push(message);
+  });
+  await sendScheduledReports(env, new Date("2026-10-01T06:00:00Z"));
+  fail = false;
+  await sendScheduledReports(env, new Date("2026-10-01T06:05:00Z"));
+  const received = address => messages.filter(m => m.to.includes(address)).length;
+  assert.deepEqual([received("payroll@example.test"), received("second@example.test")], [2, 1]);
+});
+
+test("a failed report build does not prevent later accounts or teams from sending", async t => {
+  const { env, sqlite } = fixture(t);
+  sqlite.exec("INSERT INTO user (id,name,email,emailVerified,createdAt,updatedAt) VALUES ('second','second','second@example.test',1,1,1)");
+  const messages = [];
+  const errors = scheduledMail(t, env, async message => { messages.push(message); });
+  const { prepare } = env.DB;
+  const failed = new Set();
+  t.mock.method(env.DB, "prepare", sql => {
+    const statement = prepare(sql);
+    if (!sql.includes("FROM sessions")) return statement;
+    const bind = statement.bind;
+    statement.bind = function (id, ...rest) {
+      if (id === "solo" || id === "owner") {
+        failed.add(id);
+        throw new Error(id === "solo" ? "read failed" : "failed for owner@example.test");
+      }
+      return bind.call(this, id, ...rest);
+    };
+    return statement;
+  });
+  await sendScheduledReports(env, new Date("2026-10-01T06:00:00Z"));
+  assert.deepEqual(failed, new Set(["solo", "owner"]));
+  assert.deepEqual(messages.flatMap(m => m.to), ["second@example.test", "otherOwner@example.test"]);
+  assert.deepEqual(errors, [
+    ["scheduled report failed", { userId: "solo", period: "2026-09", error: "read failed" }],
+    ["scheduled report failed", { organizationId: "a", period: "2026-09", error: "redacted" }],
+  ]);
 });
 
 for (const target of [personal, team]) {

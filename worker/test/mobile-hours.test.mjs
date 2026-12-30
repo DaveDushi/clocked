@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { handleDesktopToday, handleHours, handleMobileHours, handleOwnManualSession } from "../.tmp-test/hours.js";
+import { buildTimesheet } from "../.tmp-test/report.js";
 import { setSetting } from "../.tmp-test/settings.js";
-import { testDatabase } from "./helpers/database.mjs";
+import { workScope } from "../.tmp-test/team-scope.js";
+import { workState } from "../.tmp-test/work-teams.js";
+import { queryPlan, recordQueries, testDatabase } from "./helpers/database.mjs";
 
 const NOW = new Date("2026-09-02T18:00:00Z");
 
@@ -61,6 +64,66 @@ test("the phone and the dashboard return the same month", async (t) => {
   assert.equal(phone.weekMinutes, undefined);
 });
 
+test("the week total comes from the same read and leaves the month as it was", async (t) => {
+  const { env, sqlite, url } = fixture(t);
+  const session = sqlite.prepare("INSERT INTO sessions(id,user_id,start_utc,end_utc,start_reason,end_reason,timezone,edited_by) VALUES(?,'alice',?,?,'unlock','lock',?,?)");
+  // Alice joined Alpha in the middle of the week, with a paid lunch, overtime and projects.
+  sqlite.exec(`INSERT INTO organization(id,name,slug,metadata,createdAt) VALUES('a','Alpha','a','{"plan":"team"}',1);
+    INSERT INTO member(id,organizationId,userId,role,createdAt) VALUES('ma','a','alice','member',1);
+    INSERT INTO org_time_policy(organizationId,paid_lunch_minutes,overtime_mode,overtime_threshold_minutes) VALUES('a',30,'weekly',600);
+    INSERT INTO projects(id,organization_id,name,created_by,created_at) VALUES('p','a','Site','alice',1),('q','a','Office','alice',1);
+    INSERT INTO project_change(id,user_id,organization_id,at_ms,project_id,created_at) VALUES('c1','alice','a',1,'p',1);
+    UPDATE work_change SET at_ms=${Date.parse("2026-08-31T09:30:00Z")} WHERE user_id='alice'`);
+  sqlite.prepare("INSERT INTO project_change(id,user_id,organization_id,at_ms,project_id,created_at) VALUES('c2','alice','a',?,'q',1)").run(Date.parse("2026-09-01T10:00:00Z"));
+  session.run("lunch-1", "2026-08-31T10:00:00.000Z", "2026-08-31T12:00:00.000Z", "UTC", null);
+  session.run("lunch-2", "2026-08-31T12:45:00.000Z", "2026-08-31T18:00:00.000Z", "UTC", null);
+  session.run("edited", "2026-09-02T08:00:00.000Z", "2026-09-02T17:00:00.000Z", "Asia/Tokyo", "alice");
+  session.run("sunday", "2026-08-30T08:00:00.000Z", "2026-08-30T17:00:00.000Z", "UTC", null);
+  const { changes } = await workState(env, "alice");
+  const month = { env, period: "2026-09", userId: "alice", timezone: "UTC", now: NOW };
+  let checked = 0;
+  for (const [scope, organizationId] of [[{ kind: "personal" }], [workScope(changes, "a"), "a"], [workScope(changes, null)]]) {
+    const direct = await buildTimesheet({ ...month, period: "2026-08-31", scope, organizationId });
+    const { weekMinutes, ...both } = await buildTimesheet({ ...month, scope, organizationId, weekOf: "2026-08-31" });
+    assert.equal(weekMinutes, direct.report.totalMinutes);
+    assert.deepEqual(both, await buildTimesheet({ ...month, scope, organizationId }));
+    checked += weekMinutes;
+  }
+  assert.ok(checked > 0);
+  // At the end of a month the week reaches into the next one.
+  session.run("october", "2026-10-01T08:00:00.000Z", "2026-10-01T09:00:00.000Z", "UTC", null);
+  const later = { ...month, now: new Date("2026-10-01T10:00:00Z"), scope: { kind: "personal" } };
+  assert.equal((await buildTimesheet({ ...later, weekOf: "2026-09-28" })).weekMinutes, 60);
+  assert.equal((await buildTimesheet({ ...later, weekOf: "2026-09-28" })).report.totalMinutes, (await buildTimesheet(later)).report.totalMinutes);
+
+  const queries = recordQueries(t, env.DB);
+  const count = (text) => queries.filter((sql) => sql.includes(text)).length;
+  const primary = "SELECT m.id, m.organizationId, m.role, m.createdAt, o.name, o.metadata";
+  const web = await (await handleHours(url("?period=" + new Date().toISOString().slice(0, 7)), env, { id: "alice", email: "alice@example.test" })).json();
+  assert.equal(typeof web.weekMinutes, "number");
+  assert.deepEqual([count("FROM sessions"), count(primary)], [1, 1]);
+  queries.length = 0;
+  await handleMobileHours(url("?work=a"), env, "alice", NOW);
+  assert.deepEqual([count("FROM sessions"), count(primary), count("FROM work_member"), count("FROM work_change")], [1, 0, 1, 1]);
+});
+
+test("the selected team's sent date takes precedence over primary membership and still includes personal sends", async t => {
+  const { env, sqlite, get, url } = fixture(t);
+  sqlite.exec(`INSERT INTO organization(id,name,slug,metadata,createdAt) VALUES
+      ('a','Alpha','a','{"plan":"team"}',1),('b','Beta','b','{"plan":"team"}',1);
+    INSERT INTO member(id,organizationId,userId,role,createdAt) VALUES
+      ('ma','a','alice','member',1),('mb','b','alice','owner',2);
+    INSERT INTO settings (key,value) VALUES
+      ('org:a:sent:2026-09','{"alice":"2026-10-03T00:00:00Z"}'),
+      ('org:b:sent:2026-09','{"alice":"2026-10-01T00:00:00Z"}')`);
+  assert.equal((await get()).body.sent, "2026-10-03T00:00:00Z");
+  assert.equal((await get("?work=b")).body.sent, "2026-10-01T00:00:00Z");
+  const web = await handleHours(url("?period=2026-09&work=b"), env, { id: "alice", email: "alice@example.test" });
+  assert.equal((await web.json()).sent, "2026-10-01T00:00:00Z");
+  await setSetting(env, "user:alice:sent:2026-09", JSON.stringify({ alice: "2026-10-02T00:00:00Z" }));
+  assert.equal((await get("?work=b")).body.sent, "2026-10-02T00:00:00Z");
+});
+
 test("a computer's day counts every device once, from its own midnight", async (t) => {
   const { env, sqlite } = fixture(t);
   const add = sqlite.prepare("INSERT INTO sessions(id,user_id,start_utc,end_utc,start_reason,end_reason) VALUES(?,'alice',?,?,'unlock','lock')");
@@ -77,6 +140,17 @@ test("a computer's day counts every device once, from its own midnight", async (
   assert.equal(await today("2026-08-30T00:00:00Z"), 400);
   assert.equal(await today("2026-09-03T00:00:00Z"), 400);
   assert.equal(await today(""), 400);
+});
+
+test("day totals and timesheets read only the requested dates from the index", async (t) => {
+  const { env, sqlite, get } = fixture(t);
+  const queries = recordQueries(t, env.DB);
+  await handleDesktopToday(new URL("https://clocked.test/desktop/today?since=2026-09-02T00:00:00Z"), env, "alice", NOW.getTime());
+  const [today] = queries.splice(0);
+  assert.match(queryPlan(sqlite, today), /COVERING INDEX idx_sessions_user_end \(user_id=\? AND end_utc>\?\)/);
+  await get();
+  const sheet = queries.find((sql) => sql.includes("FROM sessions"));
+  assert.match(queryPlan(sqlite, sheet), /INDEX idx_sessions_user_end \(user_id=\? AND end_utc>\?\)/);
 });
 
 test("only the token's account is returned and bad periods are refused", async (t) => {

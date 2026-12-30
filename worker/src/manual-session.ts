@@ -1,3 +1,4 @@
+import { SESSION_ID } from "./ingest.js";
 import { silent, type Announce } from "./live.js";
 import { sessionInScope, type SessionScope } from "./team-scope.js";
 import { buildTimesheet, timezoneForLocalDate, validTimezoneOr } from "./report.js";
@@ -5,7 +6,7 @@ import { isValidCalendarDate, parsePeriodParam } from "./security.js";
 import { previousMonthPeriod, wallToUtc } from "./time.js";
 import type { Env } from "./types";
 
-const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
+const CLOSED_SESSION = "id = ? AND user_id = ? AND end_utc IS NOT NULL";
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 function json(obj: unknown, status = 200): Response {
@@ -81,33 +82,6 @@ export async function handleManualSession(
 
   const body = (await req.json().catch(() => ({}))) as Record<string, unknown>;
 
-  if (req.method === "DELETE") {
-    const id = typeof body.id === "string" ? body.id : "";
-    if (!SESSION_ID.test(id)) return json({ error: "id required" }, 400);
-    const original = await env.DB.prepare("SELECT start_utc, end_utc FROM sessions WHERE id = ? AND user_id = ? AND end_utc IS NOT NULL")
-      .bind(id, userId).first<{ start_utc: string; end_utc: string }>();
-    if (!original || !sessionInScope(original.start_utc, scope, original.end_utc)) return json({ error: "not found" }, 404);
-    // Any owned closed session — managers use this to drop bad desktop clockings.
-    const res = await env.DB.prepare(
-      `DELETE FROM sessions WHERE id = ? AND user_id = ? AND end_utc IS NOT NULL`,
-    )
-      .bind(id, userId)
-      .run();
-    if (!res.meta.changes) return json({ error: "not found" }, 404);
-    // Tombstone so a later desktop re-sync of the same id cannot resurrect it.
-    try {
-      await env.DB.prepare(
-        `INSERT OR IGNORE INTO session_deletions (id, user_id, deleted_at) VALUES (?, ?, ?)`,
-      )
-        .bind(id, userId, new Date().toISOString())
-        .run();
-    } catch {
-      /* table may not exist until migration applied — delete still succeeded */
-    }
-    changed();
-    return json({ ok: true });
-  }
-
   if (req.method === "POST") {
     const entry = parseEntry(body);
     if (!entry) return json({ error: "invalid date or time" }, 400);
@@ -127,36 +101,52 @@ export async function handleManualSession(
     return json({ ok: true });
   }
 
-  if (req.method === "PATCH") {
+  if (req.method === "DELETE" || req.method === "PATCH") {
     const id = typeof body.id === "string" ? body.id : "";
     if (!SESSION_ID.test(id)) return json({ error: "id required" }, 400);
-    const entry = parseEntry(body);
-    if (!entry) return json({ error: "invalid date or time" }, 400);
+    const entry = req.method === "PATCH" ? parseEntry(body) : undefined;
+    if (entry === null) return json({ error: "invalid date or time" }, 400);
     const original = await env.DB.prepare(
-      `SELECT id, timezone, replaces_id, start_utc, end_utc FROM sessions WHERE id = ? AND user_id = ? AND end_utc IS NOT NULL`,
+      `SELECT id, timezone, replaces_id, start_utc, end_utc FROM sessions WHERE ${CLOSED_SESSION}`,
     )
       .bind(id, userId)
       .first<{ id: string; timezone: string | null; replaces_id: string | null; start_utc: string; end_utc: string }>();
     if (!original || !sessionInScope(original.start_utc, scope, original.end_utc)) return json({ error: "not found" }, 404);
+    const remove = env.DB.prepare(`DELETE FROM sessions WHERE ${CLOSED_SESSION}`).bind(id, userId);
+    if (entry === undefined) {
+      const [, deleted] = await env.DB.batch([
+        env.DB.prepare(
+          `INSERT OR IGNORE INTO session_deletions (id, user_id, deleted_at)
+           SELECT id, user_id, ? FROM sessions WHERE ${CLOSED_SESSION}`,
+        ).bind(new Date().toISOString(), id, userId),
+        remove,
+      ]);
+      if (!deleted.meta.changes) return json({ error: "not found" }, 404);
+      changed();
+      return json({ ok: true });
+    }
+
     // Keep the timezone the session is shown in, so the edited times mean what the form showed.
     const sessionTimezone = validTimezoneOr(original.timezone, timezone);
     const bounds = entryBounds(entry, sessionTimezone);
     if (typeof bounds === "string") return json({ error: bounds }, 400);
     if (!sessionInScope(bounds.start.toISOString(), scope, bounds.end.toISOString())) return json({ error: "Time must fall entirely within the selected work period." }, 403);
     const replacement = crypto.randomUUID();
-    await env.DB.batch([
-      env.DB.prepare(`DELETE FROM sessions WHERE id = ? AND user_id = ?`).bind(id, userId),
+    // Another edit may have replaced the original since the scope check.
+    const [inserted] = await env.DB.batch([
+      env.DB.prepare(
+        `INSERT INTO sessions (id, start_utc, end_utc, start_reason, end_reason, timezone, user_id, edited_by, replaces_id)
+         SELECT ?, ?, ?, 'manual', 'manual', ?, ?, ?, ? FROM sessions WHERE ${CLOSED_SESSION}`,
+      ).bind(
+        replacement, bounds.start.toISOString(), bounds.end.toISOString(), sessionTimezone,
+        userId, actorId, original.replaces_id ?? original.id, id, userId,
+      ),
+      remove,
       env.DB.prepare(
         `INSERT OR IGNORE INTO session_deletions (id, user_id, deleted_at) VALUES (?, ?, ?)`,
       ).bind(id, userId, new Date().toISOString()),
-      env.DB.prepare(
-        `INSERT INTO sessions (id, start_utc, end_utc, start_reason, end_reason, timezone, user_id, edited_by, replaces_id)
-         VALUES (?, ?, ?, 'manual', 'manual', ?, ?, ?, ?)`,
-      ).bind(
-        replacement, bounds.start.toISOString(), bounds.end.toISOString(), sessionTimezone,
-        userId, actorId, original.replaces_id ?? original.id,
-      ),
     ]);
+    if (!inserted.meta.changes) return json({ error: "not found" }, 404);
     changed();
     return json({ ok: true, id: replacement });
   }

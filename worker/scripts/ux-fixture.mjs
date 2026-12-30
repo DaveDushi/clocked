@@ -21,7 +21,7 @@ writeFileSync(config, JSON.stringify({
   name: "clocked-ux-fixture", main: resolve(root, "src/index.ts"),
   assets: { directory: resolve(root, "public") },
   compatibility_date: "2026-07-01", compatibility_flags: ["nodejs_compat"],
-  vars: { BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: randomBytes(32).toString("hex"), REPORT_TZ: zone, MAIL_FROM: "local@example.test", MAIL_TO: "", EMAIL_PROVIDER: "cloudflare" },
+  vars: { BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: randomBytes(32).toString("hex"), REPORT_TZ: zone, MAIL_FROM: "local@example.test", EMAIL_PROVIDER: "cloudflare" },
   send_email: [{ name: "EMAIL" }],
   d1_databases: [{ binding: "DB", database_name: "clocked", database_id: "00000000-0000-0000-0000-000000000004", migrations_dir: resolve(root, "migrations") }],
 }));

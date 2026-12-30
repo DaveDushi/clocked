@@ -16,7 +16,6 @@ async function projectSave(path, body, method) {
   try {
     await projectRequest(path,body,method);
     await loadProjects();
-    ws.months.clear();
     await wsLoadPage();
   } catch (e) { alert(e.message); await loadProjects(); }
 }
@@ -97,7 +96,6 @@ async function relabelProjects(spans, projectId) {
   try {
     for (const {scope,startMs,endMs} of spans) await projectRequest("projects/override",{scope,startMs,endMs,projectId,targetUserId});
     if (ws.day !== day) return;
-    ws.months.clear();
     const period = day.date.slice(0,7);
     if (targetUserId) await memberView.load(wsMemberTarget(targetUserId,period));
     else await personalView.load({key:ws.me.user.id + ":" + period, period, label:ws.me.user.email,

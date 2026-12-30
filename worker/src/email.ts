@@ -1,13 +1,15 @@
 import { includeTeamProjects } from "./projects.js";
-import { getEffectiveSessionScope, getTeamSessionScope } from "./team-scope.js";
+import { getEffectiveSessionScope, getTeamSessionScope, teamHistories, teamScope } from "./team-scope.js";
+import { getTimePolicy } from "./time-policy.js";
+import { teamDutyEnabled } from "./worker-permissions.js";
 import type { Env } from "./types";
 import { payrollDocuments, readDocument, type DutyDocument } from "./tzav8-documents.js";
 import { sendEmail } from "./email-provider.js";
 import { buildTimesheet, formatHours, vacationDates, type HoursReport } from "./report.js";
 import { recordSent } from "./sent-log.js";
 import { reportPeriodTitle } from "./time.js";
-import { getTeamReportFormat, listDeliveries } from "./delivery.js";
-import { isScheduleDue, periodForSchedule } from "./schedule.js";
+import { getTeamReportFormat, listDeliveries, listSchedules } from "./delivery.js";
+import { isScheduleDue, periodForSchedule, type SendSchedule } from "./schedule.js";
 import { getPrimaryMembership } from "./memberships.js";
 import { buildTeamWorkbook, timesheetCsvRows, type TeamSheetPreview, type WorkbookMember } from "./team-workbook.js";
 
@@ -153,7 +155,7 @@ export interface SendResult {
 
 /**
  * Build and email one account's report for `period`. Unless `force` is set
- * (manual test), skips (period, user) pairs already recorded in `sent_reports`
+ * (manual test), skips (period, user, scope) entries already in `sent_reports`
  * and records successful submission there. Recipient is the
  * user's `mail_to` override, falling back to their account email.
  *
@@ -173,9 +175,9 @@ export async function buildAndSendReport(
 
   if (!opts.force) {
     const existing = await env.DB.prepare(
-      "SELECT period FROM sent_reports WHERE period = ? AND userId = ?",
+      "SELECT period FROM sent_reports WHERE period = ? AND userId = ? AND scope = ?",
     )
-      .bind(period, userId)
+      .bind(period, userId, opts.organizationId ?? "")
       .first();
     if (existing) return { ok: true, period, rows: 0, skipped: true };
   }
@@ -208,15 +210,17 @@ export async function buildAndSendReport(
     text: body.text,
     attachments: attachments.length ? attachments : undefined,
   });
-  if (!sent.ok) return { ...sent, period, rows };
+  // A refused recipient stays refused and a retry would email the others again, so a partial scheduled send is recorded.
+  if (!sent.ok && (opts.force || !sent.partial)) return { ok: false, error: sent.error, period, rows };
 
   if (!opts.force) {
     await env.DB.prepare(
-      "INSERT OR IGNORE INTO sent_reports (period, userId, sent_utc) VALUES (?, ?, ?)",
+      "INSERT OR IGNORE INTO sent_reports (period, userId, scope, sent_utc) VALUES (?, ?, ?, ?)",
     )
-      .bind(period, userId, new Date().toISOString())
+      .bind(period, userId, opts.organizationId ?? "", new Date().toISOString())
       .run();
   }
+  if (!sent.ok) return { ok: false, error: sent.error, period, rows };
   await recordSent(env, { kind: "personal", id: userId }, period, [userId]);
 
   return { ok: true, period, rows };
@@ -232,18 +236,31 @@ export async function buildTeamReport(
   period: string,
   opts: TeamReportOptions,
 ): Promise<TeamReport> {
-  const organization = await env.DB.prepare("SELECT name FROM organization WHERE id = ?")
-    .bind(opts.organizationId).first<{ name: string }>();
-  const members = await env.DB.prepare(
-    "SELECT u.id, u.name, u.email FROM member m JOIN user u ON u.id = m.userId WHERE m.organizationId = ?",
-  ).bind(opts.organizationId).all<{ id: string; name: string; email: string }>();
+  const { organizationId } = opts;
+  const [organization, members] = await Promise.all([
+    env.DB.prepare("SELECT name, metadata FROM organization WHERE id = ?")
+      .bind(organizationId).first<{ name: string; metadata: string | null }>(),
+    env.DB.prepare(
+      "SELECT u.id, u.name, u.email, m.role FROM member m JOIN user u ON u.id = m.userId WHERE m.organizationId = ?",
+    ).bind(organizationId).all<{ id: string; name: string; email: string; role: string }>(),
+  ]);
   const byId = new Map((members.results ?? []).map((member) => [member.id, member]));
   if (!organization || !opts.userIds.every((id) => byId.has(id))) {
     return { ok: false, error: "selection includes someone outside your team" };
   }
-  const format = await getTeamReportFormat(env, opts.organizationId);
+  const sent = opts.force ? [] : (await env.DB.prepare(
+    "SELECT userId FROM sent_reports WHERE period = ? AND scope = ? AND userId IN (SELECT value FROM json_each(?))",
+  ).bind(period, opts.organizationId, JSON.stringify(opts.userIds)).all<{ userId: string }>()).results;
+  const alreadySent = new Set(sent.map(row => row.userId));
+  const pending = opts.userIds.filter(id => !alreadySent.has(id));
+  const [format, includeProjects, policy, dutyOn, histories] = await Promise.all([
+    getTeamReportFormat(env, organizationId),
+    includeTeamProjects(env, organizationId),
+    getTimePolicy(env, organizationId),
+    teamDutyEnabled(env, organizationId),
+    teamHistories(env, organizationId, pending),
+  ]);
   const files: PayrollFile[] = [];
-  const includeProjects = await includeTeamProjects(env,opts.organizationId);
   const totals = new Map<string|null,{name:string;minutes:number}>();
   const workbookMembers: WorkbookMember[] = [];
   const workbookFilename = `clocked-${period}-team.xlsx`;
@@ -252,28 +269,39 @@ export async function buildTeamReport(
   const attachments: { filename: string; content: Uint8Array; contentType: string }[] = [];
   const summaries: { userId: string; label: string; hours: string; filename: string | null; hasSessions: boolean }[] = [];
   let rows = 0;
-  for (const userId of opts.userIds) {
-    if (!opts.force && await env.DB.prepare("SELECT period FROM sent_reports WHERE period = ? AND userId = ?")
-      .bind(period, userId).first()) continue;
+  const loadMember = async (userId: string) => {
     const member = byId.get(userId);
-    const scope = await getTeamSessionScope(env, userId, opts.organizationId);
-    if (!member || !scope) return { ok: false, error: "user is not in your organization" };
+    const history = histories.get(userId);
+    if (!member || !history) return null;
+    const scope = teamScope({ role: member.role, metadata: organization.metadata }, history, organizationId);
     const { csv, report, projects } = await buildTimesheet({
-      env, period, userId, timezone: opts.timezone, scope, organizationId: opts.organizationId, includeProjects,
+      env, period, userId, timezone: opts.timezone, scope, organizationId, includeProjects, policy, dutyOn,
     });
-    for (const p of projects) totals.set(p.id,{name:p.name,minutes:p.minutes+(totals.get(p.id)?.minutes ?? 0)});
-    const safeName = (member.name || member.email).normalize("NFKC").replace(/[^\p{L}\p{N}._-]+/gu, "-").slice(0, 80) || "member";
-    files.push(...payrollFiles(await payrollDocuments(env, userId, report.tzav8 ?? [], opts.organizationId), (summaries.length + 1) + "-" + safeName));
-    if (format === "workbook") workbookMembers.push({ name: member.name, email: member.email, csv, report, projects });
-    const filename = format === "workbook" ? workbookFilename : csv ? `clocked-${period}-${summaries.length + 1}-${safeName}.csv` : null;
-    if (filename) {
-      if (format === "per-member") {
-        attachments.push({ filename, content: new TextEncoder().encode(csv), contentType: "text/csv; charset=utf-8" });
-        previewFiles.push({ filename, sheets: [{ name: member.name, rows: timesheetCsvRows(csv) }] });
+    const documents = await payrollDocuments(env, userId, report.tzav8 ?? [], organizationId);
+    return { member, csv, report, projects, documents };
+  };
+  // Promise.all preserves selection order, which also determines attachment numbers.
+  const batchSize = 5;
+  for (let i = 0; i < pending.length; i += batchSize) {
+    const batch = await Promise.all(pending.slice(i, i + batchSize).map(loadMember));
+    for (const entry of batch) {
+      if (!entry) return { ok: false, error: "user is not in your organization" };
+      const { member, csv, report, projects, documents } = entry;
+      const userId = member.id;
+      for (const p of projects) totals.set(p.id,{name:p.name,minutes:p.minutes+(totals.get(p.id)?.minutes ?? 0)});
+      const safeName = (member.name || member.email).normalize("NFKC").replace(/[^\p{L}\p{N}._-]+/gu, "-").slice(0, 80) || "member";
+      files.push(...payrollFiles(documents, (summaries.length + 1) + "-" + safeName));
+      if (format === "workbook") workbookMembers.push({ name: member.name, email: member.email, csv, report, projects });
+      const filename = format === "workbook" ? workbookFilename : csv ? `clocked-${period}-${summaries.length + 1}-${safeName}.csv` : null;
+      if (filename) {
+        if (format === "per-member") {
+          attachments.push({ filename, content: new TextEncoder().encode(csv), contentType: "text/csv; charset=utf-8" });
+          previewFiles.push({ filename, sheets: [{ name: member.name, rows: timesheetCsvRows(csv) }] });
+        }
+        rows += csv.trimEnd().split("\n").length;
       }
-      rows += csv.trimEnd().split("\n").length;
+      summaries.push({ userId, label: `${member.name} <${member.email}>`, hours: formatHours(report.totalMinutes) + (report.tzav8 ? " / Tzav 8 days: " + report.tzav8.length : ""), filename, hasSessions: csv.length > 0 });
     }
-    summaries.push({ userId, label: `${member.name} <${member.email}>`, hours: formatHours(report.totalMinutes) + (report.tzav8 ? " / Tzav 8 days: " + report.tzav8.length : ""), filename, hasSessions: csv.length > 0 });
   }
   if (workbookMembers.length) {
     const workbook = buildTeamWorkbook({ title, timezone: opts.timezone, members: workbookMembers });
@@ -304,12 +332,13 @@ export async function buildAndSendTeamReport(env: Env, period: string, opts: Tea
   const { rows, userIds, message } = prepared;
   if (!userIds.length) return { ok: true, period, rows: 0, skipped: true };
   const sent = await sendEmail(env, message);
-  if (!sent.ok) return { ...sent, period, rows };
+  if (!sent.ok && (opts.force || !sent.partial)) return { ok: false, error: sent.error, period, rows };
   if (!opts.force) {
     await env.DB.batch(userIds.map((userId) => env.DB.prepare(
-      "INSERT OR IGNORE INTO sent_reports (period, userId, sent_utc) VALUES (?, ?, ?)",
-    ).bind(period, userId, new Date().toISOString())));
+      "INSERT OR IGNORE INTO sent_reports (period, userId, scope, sent_utc) VALUES (?, ?, ?, ?)",
+    ).bind(period, userId, opts.organizationId, new Date().toISOString())));
   }
+  if (!sent.ok) return { ok: false, error: sent.error, period, rows };
   await recordSent(env, { kind: "team", id: opts.organizationId }, period, userIds);
   return { ok: true, period, rows };
 }
@@ -399,19 +428,62 @@ export async function sendAccessRequest(
   });
 }
 
-/**
- * Scheduled cron fan-out: email every account whose configured local delivery
- * minute is due. For a team member, the manager's org-level schedule wins; for
- * a solo user, their personal schedule is used.
- * Recipients are likewise the effective ones — the manager's team destination in
- * a team, or the user's own `mail_to`/account email when solo.
- */
+/** Longer than one report takes to send, and shorter than the first retry mark. */
+const CLAIM_MS = 4 * 60_000;
+
+/** Claims the report first, because a slow run can still be sending when the next one starts. */
+async function sendScheduled(
+  env: Env,
+  target: { userId: string } | { organizationId: string },
+  period: string,
+  send: () => Promise<SendResult>,
+) {
+  const key = "report-claim:" + period + ("userId" in target ? ":user:" + target.userId : ":team:" + target.organizationId);
+  const claimedAt = Date.now();
+  let claimed = false;
+  let error: string | undefined;
+  try {
+    claimed = await env.DB.prepare(
+      `INSERT INTO settings (key, value) VALUES (?1, ?2)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value WHERE CAST(settings.value AS INTEGER) <= ?3 RETURNING value`,
+    ).bind(key, String(claimedAt), claimedAt - CLAIM_MS).first() !== null;
+    if (!claimed) return;
+    const result = await send();
+    if (!result.ok && !result.skipped) error = result.error ?? "unknown error";
+  } catch (e) {
+    error = String(e instanceof Error ? e.message : e);
+  }
+  if (error !== undefined) {
+    console.error("scheduled report failed", { ...target, period, error: error.includes("@") ? "redacted" : error });
+  }
+  if (!claimed) return;
+  try {
+    await env.DB.prepare("DELETE FROM settings WHERE key = ? AND value = ?").bind(key, String(claimedAt)).run();
+  } catch {
+    console.error("scheduled report claim not released", { ...target, period });
+  }
+}
+
+/** Retry unsent reports at fixed intervals, keeping the original local delivery date. */
 export async function sendScheduledReports(env: Env, now: Date): Promise<void> {
+  const instants = [0, 5, 15, 60].map(minutes => new Date(now.getTime() - minutes * 60_000));
+  const due = new Map<string, Date | null>();
+  function dueInstant(schedule: SendSchedule): Date | null {
+    const key = JSON.stringify(schedule);
+    const cached = due.get(key);
+    if (cached !== undefined) return cached;
+    const instant = instants.find(t => isScheduleDue(schedule, t)) ?? null;
+    due.set(key, instant);
+    return instant;
+  }
+
+  if (!(await listSchedules(env)).some(dueInstant)) return;
   const users = await listDeliveries(env);
   const teams = new Map<string, typeof users>();
   for (const u of users) {
     const { schedule, recipients } = u;
-    if (!isScheduleDue(schedule, now)) continue;
+    const instant = dueInstant(schedule);
+    if (!instant) continue;
     if (recipients.length === 0) continue;
     if (u.teamOrganizationId) {
       const members = teams.get(u.teamOrganizationId) ?? [];
@@ -419,19 +491,23 @@ export async function sendScheduledReports(env: Env, now: Date): Promise<void> {
       teams.set(u.teamOrganizationId, members);
       continue;
     }
-    await buildAndSendReport(env, periodForSchedule(schedule, now), {
+    const period = periodForSchedule(schedule, instant);
+    await sendScheduled(env, { userId: u.id }, period, () => buildAndSendReport(env, period, {
       force: false,
       userId: u.id,
       to: recipients,
       timezone: schedule.timezone,
-    });
+    }));
   }
   for (const [organizationId, members] of teams) {
     const first = members[0];
     if (!first) continue;
-    await buildAndSendTeamReport(env, periodForSchedule(first.schedule, now), {
+    const instant = dueInstant(first.schedule);
+    if (!instant) continue;
+    const period = periodForSchedule(first.schedule, instant);
+    await sendScheduled(env, { organizationId }, period, () => buildAndSendTeamReport(env, period, {
       force: false, organizationId, userIds: members.map((member) => member.id),
       to: first.recipients, timezone: first.schedule.timezone,
-    });
+    }));
   }
 }

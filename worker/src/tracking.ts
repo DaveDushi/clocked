@@ -8,8 +8,11 @@ export function trackingStatus(enabled: boolean, hasDevice: boolean): TrackingSt
   return !hasDevice ? "no_device" : enabled ? "tracking" : "disabled";
 }
 export async function getTracking(env: Env, userId: string) {
-  const enabled = await getSetting(env, `user:${userId}:tracking`) !== "off";
-  const device = await env.DB.prepare("SELECT id FROM api_token WHERE userId = ? AND EXISTS (SELECT 1 FROM settings WHERE key = 'device:' || api_token.id || ':connected') LIMIT 1").bind(userId).first<{ id: string }>();
+  const [setting, device] = await Promise.all([
+    getSetting(env, `user:${userId}:tracking`),
+    env.DB.prepare("SELECT id FROM api_token WHERE userId = ? AND EXISTS (SELECT 1 FROM settings WHERE key = 'device:' || api_token.id || ':connected') LIMIT 1").bind(userId).first<{ id: string }>(),
+  ]);
+  const enabled = setting !== "off";
   return { enabled, status: trackingStatus(enabled, device !== null) };
 }
 export async function handleTracking(req: Request, env: Env, userId: string, announce: Announce = silent): Promise<Response> {

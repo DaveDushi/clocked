@@ -22,7 +22,7 @@ const deviceId = "11111111-1111-4111-8111-111111111111";
 writeFileSync(config, JSON.stringify({
   name: "clocked-hours-verification", main: resolve(root, "src/index.ts"),
   compatibility_date: "2026-07-01", compatibility_flags: ["nodejs_compat"],
-  vars: { BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: randomBytes(32).toString("hex"), REPORT_TZ: "UTC", MAIL_FROM: "local@example.test", MAIL_TO: "" },
+  vars: { BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: randomBytes(32).toString("hex"), REPORT_TZ: "UTC", MAIL_FROM: "local@example.test" },
   d1_databases: [{ binding: "DB", database_name: "clocked", database_id: "00000000-0000-0000-0000-000000000001", migrations_dir: resolve(root, "migrations") }],
 }));
 function wrangler(args) {

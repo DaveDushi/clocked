@@ -215,3 +215,13 @@ test("delivery preview respects the first fortnight, exact cutoff and short mont
   assert.deepEqual(next("semimonthly", "2028-01-16", "05:59"), ["2028-01-16", "2028-01-01", "2028-01-15"]);
   assert.deepEqual(next("semimonthly", "2027-12-31"), ["2028-01-01", "2027-12-16", "2027-12-31"]);
 });
+
+test("month and day labels keep their wording when a formatter is reused", () => {
+  const fresh = (date, options) => new Intl.DateTimeFormat("en-US", { timeZone: "UTC", ...options }).format(new Date(date + "T00:00:00Z"));
+  const model = createWorkspaceModel();
+  for (const date of ["2026-01-01", "2024-02-29", "2026-09-03", "2026-12-31", "2026-01-01"]) {
+    assert.equal(model.monthLabel(date.slice(0, 7)), fresh(date, { month: "long", year: "numeric" }));
+    assert.equal(model.dayLabel(date), fresh(date, { weekday: "short", month: "short", day: "numeric" }));
+    assert.equal(model.dayLabel(date, true), fresh(date, { weekday: "long", month: "long", day: "numeric" }));
+  }
+});

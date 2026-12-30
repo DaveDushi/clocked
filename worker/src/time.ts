@@ -1,10 +1,8 @@
 //! Timezone helpers built only on `Intl` (no external date library).
 //! All conversions use the report timezone (IANA name in REPORT_TZ).
 
-/** Offset (local - UTC) in ms for the given instant in `tz`. */
-export function tzOffsetMs(date: Date, tz: string): number {
-  const dtf = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
+const FORMATS = {
+  offset: {
     hourCycle: "h23",
     year: "numeric",
     month: "2-digit",
@@ -12,8 +10,40 @@ export function tzOffsetMs(date: Date, tz: string): number {
     hour: "2-digit",
     minute: "2-digit",
     second: "2-digit",
-  });
-  const p = Object.fromEntries(dtf.formatToParts(date).map((x) => [x.type, x.value]));
+  },
+  ymd: { year: "numeric", month: "2-digit", day: "2-digit" },
+  label: { weekday: "long", month: "long", day: "numeric", year: "numeric" },
+  hm: { hourCycle: "h23", hour: "2-digit", minute: "2-digit" },
+} satisfies Record<string, Intl.DateTimeFormatOptions>;
+
+// Building a formatter costs far more than using one, and a report needs about
+// ten per session. Zone names come from stored client data, so the map is capped.
+const MAX_FORMATTERS = 500;
+const formatters = new Map<string, Intl.DateTimeFormat>();
+
+/** Throws a RangeError for an unknown zone, every time. */
+function formatter(kind: keyof typeof FORMATS, tz: string): Intl.DateTimeFormat {
+  const key = kind + "|" + tz;
+  const cached = formatters.get(key);
+  if (cached) return cached;
+  const built = new Intl.DateTimeFormat("en-US", { ...FORMATS[kind], timeZone: tz });
+  if (formatters.size >= MAX_FORMATTERS) formatters.clear();
+  formatters.set(key, built);
+  return built;
+}
+
+export function isKnownTimeZone(tz: string): boolean {
+  try {
+    formatter("ymd", tz);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Offset (local - UTC) in ms for the given instant in `tz`. */
+export function tzOffsetMs(date: Date, tz: string): number {
+  const p = Object.fromEntries(formatter("offset", tz).formatToParts(date).map((x) => [x.type, x.value]));
   const asUTC = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
   return asUTC - date.getTime();
 }
@@ -34,18 +64,13 @@ export function wallToUtc(
 }
 
 export function localYMD(date: Date, tz: string): { y: number; m: number; d: number } {
-  const dtf = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  });
-  const p = Object.fromEntries(dtf.formatToParts(date).map((x) => [x.type, x.value]));
+  const p = Object.fromEntries(formatter("ymd", tz).formatToParts(date).map((x) => [x.type, x.value]));
   return { y: +p.year, m: +p.month, d: +p.day };
 }
 
-export function isFirstOfMonth(date: Date, tz: string): boolean {
-  return localYMD(date, tz).d === 1;
+export function localDateString(date: Date, tz: string): string {
+  const { y, m, d } = localYMD(date, tz);
+  return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
 }
 
 /** "YYYY-MM" of the calendar month before `date`'s local month. */
@@ -56,16 +81,6 @@ export function previousMonthPeriod(date: Date, tz: string): string {
   return `${py}-${String(pm).padStart(2, "0")}`;
 }
 
-/** UTC bounds `[start, end)` for the local calendar month `period` ("YYYY-MM"). */
-export function monthBoundsUtc(period: string, tz: string): { start: Date; end: Date } {
-  const [y, m] = period.split("-").map(Number);
-  const start = wallToUtc(y, m, 1, 0, 0, 0, tz);
-  const ny = m === 12 ? y + 1 : y;
-  const nm = m === 12 ? 1 : m + 1;
-  const end = wallToUtc(ny, nm, 1, 0, 0, 0, tz);
-  return { start, end };
-}
-
 /** The next local midnight (as a UTC instant) strictly after `date`. */
 export function nextLocalMidnightUtc(date: Date, tz: string): Date {
   const { y, m, d } = localYMD(date, tz);
@@ -74,31 +89,14 @@ export function nextLocalMidnightUtc(date: Date, tz: string): Date {
   return new Date(guess - off);
 }
 
-const labelFmt = (tz: string) =>
-  new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
-    weekday: "long",
-    month: "long",
-    day: "numeric",
-    year: "numeric",
-  });
-
-const timeFmt = (tz: string) =>
-  new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
-    hourCycle: "h23",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-
 /** e.g. "Monday, June 29, 2026" */
 export function formatDateLabel(date: Date, tz: string): string {
-  return labelFmt(tz).format(date);
+  return formatter("label", tz).format(date);
 }
 
 /** e.g. "10:00" (24-hour) */
 export function formatHM(date: Date, tz: string): string {
-  return timeFmt(tz).format(date);
+  return formatter("hm", tz).format(date);
 }
 
 export type ReportPeriod = {

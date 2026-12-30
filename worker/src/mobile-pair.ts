@@ -1,8 +1,9 @@
 import { isApproved } from "./approval.js";
+import { bearerToken } from "./device-auth.js";
 import { closeLive, type Background } from "./live.js";
 import { clientIp, rateLimitAllowDurable } from "./rate-limit.js";
 import { timingSafeEqual } from "./security.js";
-import { forgetActivities, generateToken, hashToken, MAX_DEVICE_TOKENS, normalizeDeviceName, tokenPrefix } from "./tokens.js";
+import { forgetActivities, forgetSeen, generateToken, hashToken, MAX_DEVICE_TOKENS, normalizeDeviceName, tokenPrefix } from "./tokens.js";
 import type { Env } from "./types";
 
 // App sign-in: the browser confirms the account and gets a one-time code, and
@@ -111,12 +112,14 @@ export async function handleMobileDisconnect(req: Request, env: Env, ctx?: Backg
   if (!(await rateLimitAllowDurable(env.DB, `mobile-disconnect:${clientIp(req)}`, 30, 60_000))) {
     return reply({ error: "too many requests" }, 429);
   }
-  const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "")?.[1];
+  const token = bearerToken(req);
   if (!token) return reply({ error: "unauthorized" }, 401);
   // Rows without a hash are legacy tokens still stored as plaintext.
-  const revoked = await env.DB.prepare(
-    "DELETE FROM api_token WHERE token_hash = ? OR (token_hash IS NULL AND token = ?) RETURNING id, userId",
-  ).bind(await hashToken(token), token).first<{ id: string; userId: string }>();
+  const match = "token_hash = ? OR (token_hash IS NULL AND token = ?)", tokenHash = await hashToken(token);
+  const [, { results: [revoked] }] = await env.DB.batch<{ id: string; userId: string }>([
+    forgetSeen(env, match, tokenHash, token),
+    env.DB.prepare(`DELETE FROM api_token WHERE ${match} RETURNING id, userId`).bind(tokenHash, token),
+  ]);
   if (revoked) {
     closeLive(env, ctx, revoked.userId, revoked.id);
     await forgetActivities(env, revoked.userId, revoked.id);

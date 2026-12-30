@@ -35,7 +35,7 @@ const { privateKey } = generateKeyPairSync("ec", { namedCurve: "P-256" });
 writeFileSync(config, JSON.stringify({
   name: "clocked-live-verification", main: resolve(root, "src/entry.ts"),
   compatibility_date: "2026-07-01", compatibility_flags: ["nodejs_compat"],
-  vars: { BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: randomBytes(32).toString("hex"), REPORT_TZ: "UTC", MAIL_FROM: "", MAIL_TO: "",
+  vars: { BETTER_AUTH_URL: base, BETTER_AUTH_SECRET: randomBytes(32).toString("hex"), REPORT_TZ: "UTC", MAIL_FROM: "",
     APNS_KEY: privateKey.export({ type: "pkcs8", format: "pem" }), APNS_KEY_ID: "LOCALKEY00", APNS_TEAM_ID: "LOCALTEAM0",
     APNS_HOST: `http://127.0.0.1:${applePort}` },
   durable_objects: { bindings: [{ name: "LIVE", class_name: "LiveAccount" }] },

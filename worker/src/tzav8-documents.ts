@@ -1,7 +1,7 @@
 import { dutyEnabled, teamDutyEnabled } from "./worker-permissions.js";
 import type { Env } from "./types";
 import { silent, type Announce } from "./live.js";
-import { getPrimaryMembership, isManagerOf } from "./memberships.js";
+import { getPrimaryMembership, isManagerOf, type PrimaryMembership } from "./memberships.js";
 
 export type DutyDocument = {
   id: string; start: string; end: string; kind: string; filename: string; mime: string; size: number;
@@ -17,11 +17,12 @@ export async function ownDocuments(env: Env, userId: string) {
 }
 
 // A document stays with the membership that received it, even after a change of employer.
-export async function payrollDocuments(env: Env, userId: string, dates: string[], orgId?: string) {
+// `primary` follows the same rule as in dutyEnabled.
+export async function payrollDocuments(env: Env, userId: string, dates: string[], orgId?: string, primary?: PrimaryMembership | null) {
   if (!dates.length) return [];
   const membership = orgId
     ? await env.DB.prepare("SELECT id FROM member WHERE organizationId = ? AND userId = ?").bind(orgId, userId).first<{id: string}>()
-    : await getPrimaryMembership(env, userId);
+    : primary === undefined ? await getPrimaryMembership(env, userId) : primary;
   if (orgId && !membership) return [];
   const docs = await env.DB.prepare(`SELECT ${columns} FROM tzav8_document d
     WHERE user_id = ? AND membership_id IS ? AND start <= ? AND end >= ? ORDER BY start, kind, id`)

@@ -48,7 +48,7 @@ interface AccountDelivery extends EffectiveDelivery {
   teamOrganizationId: string | null;
 }
 
-function normalizeSchedule(row: StoredDelivery | null): SendSchedule {
+function normalizeSchedule(row: Omit<StoredDelivery, "mail_to"> | null): SendSchedule {
   return {
     ...(row?.send_frequency && row.send_frequency !== "monthly" ? { frequency: row.send_frequency } : {}),
     ...(row?.send_start_date ? { startDate: row.send_start_date } : {}),
@@ -56,6 +56,20 @@ function normalizeSchedule(row: StoredDelivery | null): SendSchedule {
     time: isValidSendTime(row?.send_time) ? row.send_time : DEFAULT_SEND_TIME,
     timezone: isValidTimeZone(row?.send_timezone) ? row.send_timezone : DEFAULT_SEND_TIMEZONE,
   };
+}
+
+/** Include the default schedule for accounts and teams without a settings row. */
+export async function listSchedules(env: Env): Promise<SendSchedule[]> {
+  const rows = await env.DB.prepare(
+    `SELECT send_day, send_time, send_timezone, send_frequency, send_start_date FROM org_settings
+     UNION SELECT send_day, send_time, send_timezone, send_frequency, send_start_date FROM user_settings`,
+  ).all<Omit<StoredDelivery, "mail_to">>();
+  const schedules = new Map<string, SendSchedule>();
+  for (const row of [...rows.results, null]) {
+    const schedule = normalizeSchedule(row);
+    schedules.set(JSON.stringify(schedule), schedule);
+  }
+  return [...schedules.values()];
 }
 
 function parseRecipients(raw: string | null): string[] {

@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { runInNewContext } from "node:vm";
 import { dashboardResponse } from "../.tmp-test/dashboard.js";
 
-async function fixture({ verified = true, approved = true, metadataStatus = 200, acceptStatus = 200, offline = false } = {}) {
+async function fixture({ verified = true, approved = true, metadataStatus = 200, acceptStatus = 200, offline = false, search = "?invitation=invite-1" } = {}) {
   const html = await dashboardResponse().text();
   const script = html.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
   const nodes = new Map();
@@ -17,9 +17,9 @@ async function fixture({ verified = true, approved = true, metadataStatus = 200,
     }
     return nodes.get(id);
   }
-  const location = new URL("https://clocked.test/?invitation=invite-1");
+  const location = new URL("https://clocked.test/" + search);
   const requests = [];
-  let starts = 0;
+  let starts = 0, joined = false;
   const context = {
     URL, URLSearchParams, location, $: node,
     history: { replaceState(_state, _unused, next) { location.href = new URL(next, location).href; } },
@@ -27,7 +27,7 @@ async function fixture({ verified = true, approved = true, metadataStatus = 200,
     async startWorkspace() { starts++; },
     async api(url, init = {}) {
       requests.push({ url, init });
-      if (url === "/api/me") return Response.json({ user: { emailVerified: verified, approved, email: "me@example.test" } });
+      if (url === "/api/me") return Response.json({ user: { emailVerified: verified, approved: approved || joined, email: "me@example.test" } });
       if (url.startsWith("/api/auth/organization/get-invitation")) return Response.json(metadataStatus === 200 ? {
         id: "invite-1", organizationName: "Acme <team>", role: "member", status: "pending",
       } : { message: "Invitation not found!" }, { status: metadataStatus });
@@ -35,6 +35,7 @@ async function fixture({ verified = true, approved = true, metadataStatus = 200,
         if (offline) throw new Error("Network unavailable");
         return Response.json(acceptStatus === 200 ? {} : { message: "This invitation expired." }, { status: acceptStatus });
       }
+      if (url === "/api/invitations/individual/accept") { joined = true; return Response.json({ ok: true }); }
       throw new Error("Unexpected request: " + url);
     },
   };
@@ -119,4 +120,23 @@ test("an offline acceptance keeps consent visible and preserves the pending invi
   assert.equal(f.node("acceptTeamInvitation").disabled, false);
   assert.equal(f.node("dismissTeamInvitation").disabled, false);
   assert.match(f.node("invitationMsg").textContent, /Check your connection/);
+});
+
+test("a load without an invitation asks for the account once", async () => {
+  const f = await fixture({ search: "?page=stats" });
+  await f.context.afterLogin(false);
+  assert.deepEqual(f.requests.map(({ url }) => url), ["/api/me"]);
+  assert.equal(f.starts(), 1);
+  const waiting = await fixture({ search: "", approved: false });
+  await waiting.context.afterLogin(false);
+  assert.deepEqual(waiting.requests.map(({ url }) => url), ["/api/me"]);
+  assert.equal(waiting.starts(), 0);
+});
+
+test("accepting an individual invitation reads the account again before opening it", async () => {
+  const f = await fixture({ search: "?individualInvitation=invite-2", approved: false });
+  await f.context.afterLogin(false);
+  assert.deepEqual(f.requests.map(({ url }) => url), ["/api/me", "/api/invitations/individual/accept", "/api/me"]);
+  assert.equal(f.location.search, "");
+  assert.equal(f.starts(), 1);
 });

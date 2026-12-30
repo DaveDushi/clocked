@@ -14,6 +14,9 @@ const password = "live-sync-test-password";
 const hash = "pbkdf2$100000$" + Buffer.from("0123456789abcdef").toString("base64") + "$" +
   pbkdf2Sync(password, "0123456789abcdef", 100000, 32, "sha256").toString("base64");
 
+// Sign-in limits are kept in memory for the whole file, so addresses never repeat.
+let ip = 0;
+
 async function fixture(t) {
   const { DB, sqlite } = testDatabase();
   t.after(() => sqlite.close());
@@ -30,11 +33,10 @@ async function fixture(t) {
   const tokens = {};
   for (const id of ["boss", "ann", "solo"]) tokens[id] = await mintToken(env, id, id + " device");
   const cookies = {};
-  let ip = 0;
   const send = async (path, { method = "GET", body, raw, headers = {} } = {}) => {
     const text = body === undefined ? raw : JSON.stringify(body);
     const response = await worker.fetch(new Request(base + path, { method, body: text,
-      headers: { origin: base, "content-type": "application/json", "x-forwarded-for": `192.0.2.${++ip % 250}`, ...headers } }), env, ctx);
+      headers: { origin: base, "content-type": "application/json", "x-forwarded-for": `198.18.${++ip >> 8}.${ip & 255}`, ...headers } }), env, ctx);
     await ctx.settle();
     return response;
   };
@@ -212,15 +214,51 @@ test("revoking, rotating, disconnecting and deleting close sockets and forget pu
   activity("any", "boss");
   sqlite.exec("CREATE TEMP TRIGGER broken BEFORE DELETE ON live_activity BEGIN SELECT RAISE(ABORT, 'unavailable'); END");
   const errors = t.mock.method(console, "error", () => {});
-  assert.equal((await web("boss", "/api/account/delete", { confirm: "DELETE" })).status, 200);
-  assert.deepEqual(closes(), [{ user: "boss", close: null }]);
-  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM api_token WHERE userId='boss'").get().n, 0, "signed out even when cleanup fails");
+  assert.equal((await web("boss", "/api/account/delete", { confirm: "DELETE" })).status, 500);
+  assert.deepEqual(closes(), []);
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM api_token WHERE userId='boss'").get().n, 1, "failed deletion keeps the device signed in");
   assert.equal(errors.mock.callCount(), 1);
   assert.deepEqual(devices(), ["any"]);
   sqlite.exec("DROP TRIGGER broken");
   assert.equal((await web("boss", "/api/account/delete", { confirm: "DELETE" })).status, 200);
   assert.deepEqual(devices(), []);
+  assert.deepEqual(closes(), [{ user: "boss", close: null }]);
+  assert.equal((await web("boss", "/api/account/delete", { confirm: "DELETE" })).status, 200);
   assert.deepEqual(closes(), [], "no devices left, so the object is not called");
+});
+
+test("a manager can edit their own time in a second team without gaining access to the first team's hours", async t => {
+  const { sqlite, web } = await fixture(t);
+  sqlite.exec(`INSERT INTO organization(id,name,slug,metadata,createdAt) VALUES
+      ('second','Second','second','{"plan":"team"}',1),('legacy','Personal','legacy','{"plan":"single"}',1);
+    INSERT INTO member(id,userId,organizationId,role,createdAt) VALUES
+      ('m-second','ann','second','owner',2),('m-legacy','ann','legacy','owner',1);
+    INSERT INTO work_change(user_id,at_ms,org) VALUES ('ann',${Date.parse("2025-09-02T00:00:00Z")},'second');
+    INSERT INTO sessions(id,user_id,start_utc,end_utc) VALUES
+      ('old-session','ann','2025-09-01T08:00:00Z','2025-09-01T09:00:00Z'),
+      ('new-session','ann','2025-09-02T08:00:00Z','2025-09-02T09:00:00Z')`);
+  const edit = (org, id, date, method = "PATCH") => web("ann", "/api/team/manual-session?organizationId=" + org + "&userId=ann",
+    { id, date, start: "08:00", end: "10:00" }, method);
+  assert.equal((await edit("second", "new-session", "2025-09-02")).status, 200);
+  assert.equal((await edit("second", "old-session", "2025-09-01")).status, 404);
+  assert.equal((await edit("team", "old-session", "2025-09-01")).status, 403);
+  for (const method of ["POST", "PATCH", "DELETE"]) {
+    assert.equal((await edit("legacy", "old-session", "2025-09-01", method)).status, 403);
+  }
+  assert.equal(sqlite.prepare("SELECT end_utc FROM sessions WHERE id='old-session'").get().end_utc, "2025-09-01T09:00:00Z");
+});
+
+test("a sessions deletion failure returns 500 without revoking the account's devices", async t => {
+  const { sqlite, live, web, tokens } = await fixture(t);
+  sqlite.exec(`INSERT INTO sessions(id,user_id,start_utc,end_utc) VALUES('keep','ann','2026-01-01','2026-01-02');
+    CREATE TRIGGER broken BEFORE DELETE ON sessions BEGIN SELECT RAISE(ABORT, 'failed'); END`);
+  t.mock.method(console, "error", () => {});
+  const response = await web("ann", "/api/account/delete", { confirm: "DELETE" });
+  assert.equal(response.status, 500);
+  assert.deepEqual(await response.json(), { error: "internal error" });
+  assert.equal(sqlite.prepare("SELECT id FROM api_token WHERE userId='ann'").get().id, tokens.ann.id);
+  assert.equal(sqlite.prepare("SELECT id FROM sessions WHERE user_id='ann'").get().id, "keep");
+  assert.deepEqual(live.take().filter(c => "close" in c), []);
 });
 
 test("an account without approval gets no hints, even by way of its team", async (t) => {
@@ -301,6 +339,111 @@ test("live routes check the upgrade, the token and approval, and pass on only th
   assert.equal((await app("boss", "/desktop/live", undefined, "GET", upgrade)).status, 404);
 });
 
+test("device routes keep their own refusal for a wrong token and for an account without approval", async (t) => {
+  const { sqlite, send, app } = await fixture(t);
+  const session = { sessions: [{ id: "status-session-1", start_utc: new Date(Date.now() - 7_200_000).toISOString(), end_utc: new Date(Date.now() - 3_600_000).toISOString() }] };
+  // Desktops drop a pending project switch on 403, so the project and team routes answer 401 instead.
+  const routes = [
+    ["/desktop/projects", 401], ["/mobile/projects", 401], ["/desktop/work", 401],
+    ["/desktop/me", 403], ["/desktop/working-hours", 403], ["/desktop/inactivity", 403],
+    ["/desktop/today?since=" + new Date(Date.now() - 3_600_000).toISOString(), 403],
+    ["/mobile/sessions", 403], ["/mobile/hours", 403], ["/mobile/manual-session", 403], ["/mobile/activity", 403],
+    ["/sessions", 403, session], ["/activity", 403, { days: [] }],
+  ];
+  const request = (path, body) => app("ann", path, body);
+  for (const [path, , body] of routes) {
+    const method = body ? "POST" : "GET";
+    assert.equal((await send(path, { method, body })).status, 401, path + " without a token");
+    assert.equal((await send(path, { method, body, headers: { authorization: "Bearer clk_wrong_token" } })).status, 401, path + " with a wrong token");
+    assert.ok(![401, 403].includes((await request(path, body)).status), path + " with approval");
+  }
+  assert.equal((await request("/sessions", session)).status, 200);
+  sqlite.exec("INSERT INTO settings VALUES('user:ann:tracking','off')");
+  assert.equal((await request("/sessions", session)).status, 409);
+  sqlite.exec("UPDATE user_approval SET approvedAt=NULL WHERE userId='ann'");
+  for (const [path, status, body] of routes) assert.equal((await request(path, body)).status, status, path + " while pending");
+});
+
+test("an upload that names its day gets that day's total back", async (t) => {
+  const { env, sqlite, app } = await fixture(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-10-01T15:00:00Z") });
+  const session = { id: "today-desktop", start_utc: "2026-10-01T09:00:00+00:00", end_utc: "2026-10-01T12:00:00+00:00" };
+  sqlite.exec("INSERT INTO sessions(id,user_id,start_utc,end_utc) VALUES('today-phone','ann','2026-10-01T11:00:00.000Z','2026-10-01T13:00:00.000Z')");
+  const upload = async (since, sessions = [session]) => {
+    const response = await app("ann", "/sessions" + (since === undefined ? "" : "?since=" + encodeURIComponent(since)), { sessions });
+    return { status: response.status, body: await response.json() };
+  };
+  const stored = { ok: true, upserted: 1, accepted: ["today-desktop"] };
+  const midnight = "2026-10-01T00:00:00+00:00";
+  const { spans } = await (await app("ann", "/desktop/today?since=" + encodeURIComponent(midnight))).json();
+  assert.deepEqual(spans, [[Date.parse("2026-10-01T11:00:00Z"), Date.parse("2026-10-01T13:00:00Z")]]);
+  const { status, body } = await upload(midnight);
+  assert.equal(status, 200);
+  assert.deepEqual(body, { ...stored, today: [[Date.parse("2026-10-01T09:00:00Z"), Date.parse("2026-10-01T13:00:00Z")]] });
+  assert.deepEqual(body.today, (await (await app("ann", "/desktop/today?since=" + encodeURIComponent(midnight))).json()).spans);
+  for (const since of [undefined, "", "today", String(Date.parse(midnight)), "2026-09-29T00:00:00Z", "2026-10-02T00:00:00Z"]) {
+    assert.deepEqual(await upload(since), { status: 200, body: stored }, String(since));
+  }
+
+  sqlite.exec("DELETE FROM sessions WHERE id='today-desktop'; INSERT INTO session_deletions VALUES('today-desktop','ann','2026')");
+  assert.deepEqual((await upload(midnight)).body, { ok: true, upserted: 0, accepted: ["today-desktop"], today: spans });
+  assert.equal("today" in (await upload(midnight, [])).body, false);
+
+  const { prepare } = env.DB;
+  t.mock.method(env.DB, "prepare", (sql) => {
+    if (sql.startsWith("SELECT start_utc, end_utc FROM sessions")) throw new Error("unavailable");
+    return prepare(sql);
+  });
+  const errors = t.mock.method(console, "error", () => {});
+  assert.deepEqual(await upload(midnight, [{ ...session, id: "today-second" }]), { status: 200, body: { ...stored, accepted: ["today-second"] } });
+  assert.equal(errors.mock.callCount(), 1);
+});
+
+test("one uploaded session costs six D1 round trips", async (t) => {
+  const { env, app } = await fixture(t);
+  const upload = (id) => app("ann", "/sessions", { sessions: [{ id, start_utc: new Date(Date.now() - 7_200_000).toISOString(), end_utc: new Date().toISOString() }] });
+  assert.equal((await upload("round-trip-1")).status, 200);
+  let trips = 0;
+  const { prepare, batch } = env.DB;
+  // Statements that run inside a batch share its round trip.
+  let batching = false;
+  env.DB = { ...env.DB, async batch(statements) {
+    trips++; batching = true;
+    try { return await batch(statements); } finally { batching = false; }
+  }, prepare(sql) {
+    const statement = prepare(sql);
+    for (const name of ["first", "all", "run"]) {
+      const call = statement[name].bind(statement);
+      statement[name] = (...args) => { if (!batching) trips++; return call(...args); };
+    }
+    return statement;
+  } };
+  assert.equal((await upload("round-trip-2")).status, 200);
+  assert.equal(trips, 6);
+});
+
+test("the account summary matches each account's own permissions, approved or not", async (t) => {
+  const { sqlite, web } = await fixture(t);
+  const me = async (actor) => (await web(actor, "/api/me")).json();
+  sqlite.exec("INSERT INTO settings VALUES('org:team:worker_edit_permission','add_only')");
+  const ann = await me("ann");
+  assert.deepEqual([ann.editPermission, ann.canEditTimes, ann.canAddTimes, ann.manager, ann.tzav8Enabled], ["add_only", false, true, false, false]);
+  assert.deepEqual(ann.managers, [{ name: "boss", email: "boss@x.test" }]);
+  assert.deepEqual(ann.work.teams.map((team) => [team.id, team.permission]), [["team", "add_only"]]);
+  assert.deepEqual(ann.tracking, { enabled: true, status: "no_device" });
+  sqlite.exec("INSERT INTO settings VALUES('org:team:tzav8','1')");
+  assert.equal((await me("ann")).tzav8Enabled, true);
+  const boss = await me("boss");
+  assert.deepEqual([boss.editPermission, boss.manager, boss.managers, boss.tzav8Enabled], ["full", true, [], true]);
+  const solo = await me("solo");
+  assert.deepEqual([solo.orgs, solo.editPermission, solo.manager, solo.managers, solo.tzav8Enabled], [[], "full", false, [], true]);
+
+  sqlite.exec("DELETE FROM user_approval WHERE userId='ann'");
+  const pending = await me("ann");
+  assert.deepEqual([pending.user.approved, pending.orgs, pending.work, pending.tracking, pending.managers, pending.tzav8Enabled], [false, [], null, null, [], false]);
+  assert.equal(pending.editPermission, "add_only", "read from the membership the summary does not list");
+});
+
 test("announce batches accounts and survives a failing one", async (t) => {
   const { DB, sqlite } = testDatabase();
   t.after(() => sqlite.close());
@@ -349,4 +492,24 @@ test("last seen is written at once and then at most every ten minutes", async (t
   t.mock.timers.tick(1);
   await use();
   assert.equal(seen(), "2026-10-01T10:10:00.000Z");
+});
+
+test("every account data response tells caches not to store it", async (t) => {
+  const { cookies, send, web, app } = await fixture(t);
+  const org = "?organizationId=team";
+  for (const path of ["/api/me", "/api/tokens", "/api/hours?period=2026-10", "/api/settings", "/api/work", "/api/tracking",
+    "/api/working-hours", "/api/projects", "/api/export", "/api/auth/get-session", "/preview?period=2026-10",
+    "/api/team/overview" + org + "&period=2026-10", "/api/team/hours" + org + "&userId=ann&period=2026-10",
+    "/api/team/members" + org, "/api/team/settings" + org, "/api/team/time-policy" + org]) {
+    const response = await web("boss", path);
+    assert.equal(response.status, 200, path);
+    assert.match(response.headers.get("cache-control") ?? "", /no-store/, path);
+  }
+  assert.equal((await app("ann", "/desktop/projects", undefined)).headers.get("cache-control"), "no-store");
+  assert.equal((await send("/api/me")).headers.get("cache-control"), "no-store");
+
+  const page = await send("/", { headers: { cookie: cookies.boss } });
+  assert.equal(page.headers.get("cache-control"), "no-cache");
+  assert.deepEqual(page.headers.getSetCookie(), []);
+  assert.equal(await page.text(), await (await send("/")).text(), "the page is the same for every visitor");
 });

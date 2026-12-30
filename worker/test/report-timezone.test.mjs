@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { buildTimesheet, timezoneForLocalDate } from "../.tmp-test/report.js";
+import { buildTimesheet, timezoneForLocalDate, validTimezoneOr } from "../.tmp-test/report.js";
+import { formatDateLabel, formatHM, localYMD, wallToUtc } from "../.tmp-test/time.js";
 
 function envWithSessions(sessions) {
   return {
@@ -23,6 +24,20 @@ function envWithSessions(sessions) {
     },
   };
 }
+
+test("an unknown zone is refused every time and never affects a known one", () => {
+  for (let i = 0; i < 2; i++) {
+    assert.throws(() => wallToUtc(2026, 9, 1, 0, 0, 0, "Not/AZone"), RangeError);
+    assert.equal(validTimezoneOr("Not/AZone", "UTC"), "UTC");
+    assert.equal(validTimezoneOr("asia/tokyo", "UTC"), "asia/tokyo");
+  }
+  const at = new Date("2026-08-31T15:30:00Z");
+  assert.deepEqual([formatDateLabel(at, "Asia/Tokyo"), formatHM(at, "Asia/Tokyo")], ["Tuesday, September 1, 2026", "00:30"]);
+  assert.deepEqual([formatDateLabel(at, "UTC"), formatHM(at, "UTC")], ["Monday, August 31, 2026", "15:30"]);
+  const ymd = localYMD(at, "UTC");
+  ymd.d = 1;
+  assert.equal(localYMD(at, "UTC").d, 31);
+});
 
 test("CSV report uses the explicitly supplied user timezone", async () => {
   const env = envWithSessions([

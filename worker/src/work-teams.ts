@@ -9,10 +9,12 @@ import { partition, type Override, type Switch } from "./project-time.js";
 type ProjectRow = { id:string; name:string; color:string; archived_at:number|null };
 
 export async function workState(env: Env, userId: string) {
-  const teams = (await env.DB.prepare(
-    "SELECT m.organizationId AS id,o.name,m.role FROM work_member m JOIN organization o ON o.id=m.organizationId WHERE m.userId=? ORDER BY o.name"
-  ).bind(userId).all<{id:string; name:string; role:string}>()).results;
-  const changes = await changesFor(env,userId);
+  const [{results:teams},changes] = await Promise.all([
+    env.DB.prepare(
+      "SELECT m.organizationId AS id,o.name,m.role FROM work_member m JOIN organization o ON o.id=m.organizationId WHERE m.userId=? ORDER BY o.name"
+    ).bind(userId).all<{id:string; name:string; role:string}>(),
+    changesFor(env,userId),
+  ]);
   return {teams, active:changes.at(-1)?.org ?? "", changes};
 }
 

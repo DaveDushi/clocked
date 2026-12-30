@@ -1,4 +1,4 @@
-import { setSetting } from "./settings.js";
+import { approvedSql } from "./approval.js";
 import type { Env } from "./types";
 
 // Per-account Bearer tokens for desktop sync. The full secret is shown once at
@@ -57,6 +57,8 @@ export interface TokenSummary {
 
 export const MAX_DEVICE_TOKENS = 20;
 export const MAX_DEVICE_NAME_LENGTH = 64;
+/** Anything shorter cannot be a token, so it is refused without a lookup. */
+export const MIN_TOKEN_LENGTH = 8;
 
 /** Validate and normalize a dashboard-provided device name. */
 export function normalizeDeviceName(value: unknown): string | null {
@@ -160,26 +162,45 @@ export async function forgetActivities(env: Env, userId: string, deviceId: strin
   }
 }
 
+/**
+ * Forget when the devices of the matching tokens last synced. Batch it before
+ * the delete of those tokens, with the same condition.
+ */
+export function forgetSeen(env: Env, where: string, ...values: string[]): D1PreparedStatement {
+  return env.DB.prepare(
+    `DELETE FROM settings WHERE key IN (SELECT 'device:' || id || ':connected' FROM api_token WHERE ${where})`,
+  ).bind(...values);
+}
+
 /** Revoke one device token owned by this user. */
 export async function revokeToken(env: Env, userId: string, id: string): Promise<boolean> {
-  const result = await env.DB.prepare("DELETE FROM api_token WHERE userId = ? AND id = ?")
-    .bind(userId, id)
-    .run();
-  if (!result.meta.changes) return false;
+  const [, revoked] = await env.DB.batch([
+    forgetSeen(env, "userId = ? AND id = ?", userId, id),
+    env.DB.prepare("DELETE FROM api_token WHERE userId = ? AND id = ?").bind(userId, id),
+  ]);
+  if (!revoked.meta.changes) return false;
   await forgetActivities(env, userId, id);
   return true;
 }
 
 /** Revoke existing token(s) and issue a new one (full secret returned once). */
 export async function rotateToken(env: Env, userId: string): Promise<TokenView> {
-  await env.DB.prepare("DELETE FROM api_token WHERE userId = ?").bind(userId).run();
+  await env.DB.batch([
+    forgetSeen(env, "userId = ?", userId),
+    env.DB.prepare("DELETE FROM api_token WHERE userId = ?").bind(userId),
+  ]);
   await forgetActivities(env, userId, null);
   const token = generateToken();
   const summary = await insertHashed(env, userId, token, "Regenerated device");
   return { token, ...summary, exists: true, created: true };
 }
 
-export interface TokenOwner { userId: string; deviceId: string }
+export interface TokenOwner {
+  userId: string;
+  deviceId: string;
+  /** Whether the account may use the app. Each route decides how to refuse one that may not. */
+  approved: boolean;
+}
 
 const SEEN_INTERVAL_MS = 10 * 60_000;
 
@@ -187,7 +208,11 @@ const SEEN_INTERVAL_MS = 10 * 60_000;
 async function markSeen(env: Env, deviceId: string, seen: string | null): Promise<void> {
   // Older servers stored "1", which is not a date and counts as due.
   if (seen && Date.now() - Date.parse(seen) < SEEN_INTERVAL_MS) return;
-  await setSetting(env, `device:${deviceId}:connected`, new Date().toISOString());
+  // A device revoked since its token was looked up must not leave a row behind.
+  await env.DB.prepare(
+    `INSERT INTO settings (key, value) SELECT 'device:' || id || ':connected', ? FROM api_token WHERE id = ?
+     ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+  ).bind(new Date().toISOString(), deviceId).run();
 }
 
 export async function userIdForToken(env: Env, token: string): Promise<string | null> {
@@ -199,27 +224,28 @@ export async function userIdForToken(env: Env, token: string): Promise<string | 
  * Supports hashed rows and legacy plaintext; upgrades legacy on hit.
  */
 export async function tokenOwner(env: Env, token: string): Promise<TokenOwner | null> {
-  if (!token || token.length < 8) return null;
+  if (!token || token.length < MIN_TOKEN_LENGTH) return null;
 
   const tokenHash = await hashToken(token);
 
-  const findByHash = () => env.DB.prepare(
-    `SELECT userId, id, (SELECT value FROM settings WHERE key = 'device:' || api_token.id || ':connected') AS seen
-       FROM api_token WHERE token_hash = ? LIMIT 1`,
+  const find = () => env.DB.prepare(
+    `SELECT userId, id, token_hash IS NULL AS legacy, ${approvedSql("api_token.userId")} AS approved,
+            (SELECT value FROM settings WHERE key = 'device:' || api_token.id || ':connected') AS seen
+       FROM api_token WHERE token_hash = ? OR (token = ? AND token_hash IS NULL) LIMIT 1`,
   )
-    .bind(tokenHash)
-    .first<{ userId: string; id: string; seen: string | null }>();
-  let owner = await findByHash();
-  if (!owner) {
+    .bind(tokenHash, token)
+    .first<{ userId: string; id: string; legacy: number; approved: number; seen: string | null }>();
+  let owner = await find();
+  if (owner?.legacy) {
     // Upgrade a legacy plaintext row in place, so one revoked meanwhile stays
     // revoked. Looking again also finds a row another request just upgraded.
     await env.DB.prepare(
       `UPDATE api_token SET token = ?, token_hash = ?, token_prefix = ?, name = COALESCE(NULLIF(name, ''), 'Existing device')
         WHERE token = ? AND token_hash IS NULL`,
     ).bind(`h:${tokenHash}`, tokenHash, tokenPrefix(token), token).run();
-    owner = await findByHash();
+    owner = await find();
   }
   if (!owner) return null;
   await markSeen(env, owner.id, owner.seen);
-  return { userId: owner.userId, deviceId: owner.id };
+  return { userId: owner.userId, deviceId: owner.id, approved: !!owner.approved };
 }

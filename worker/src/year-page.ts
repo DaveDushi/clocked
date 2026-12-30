@@ -1,4 +1,5 @@
 import { FONT_HEAD } from "./font-head.js";
+import { htmlResponder } from "./html-response.js";
 
 // GET /year: a private look back at the signed-in account's own year. The page
 // holds no data; it reads /api/year with the session cookie. One clock face is
@@ -615,6 +616,8 @@ start();
 </body>
 </html>`;
 
-export function yearPageResponse(): Response {
-  return new Response(HTML, { headers: { "content-type": "text/html; charset=utf-8" } });
+const respond = htmlResponder(HTML);
+
+export function yearPageResponse(req?: Request): Response {
+  return respond(req);
 }

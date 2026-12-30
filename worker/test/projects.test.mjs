@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { testDatabase } from "./helpers/database.mjs";
+import { queryPlan, recordQueries, testDatabase } from "./helpers/database.mjs";
 import { handleProjects } from "../.tmp-test/projects.js";
 import { resolveProjectTime } from "../.tmp-test/project-time.js";
 import { handleActivityIngest } from "../.tmp-test/activity.js";
@@ -111,6 +111,26 @@ test("locked worker can split own time, manager can relabel team time, lunch and
   assert.deepEqual(overview.members.find(m => m.id === "u").projects,team.projects);
   assert.deepEqual(mobile.projects,team.projects);
   assert.deepEqual(mobile.projectSpans,team.projectSpans);
+});
+
+test("the overview applies the last of several switches made at one moment before the period, reading only members' rows", async t => {
+  const {env,sqlite,sheet} = fixture(t);
+  sqlite.exec(`INSERT INTO projects(id,organization_id,name,created_by,created_at) VALUES('one','team','One','boss',1),('two','team','Two','boss',1);
+    UPDATE work_change SET at_ms=0 WHERE user_id='u'`);
+  const before = Date.parse("2024-11-01T09:00:00Z");
+  const pick = sqlite.prepare("INSERT INTO project_change(id,user_id,organization_id,at_ms,order_ms,project_id,created_at) VALUES(?,?,'team',?,?,?,1)");
+  pick.run("z","u",before,before + 1,"two");
+  pick.run("a","u",before,before + 2,"one");
+  pick.run("old","u",before - 1,before + 9,"two");
+  pick.run("stranger","nobody",at,null,"two");
+  const queries = recordQueries(t,env.DB);
+  const {members} = await buildTeamOverview(env,"team","2025-01","UTC");
+  const {projects} = members.find(m => m.id === "u");
+  assert.deepEqual(projects.map(p => p.name),["One"]);
+  assert.deepEqual(projects,(await sheet("team")).projects);
+  const reads = queries.filter(sql => sql.includes("FROM member m JOIN project_"));
+  assert.equal(reads.length,2);
+  for (const sql of reads) assert.doesNotMatch(queryPlan(sqlite,sql),/SCAN/);
 });
 
 test("team creation policy and emailed workbook opt-in are manager controlled", async t => {

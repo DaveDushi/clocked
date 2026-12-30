@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { buildTeamOverview, sendTeamTimesheets } from "../.tmp-test/team-overview.js";
 import { recordSent } from "../.tmp-test/sent-log.js";
-import { testDatabase } from "./helpers/database.mjs";
+import { queryPlan, recordQueries, testDatabase } from "./helpers/database.mjs";
 
 // Thursday 1 October 2026: the week began in September.
 const now = new Date("2026-10-01T15:00:00Z");
@@ -128,6 +128,17 @@ test("last recorded ignores time added by hand and counts recordings that were e
   assert.equal(by.ben.lastRecorded, "2026-09-25");
   assert.equal(by.cy.lastRecorded, null);
   assert.equal(by.cy.stats.workedMinutes, 480, "the hours still count");
+});
+
+test("the overview reads sessions through each member's dates", async (t) => {
+  const h = fixture(t);
+  const queries = recordQueries(t, h.env.DB);
+  await h.overview("2026-09");
+  const period = queries.find((sql) => /JOIN sessions s ON|FROM sessions s JOIN/.test(sql) && sql.includes("s.start_utc < ?"));
+  assert.match(queryPlan(h.sqlite, period), /SEARCH s USING INDEX idx_sessions_user_end \(user_id=\? AND end_utc>\?\)/);
+  const newest = queryPlan(h.sqlite, queries.find((sql) => sql.includes("ORDER BY x.end_utc DESC LIMIT 1")));
+  assert.match(newest, /SEARCH x USING INDEX idx_sessions_user_end \(user_id=\?\)/);
+  assert.doesNotMatch(newest, /TEMP B-TREE/);
 });
 
 test("hand-added time is ignored inside earlier team windows too", async (t) => {

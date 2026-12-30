@@ -4,7 +4,7 @@ import { handleIngest } from "../.tmp-test/ingest.js";
 import { handleManualSession } from "../.tmp-test/manual-session.js";
 import { MOBILE_SESSION_CAP_MS as CAP, capMobileSessions, handleMobileSessions } from "../.tmp-test/mobile-sessions.js";
 import { buildTimesheet } from "../.tmp-test/report.js";
-import { testDatabase } from "./helpers/database.mjs";
+import { queryPlan, recordQueries, testDatabase } from "./helpers/database.mjs";
 
 const HOUR = 3600000;
 const T0 = Date.parse("2026-09-01T08:00:00.123Z");
@@ -53,6 +53,27 @@ test("start and stop use server time and retries change nothing", async (t) => {
   assert.deepEqual((await start(T0 + 2 * HOUR)).sessions, [done]);
   assert.deepEqual((await call(T0 + 2 * HOUR)).sessions, [done]);
   assert.equal((await sheet()).report.totalMinutes, 60);
+});
+
+test("the reply lists running, recent and unreviewed sessions without reading every old one", async (t) => {
+  const { env, sqlite, start, stop, call, edit } = fixture(t);
+  const id = (n) => `${n}b9e7c1d-b7b0-4477-a8c1-579ba264ad40`;
+  const DAY = 24 * HOUR;
+  await start(T0, id(1)); await stop(T0 + HOUR, id(1));
+  // Left running, so both reach the limit. Only the second is reviewed.
+  await start(T0 + DAY, id(2)); await call(T0 + 2 * DAY);
+  await start(T0 + 2 * DAY, id(3)); await call(T0 + 3 * DAY);
+  await edit(T0 + 3 * DAY, T0 + 2 * DAY + HOUR, id(3));
+  await start(T0 + 20 * DAY, id(4)); await stop(T0 + 20 * DAY + HOUR, id(4));
+  await start(T0 + 21 * DAY, id(5));
+  const queries = recordQueries(t, env.DB);
+  const { sessions } = await call(T0 + 21 * DAY + HOUR);
+  assert.deepEqual(sessions.map((s) => [s.id, s.needsReview]), [[id(5), false], [id(4), false], [id(2), true]]);
+  const plan = queryPlan(sqlite, queries.find((sql) => sql.includes("FROM mobile_session m")));
+  assert.match(plan, /SEARCH m USING INDEX mobile_session_user_start \(user_id=\?\)/);
+  assert.match(plan, /SEARCH s USING INDEX sqlite_autoindex_sessions_1 \(id=\?\)/);
+  assert.match(plan, /SEARCH s USING INDEX idx_sessions_replaces \(replaces_id=\?\)/);
+  assert.doesNotMatch(plan, /SCAN|TEMP B-TREE/);
 });
 
 test("phone-only accounts retain the timezone at clock-in", async (t) => {

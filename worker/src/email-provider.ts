@@ -22,7 +22,18 @@ export interface EmailEnvironment {
 
 export type EmailResult =
   | { ok: true }
-  | { ok: false; error: "email not configured" | "email send failed" };
+  | {
+      ok: false;
+      error: "email not configured" | "email send failed";
+      /** Some recipients were accepted and the rest were refused for a reason a retry will not change. */
+      partial?: true;
+    };
+
+/** https://developers.cloudflare.com/email-service/api/send-emails/workers-api/#error-codes */
+const refusedRecipient = new Set([
+  "E_RECIPIENT_SUPPRESSED", "E_RECIPIENT_NOT_ALLOWED", "E_RECIPIENT_PLAN_RESTRICTED", "E_VALIDATION_ERROR",
+]);
+class RecipientsRefused extends Error {}
 
 interface EmailProvider {
   send(message: EmailMessageInput): Promise<void>;
@@ -81,9 +92,13 @@ function createEmailProvider(env: EmailEnvironment): EmailProvider {
             html: message.html, replyTo: message.replyTo,
             attachments,
           })));
-          if (results.some((result) => result.status === "rejected")) {
-            throw new Error("Cloudflare rejected an email submission");
+          const rejected = results.filter((result): result is PromiseRejectedResult => result.status === "rejected");
+          if (!rejected.length) return;
+          if (rejected.length < results.length && rejected.every(({ reason }) =>
+            refusedRecipient.has(String((reason as { code?: unknown } | null)?.code)))) {
+            throw new RecipientsRefused();
           }
+          throw new Error("Cloudflare rejected an email submission");
         },
       };
     }
@@ -143,9 +158,9 @@ export async function sendEmail(env: EmailEnvironment, message: EmailMessageInpu
   try {
     await provider.send(message);
     return { ok: true };
-  } catch {
+  } catch (error) {
     // Provider error bodies can contain addresses or authentication links.
     console.error("email.send_failed", { provider: env.EMAIL_PROVIDER ?? "resend" });
-    return { ok: false, error: "email send failed" };
+    return { ok: false, error: "email send failed", ...(error instanceof RecipientsRefused ? { partial: true } : {}) };
   }
 }

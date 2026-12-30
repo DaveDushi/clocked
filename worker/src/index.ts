@@ -1,9 +1,11 @@
+import { deleteUserClockedData, handleDataExport } from "./account-data.js";
 import { handleProjects } from "./projects";
 import { getTracking, handleTracking } from "./tracking.js";
 import { handleWork, workState } from "./work-teams.js";
 import { changesFor, workScope, getTeamSessionScope } from "./team-scope";
 import { effectiveInactivity, handleManagerInactivity } from "./inactivity";
 import { checkAuth } from "./auth";
+import { requireDevice } from "./device-auth";
 import { makeAuth } from "./auth-server";
 import { dashboardResponse } from "./dashboard";
 import { privacyPageResponse, termsPageResponse } from "./legal-pages";
@@ -38,11 +40,12 @@ import { handleIngest } from "./ingest";
 import { announcer, closeLive, pushActivities, type Background } from "./live";
 import { handleLive } from "./live-connect";
 import { buildTimesheet } from "./report";
-import { handleDesktopToday, handleHours, handleMobileHours, handleOwnManualSession, ownReport, resolvePeriod } from "./hours";
+import { handleDesktopToday, handleHours, handleMobileHours, handleOwnManualSession, ownReport, resolvePeriod, uploadedToday } from "./hours";
+import { getSetting } from "./settings.js";
 import { handleManagerTimePolicy } from "./time-policy.js";
 import { breakStats } from "./break-stats";
 import { handleDocument } from "./tzav8-documents";
-import { handleDuty, dutyDetails } from "./tzav8";
+import { handleDuty } from "./tzav8";
 import { handleManualSession } from "./manual-session";
 import { capMobileSessions, handleMobileSessions } from "./mobile-sessions";
 import { handleDesktopExchange, handleDesktopPair, handleMobileDisconnect, handleMobileExchange, handleMobilePair } from "./mobile-pair";
@@ -50,7 +53,6 @@ import { dutyEnabled, getWorkerEditPermission, canMutateSessions, getSelfEditPer
 import { buildTeamOverview, parseSelection, sendTeamTimesheets } from "./team-overview";
 import { getEffectiveDelivery, getTeamDelivery, handleDeliverySettings } from "./delivery";
 import {
-  forgetActivities,
   getOrCreateToken,
   listTokens,
   MAX_DEVICE_TOKENS,
@@ -58,21 +60,19 @@ import {
   normalizeDeviceName,
   revokeToken,
   rotateToken,
-  tokenOwner,
-  userIdForToken,
 } from "./tokens";
 import { orgPlan, planCap, planLabel } from "./plans";
 import { ensureTeamOrg } from "./teams";
 import { handleAdminApprove, isApproved } from "./approval";
 import { handleAcceptIndividualInvitation, handleCreateInvitation, handleRequestAccess, isOperator } from "./onboarding";
-import { clientIp, rateLimitAllowDurable } from "./rate-limit";
+import { clientIp, pruneRateLimits, rateLimitAllowDurable } from "./rate-limit";
 import {
   isSameOriginRequest,
   parsePeriodParam,
   timingSafeEqual,
   withSecurityHeaders,
 } from "./security";
-import type { Env } from "./types";
+import type { Env, SessionUser } from "./types.js";
 import { yearPageResponse } from "./year-page";
 import { handleYearRecap } from "./year-recap";
 import { effectiveWorkingHours, handleManagerWorkingHours } from "./working-hours";
@@ -90,12 +90,16 @@ export default {
 
   // Cron schedules (wrangler.jsonc):
   //   * * * * *   — monthly timesheet emails (per-user day, time, and timezone)
-  //   0 14 * * * — marketing agent (IndexNow + site tips; optional X)
+  //   0 14 * * * — marketing agent (IndexNow + site tips; optional X) and rate-limit cleanup
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     const now = new Date(controller.scheduledTime);
     if (controller.cron === "0 14 * * *") {
       ctx.waitUntil(
         runMarketingAgent(env).then((r) => console.log("marketing agent:", r.summary)),
+      );
+      ctx.waitUntil(
+        pruneRateLimits(env.DB)
+          .catch((e) => console.error("rate limit cleanup failed:", String((e as Error)?.message ?? e))),
       );
       return;
     }
@@ -132,8 +136,8 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
   if (req.method === "HEAD" && ["/", "/press", "/news"].includes(url.pathname)) {
     return new Response(null, { headers: { "content-type": "text/html; charset=utf-8" } });
   }
-  if (req.method === "GET" && url.pathname === "/") return dashboardResponse();
-  if (req.method === "GET" && url.pathname === "/year") return yearPageResponse();
+  if (req.method === "GET" && url.pathname === "/") return dashboardResponse(req);
+  if (req.method === "GET" && url.pathname === "/year") return yearPageResponse(req);
   if ((req.method === "GET" || req.method === "HEAD") &&
       (url.pathname === "/privacy" || url.pathname === "/terms")) {
     const response = url.pathname === "/privacy" ? privacyPageResponse() : termsPageResponse();
@@ -284,9 +288,8 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
     return handleProjects(req, env, user.id, announce);
   }
   if (/^\/(desktop|mobile)\/projects(?:\/|$)/.test(url.pathname)) {
-    const token = /^Bearer\s+(.+)$/i.exec(req.headers.get("authorization") ?? "")?.[1];
-    const owner = token ? await tokenOwner(env, token) : null;
-    if (!owner || !await isApproved(env, owner.userId)) return json({ error: "unauthorized" }, 401);
+    const owner = await requireDevice(req, env, { pending: 401 });
+    if (owner instanceof Response) return owner;
     return handleProjects(req, env, owner.userId, announcer(env, ctx, owner.deviceId));
   }
 
@@ -314,27 +317,37 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
     const user = await sessionUser(req, env);
     if (!user) return json({ error: "unauthorized" }, 401);
     const approved = user.emailVerified && (await isApproved(env, user.id));
-    const orgs = approved ? await membershipsFor(env, user.id) : [];
+    const [orgs, work, tracking] = approved ? await Promise.all([
+      membershipsFor(env, user.id),
+      workState(env,user.id).then(async ({teams,active,changes}) => ({
+        active, mixed:changes.length > 1, teams:await Promise.all(teams.map(async team => ({
+          ...team, permission:isManagerRole(team.role) ? "full" : await getWorkerEditPermission(env,team.id)
+        })))
+      })),
+      getTracking(env, user.id),
+    ]) : [[], null, null];
     const primary = selectPrimaryMembership(orgs);
     const manager = primary !== null && isManagerRole(primary.role);
-    const editPermission = await getSelfEditPermission(env, user.id);
+    const team = manager ? undefined : primary?.organizationId;
+    const [editPermission, managers, tzav8Enabled] = await Promise.all([
+      // `orgs` is empty while an account is not approved, so its real membership has to be read.
+      !approved ? getSelfEditPermission(env, user.id) : team ? getWorkerEditPermission(env, team) : "full",
+      team ? teamManagers(env, team) : [],
+      approved && dutyEnabled(env, user.id, undefined, primary),
+    ]);
     const canEditTimes = editPermission === "full";
     return json({
       user: { id: user.id, email: user.email, emailVerified: user.emailVerified, approved },
       operator: approved && isOperator(user),
       orgs,
-      work: approved ? await workState(env,user.id).then(async ({teams,active,changes}) => ({
-        active, mixed:changes.length > 1, teams:await Promise.all(teams.map(async team => ({
-          ...team, permission:isManagerRole(team.role) ? "full" : await getWorkerEditPermission(env,team.id)
-        })))
-      })) : null,
+      work,
       manager,
-      managers: primary && !manager ? await teamManagers(env, primary.organizationId) : [],
-      tracking: approved ? await getTracking(env, user.id) : null,
+      managers,
+      tracking,
       canEditTimes,
       canAddTimes: editPermission !== "none",
       editPermission,
-      tzav8Enabled: approved && await dutyEnabled(env, user.id),
+      tzav8Enabled,
     });
   }
 
@@ -408,10 +421,13 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
     const { schedule } = await getTeamDelivery(env, orgId);
     const period = resolvePeriod(url, schedule.timezone);
     if (!period) return json({ error: "invalid period" }, 400);
-    const former = await env.DB.prepare(
-      "SELECT u.id,u.name,u.email FROM former_worker f JOIN user u ON u.id=f.user_id WHERE f.org=? AND NOT EXISTS (SELECT 1 FROM member WHERE organizationId=f.org AND userId=f.user_id) ORDER BY u.name"
-    ).bind(orgId).all();
-    return json({...await buildTeamOverview(env, orgId, period, schedule.timezone), former:former.results});
+    const [overview, former] = await Promise.all([
+      buildTeamOverview(env, orgId, period, schedule.timezone),
+      env.DB.prepare(
+        "SELECT u.id,u.name,u.email FROM former_worker f JOIN user u ON u.id=f.user_id WHERE f.org=? AND NOT EXISTS (SELECT 1 FROM member WHERE organizationId=f.org AND userId=f.user_id) ORDER BY u.name"
+      ).bind(orgId).all(),
+    ]);
+    return json({...overview, former:former.results});
   }
 
   // Send the reviewed selection of member timesheets to the team's recipients.
@@ -485,9 +501,6 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
     const orgId = url.searchParams.get("organizationId") ?? "";
     const targetId = url.searchParams.get("userId") ?? "";
     if (!(await isManagerOf(env, user.id, orgId))) return json({ error: "forbidden" }, 403);
-    if (user.id === targetId && req.method !== "GET" && !(await canSelfServiceEditTimes(env, user.id, req.method))) {
-      return json({ error: "your team manager controls timesheet adjustments" }, 403);
-    }
     const { schedule } = await getTeamDelivery(env, orgId);
     if (req.method !== "GET" &&
       !(await rateLimitAllowDurable(env.DB, `manual-session:${user.id}`, 120, 60 * 60_000))) {
@@ -495,6 +508,11 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
     }
     const scope = await getTeamSessionScope(env, targetId, orgId);
     if (!scope) return json({ error: "user is not in your organization" }, 403);
+    // A legacy personal workspace covers all hours, including time controlled by a team.
+    if (scope.kind === "personal" && user.id === targetId && req.method !== "GET" &&
+      !canMutateSessions(await getSelfEditPermission(env, user.id), req.method)) {
+      return json({ error: "your team manager controls timesheet adjustments" }, 403);
+    }
     return handleManualSession(req, url, env, targetId, user.id, schedule.timezone, scope, announce);
   }
 
@@ -610,30 +628,26 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
   }
 
   if (url.pathname === "/desktop/work") {
-    const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i,"");
-    const owner = await tokenOwner(env,token);
-    if (!owner || !await isApproved(env,owner.userId)) return json({error:"unauthorized"},401);
+    const owner = await requireDevice(req, env, { bareToken: true, pending: 401 });
+    if (owner instanceof Response) return owner;
     return handleWork(req,env,owner.userId,true,announcer(env,ctx,owner.deviceId));
   }
   if (req.method === "GET" && (url.pathname === "/desktop/live" || url.pathname === "/mobile/live")) return handleLive(req, env);
   // ---- Desktop-app (Bearer-token) API.
   if (req.method === "GET" && url.pathname === "/desktop/me") {
-    const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.get("authorization") ?? "")?.[1];
-    const userId = bearer && await userIdForToken(env, bearer);
-    if (!userId) return json({ error: "unauthorized" }, 401);
-    if (!(await isApproved(env, userId))) return json({ error: "account pending approval" }, 403);
+    const owner = await requireDevice(req, env);
+    if (owner instanceof Response) return owner;
     const row = await env.DB.prepare("SELECT name, email FROM user WHERE id = ?")
-      .bind(userId).first<{ name: string | null; email: string | null }>();
+      .bind(owner.userId).first<{ name: string | null; email: string | null }>();
     if (!row) return json({ error: "unauthorized" }, 401);
     return Response.json({ name: row.name ?? "", email: row.email ?? "" }, {
       headers: { "cache-control": "no-store" },
     });
   }
   if (req.method === "GET" && ["/desktop/working-hours", "/desktop/inactivity", "/desktop/today"].includes(url.pathname)) {
-    const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
-    const userId = await userIdForToken(env, bearer);
-    if (!userId) return json({ error: "unauthorized" }, 401);
-    if (!(await isApproved(env, userId))) return json({ error: "account pending approval" }, 403);
+    const owner = await requireDevice(req, env, { bareToken: true });
+    if (owner instanceof Response) return owner;
+    const { userId } = owner;
     if (url.pathname === "/desktop/today") return handleDesktopToday(url, env, userId);
     return new Response(JSON.stringify(url.pathname === "/desktop/inactivity"
       ? { policy: await effectiveInactivity(env, userId) } : await effectiveWorkingHours(env, userId)), {
@@ -644,17 +658,11 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
   if (req.method === "POST" && url.pathname === "/mobile/exchange") return handleMobileExchange(req, env);
   if (req.method === "POST" && url.pathname === "/mobile/disconnect") return handleMobileDisconnect(req, env, ctx);
   if (url.pathname === "/mobile/sessions" || url.pathname === "/mobile/activity" || url.pathname === "/mobile/manual-session" || (url.pathname === "/mobile/hours" && req.method === "GET")) {
-    if (!(await rateLimitAllowDurable(env.DB, `mobile:${ip}`, 120, 60_000))) {
-      return json({ error: "too many requests" }, 429);
-    }
-    const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
-    const owner = await tokenOwner(env, bearer);
-    if (!owner) return json({ error: "unauthorized" }, 401);
+    const owner = await requireDevice(req, env, {
+      bareToken: true, ipLimit: { key: "mobile:", max: 120 }, userLimit: { key: "mobile:user:", max: 120 },
+    });
+    if (owner instanceof Response) return owner;
     const { userId, deviceId } = owner;
-    if (!(await rateLimitAllowDurable(env.DB, `mobile:user:${userId}`, 120, 60_000))) {
-      return json({ error: "too many requests" }, 429);
-    }
-    if (!(await isApproved(env, userId))) return json({ error: "account pending approval" }, 403);
     const announce = announcer(env, ctx, deviceId);
     if (url.pathname === "/mobile/activity") {
       // The state may have changed before the server could reach this activity.
@@ -668,48 +676,31 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
     return url.pathname === "/mobile/hours" ? handleMobileHours(url, env, userId) : handleMobileSessions(req, env, userId, undefined, announce);
   }
   if (req.method === "POST" && url.pathname === "/sessions") {
-    if (!(await rateLimitAllowDurable(env.DB, `sessions:${ip}`, 60, 60_000))) {
-      return json({ error: "too many requests" }, 429);
+    // An office shares one address and each of its computers uploads every minute.
+    const owner = await requireDevice(req, env, {
+      bareToken: true, ipLimit: { key: "sessions:", max: 300 }, userLimit: { key: "sessions:user:", max: 120 },
+    });
+    if (owner instanceof Response) {
+      // Legacy global token: opt-in only (ALLOW_LEGACY_BEARER_TOKEN=true). Off by default.
+      const legacy = owner.status === 401 && legacyBearerEnabled(env) && checkAuth(req, env);
+      return legacy ? handleIngest(req, env, null) : owner;
     }
-    const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
-    const userId = await userIdForToken(env, bearer);
-    if (userId) {
-      if (!(await rateLimitAllowDurable(env.DB, `sessions:user:${userId}`, 120, 60_000))) {
-        return json({ error: "too many requests" }, 429);
-      }
-      if (!(await isApproved(env, userId))) return json({ error: "account pending approval" }, 403);
-      if ((await getTracking(env, userId)).status !== "tracking") return json({ error: "Tracking is turned off. Resume tracking in the dashboard to sync." }, 409);
-      return handleIngest(req, env, userId);
-    }
-    // Legacy global token: opt-in only (ALLOW_LEGACY_BEARER_TOKEN=true). Off by default.
-    if (legacyBearerEnabled(env) && checkAuth(req, env)) {
-      return handleIngest(req, env, null);
-    }
-    return json({ error: "unauthorized" }, 401);
+    const { userId } = owner;
+    // Looking up the token recorded this device as connected, so only the switch can stop tracking.
+    if (await getSetting(env, `user:${userId}:tracking`) === "off") return json({ error: "Tracking is turned off. Resume tracking in the dashboard to sync." }, 409);
+    return handleIngest(req, env, userId, () => uploadedToday(url, env, userId));
   }
 
   // Daily app/project aggregates — per-account tokens only (no legacy unattributed path).
   if (req.method === "POST" && url.pathname === "/activity") {
-    if (!(await rateLimitAllowDurable(env.DB, `activity:${ip}`, 60, 60_000))) {
-      return json({ error: "too many requests" }, 429);
-    }
-    const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
-    const userId = await userIdForToken(env, bearer);
-    if (!userId) return json({ error: "unauthorized" }, 401);
-    if (!(await rateLimitAllowDurable(env.DB, `activity:user:${userId}`, 120, 60_000))) {
-      return json({ error: "too many requests" }, 429);
-    }
-    if (!(await isApproved(env, userId))) return json({ error: "account pending approval" }, 403);
-    return handleActivityIngest(req, env, userId);
+    const owner = await requireDevice(req, env, {
+      bareToken: true, ipLimit: { key: "activity:", max: 60 }, userLimit: { key: "activity:user:", max: 120 },
+    });
+    if (owner instanceof Response) return owner;
+    return handleActivityIngest(req, env, owner.userId);
   }
 
   return json({ error: "not found" }, 404);
-}
-
-interface SessionUser {
-  id: string;
-  email: string;
-  emailVerified: boolean;
 }
 
 /** The logged-in user from the better-auth session cookie, or null. */
@@ -780,84 +771,6 @@ async function membershipsFor(env: Env, userId: string) {
   });
 }
 
-async function canSelfServiceEditTimes(env: Env, userId: string, method: string): Promise<boolean> {
-  return canMutateSessions(await getSelfEditPermission(env, userId), method);
-}
-
-/** JSON dump of cloud sessions + activity for GDPR-style portability. */
-async function handleDataExport(env: Env, user: SessionUser): Promise<Response> {
-  const sessions = await env.DB.prepare(
-    `SELECT id, start_utc, end_utc, start_reason, end_reason, timezone
-       FROM sessions WHERE user_id = ? ORDER BY start_utc`,
-  )
-    .bind(user.id)
-    .all();
-  // Phone recordings as the server timed them, before any correction.
-  const mobile = await env.DB.prepare(
-    "SELECT id, start_ms, end_ms, capped, timezone FROM mobile_session WHERE user_id = ? ORDER BY start_ms",
-  ).bind(user.id).all();
-  let activity: unknown[] = [];
-  try {
-    const act = await env.DB.prepare(
-      `SELECT day, app, project, secs, updated_at FROM activity_day
-        WHERE user_id = ? ORDER BY day, app, project`,
-    )
-      .bind(user.id)
-      .all();
-    activity = act.results ?? [];
-  } catch {
-    /* migration not applied */
-  }
-  const body = {
-    tzav8: await dutyDetails(env, user.id),
-    exportedAt: new Date().toISOString(),
-    user: { id: user.id, email: user.email },
-    sessions: sessions.results ?? [],
-    mobileSessions: mobile.results,
-    activity,
-    projects: (await env.DB.prepare("SELECT * FROM projects WHERE owner_user_id=? OR created_by=? OR id IN (SELECT project_id FROM project_change WHERE user_id=? UNION SELECT project_id FROM project_override WHERE user_id=?)").bind(user.id,user.id,user.id,user.id).all()).results,
-    project_change: (await env.DB.prepare("SELECT * FROM project_change WHERE user_id=?").bind(user.id).all()).results,
-    project_override: (await env.DB.prepare("SELECT * FROM project_override WHERE user_id=?").bind(user.id).all()).results,
-  };
-  return new Response(JSON.stringify(body, null, 2), {
-    status: 200,
-    headers: {
-      "content-type": "application/json",
-      "content-disposition": `attachment; filename="clocked-export-${user.id.slice(0, 8)}.json"`,
-    },
-  });
-}
-
-/** Wipe product data for a user (sessions, activity, tokens, settings). */
-async function deleteUserClockedData(env: Env, userId: string, ctx?: Background): Promise<void> {
-  const tokens = await env.DB.prepare("DELETE FROM api_token WHERE userId = ?").bind(userId).run();
-  if (tokens.meta.changes) closeLive(env, ctx, userId, null);
-  await forgetActivities(env, userId, null);
-  await env.DB.batch([
-    env.DB.prepare("DELETE FROM project_change WHERE user_id=?").bind(userId),
-    env.DB.prepare("DELETE FROM project_override WHERE user_id=?").bind(userId),
-    env.DB.prepare("DELETE FROM projects WHERE owner_user_id=?").bind(userId),
-  ]);
-  const steps = [
-    env.DB.prepare("DELETE FROM tzav8 WHERE user_id = ?").bind(userId),
-    env.DB.prepare(`DELETE FROM mobile_session WHERE user_id = ?`).bind(userId),
-    env.DB.prepare(`DELETE FROM sessions WHERE user_id = ?`).bind(userId),
-    env.DB.prepare(`DELETE FROM user_settings WHERE userId = ?`).bind(userId),
-    env.DB.prepare(`DELETE FROM settings WHERE instr(key, ?) = 1`).bind(`user:${userId}:sent:`),
-    env.DB.prepare(`DELETE FROM session_deletions WHERE user_id = ?`).bind(userId),
-  ];
-  if (await env.DB.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='activity_day'").first()) {
-    steps.push(env.DB.prepare("DELETE FROM activity_day WHERE user_id=?").bind(userId));
-  }
-  for (const s of steps) {
-    try {
-      await s.run();
-    } catch (e) {
-      console.error("deleteUserClockedData step failed:", String((e as Error)?.message ?? e));
-    }
-  }
-}
-
 /** Who a worker can ask about their timesheet, owner first. */
 async function teamManagers(env: Env, organizationId: string): Promise<{ name: string; email: string }[]> {
   const rows = await env.DB.prepare(
@@ -866,10 +779,6 @@ async function teamManagers(env: Env, organizationId: string): Promise<{ name: s
   ).bind(organizationId).all<{ name: string; email: string; role: string }>();
   return rows.results.filter((row) => isManagerRole(row.role))
     .map((row) => ({ name: row.name || row.email, email: row.email }));
-}
-
-function isEmail(s: string): boolean {
-  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
 }
 
 function json(obj: unknown, status = 200): Response {

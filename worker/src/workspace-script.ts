@@ -35,11 +35,14 @@ function wsMember(id) { return wsMembers().find((m) => m.id === id) || null; }
 function wsTrackingLabel(status) {
   return status === "tracking" ? "Cloud sync enabled" : status === "disabled" ? "Cloud sync paused" : "No device connected";
 }
-async function wsRefreshTracking() {
+async function wsRefreshTracking(known) {
   if (!ws.me || !ws.me.manager) return;
-  const r = await api("/api/tracking");
-  if (!r.ok) return;
-  ws.me.tracking = await r.json();
+  if (!known) {
+    const r = await api("/api/tracking");
+    if (!r.ok) return;
+    known = await r.json();
+  }
+  ws.me.tracking = known;
   $("trackMyTime").checked = ws.me.tracking.status === "tracking";
   $("trackMyTime").disabled = ws.me.tracking.status === "no_device";
   $("trackingStatus").textContent = wsTrackingLabel(ws.me.tracking.status);
@@ -128,11 +131,16 @@ function wsFeedback(id, text, kind) {
 const personalView = createTimesheetView({
   request: api,
   loading(target, retained) {
+    target.months = wsIsTeam() ? null : wsMonthCache();
     if (retained) return;
     ws.personal = null; ws.personalError = "";
     wsRender();
   },
-  render(data) { ws.personal = data; ws.personalError = ""; wsRender(); wsRefreshDay(); },
+  render(data, target) {
+    ws.personal = data; ws.personalError = "";
+    if (target.months) wsKeepMonth(target.months, target.period, data);
+    wsRender(); wsRefreshDay();
+  },
   selection() {},
   busy(pending) { ws.busy = pending; wsSyncBusy(); },
   message(text, retry) { wsRouteMessage(text, retry, false); }
@@ -254,18 +262,18 @@ function wsLoadPage() {
     hoursUrl: "/api/hours?period=" + ws.period + workQuery("&"), editUrl: "/api/manual-session" + workQuery("?")
   });
 }
-/** Load every month the selected Stats dates touch. Months already loaded are reused. */
+/** Load every month the selected Stats dates touch. Months already loaded, here or for the timesheet, are reused. */
 async function wsLoadYear(force) {
-  const range = wsRangeDates();
-  const owner = ws.me.user.id + ":" + orgId + ":" + workQuery("");
-  const key = owner + ":" + range.start + ":" + range.end;
-  if (!force && ws.annualKey === key && (ws.annual || ws.annualLoading)) return;
-  if (force || !ws.annualKey || ws.monthOwner !== owner) { ws.months = new Map(); ws.monthOwner = owner; }
-  const version = ++ws.annualVersion;
-  const team = wsIsTeam(), organization = orgId, cache = ws.months;
+  if (force) ws.months = new Map();
+  const range = wsRangeDates(), cache = wsMonthCache();
+  const key = ws.monthOwner + ":" + range.start + ":" + range.end;
   const periods = [];
   for (let period = range.start.slice(0, 7); period <= range.end.slice(0, 7); period = wsModel.shiftPeriod(period, 1)) periods.push(period);
-  const missing = periods.filter((period) => !cache.has(period));
+  const missing = periods.filter((period) => !cache.has(period) || wsMonthExpired(period, cache.get(period)));
+  // Totals already shown are still added up again: the timesheet may have reloaded one of their months.
+  if (!force && ws.annualKey === key && ws.annualLoading) return;
+  const version = ++ws.annualVersion;
+  const team = wsIsTeam(), organization = orgId;
   ws.annualKey = key; ws.annualError = "";
   if (missing.length) { ws.annual = null; ws.annualLoading = true; wsRender(); }
   let next = 0;
@@ -275,12 +283,12 @@ async function wsLoadYear(force) {
         const period = missing[next++];
         const response = await api(team ? "/api/team/overview?organizationId=" + encodeURIComponent(organization) + "&period=" + period : "/api/hours?period=" + period + workQuery("&"));
         if (!response.ok) throw new Error("Could not load " + period);
-        cache.set(period, await response.json());
+        wsKeepMonth(cache, period, await response.json());
       }
     }));
     if (loaded.some((result) => result.status === "rejected")) throw new Error("Incomplete range");
     if (version !== ws.annualVersion) return;
-    const results = periods.map((period) => cache.get(period));
+    const results = periods.map((period) => cache.get(period).data);
     if (team) {
       const byId = new Map();
       for (const month of [...results].reverse()) for (const member of month.members) {
@@ -303,14 +311,15 @@ async function wsLoadYear(force) {
 }
 
 async function wsLoadOverview(keep) {
-  const version = ++ws.overviewVersion;
+  const version = ++ws.overviewVersion, cache = wsMonthCache(), period = ws.period;
   if (!keep) { ws.overview = null; ws.overviewError = ""; wsRender(); }
   try {
-    const response = await api("/api/team/overview?organizationId=" + encodeURIComponent(orgId) + "&period=" + ws.period);
+    const response = await api("/api/team/overview?organizationId=" + encodeURIComponent(orgId) + "&period=" + period);
     const data = await response.json().catch(() => ({}));
     if (version !== ws.overviewVersion) return;
     if (!response.ok) throw new Error(data.error || "Could not load team timesheets.");
     ws.overview = data; ws.overviewError = "";
+    wsKeepMonth(cache, period, data);
     memberCount = data.members.length;
   } catch (error) {
     if (version !== ws.overviewVersion) return;
@@ -319,6 +328,20 @@ async function wsLoadOverview(keep) {
   }
   wsRender();
   if (ws.page === "timesheets") wsRefreshSheet();
+}
+/**
+ * The months loaded for this account, team and filter. When hours change the map is replaced,
+ * never emptied, so a request sent before the change can only write to the old one.
+ */
+function wsMonthCache() {
+  const owner = ws.me.user.id + ":" + orgId + ":" + (ws.workFilter ?? "*");
+  if (ws.monthOwner !== owner) { ws.months = new Map(); ws.monthOwner = owner; }
+  return ws.months;
+}
+function wsKeepMonth(cache, period, data) { cache.set(period, { at: Date.now(), data }); }
+/** Computers still add time to the current month, and late to the last one. Older months only change when someone edits them elsewhere. */
+function wsMonthExpired(period, month) {
+  return Date.now() - month.at >= (period >= wsModel.shiftPeriod(wsCurrentPeriod(), -1) ? 300000 : 3600000);
 }
 async function wsLoadPending() {
   const version = ws.version;
@@ -582,7 +605,7 @@ const dutyEditor = (() => {
     } finally {
       busy = fields.disabled = false;
       if (changed) {
-        ws.annualKey = "";
+        ws.annualKey = ""; ws.months = new Map();
         if (wsIsTeam()) { ws.memberKey = ""; wsLoadOverview(true); }
         else wsLoadPage();
       }
@@ -819,8 +842,9 @@ function wsLedgerHtml(days, userId, sessions, duty = [], blanks = []) {
   const place = (from, to) => "<i class='ws-session-mark' style='left:" + Math.max(0, (from - axis.from) / span * 100) + "%;width:" + Math.max(.6, (to - from) / span * 100) + "%'></i>";
   const weeks = wsModel.weekGroups(days).reverse();
   if (!ws.weekStates) ws.weekStates = new Map();
-  const format = (date, options) => new Intl.DateTimeFormat("en", { ...options, timeZone: "UTC" }).format(new Date(date + "T00:00:00Z"));
-  const short = (date) => format(date, { month: "short", day: "numeric" });
+  const weekdays = new Intl.DateTimeFormat("en", { weekday: "short", timeZone: "UTC" });
+  const dates = new Intl.DateTimeFormat("en", { month: "short", day: "numeric", timeZone: "UTC" });
+  const short = (date) => dates.format(new Date(date + "T00:00:00Z"));
   return "<div class='ws-ledger" + (duty.length ? " has-duty" : "") + "'>" + weeks.map((week, index) => {
     const dutyCount = week.days.filter(d => duty.includes(d.date)).length;
     const weekKey = ws.period + ":" + userId + ":" + week.start;
@@ -829,7 +853,7 @@ function wsLedgerHtml(days, userId, sessions, duty = [], blanks = []) {
     const first = week.days[0].date, last = week.days.at(-1).date;
     const name = today >= week.start && today < wsModel.addDays(week.start, 7) ? "This week" : "";
     return "<details class='ws-week' data-week='" + wsEsc(weekKey) + "'" + (open ? " open" : "") + "><summary><span>" + (name ? name + "<small>" + short(first) + (first === last ? "" : " - " + short(last)) + "</small>" : short(first) + (first === last ? "" : " - " + short(last))) + "<small>" + wsPlural(count, "day") + (dutyCount ? " / Tzav 8 days: " + dutyCount : "") + "</small></span><span class='mono'>" + wsModel.duration(week.minutes) + "<span class='ws-week-chevron' aria-hidden='true'>" + wsChevron(false) + "</span></span></summary><div class='ws-week-days'>" + [...week.days].reverse().map((day) => {
-      const stamp = "<span class='ws-date-stamp'><b>" + format(day.date, { weekday: "short" }) + "</b> " + short(day.date) + "</span>" + (duty.includes(day.date) ? "<span class='ws-duty-tag'>Tzav 8</span>" : "");
+      const stamp = "<span class='ws-date-stamp'><b>" + weekdays.format(new Date(day.date + "T00:00:00Z")) + "</b> " + short(day.date) + "</span>" + (duty.includes(day.date) ? "<span class='ws-duty-tag'>Tzav 8</span>" : "");
       const open = "<button type='button' class='ws-ledger-day" + (day.blank ? " blank" : "") + "' data-action='open-day' data-user='" + wsEsc(userId) + "' data-date='" + day.date + "' data-key='day:" + wsEsc(userId) + ":" + day.date + "'";
       if (day.dutyOnly) return open + ">" + stamp + "<span class='ws-blank'>No time recorded</span></button>";
       if (day.blank) return open + ">" + stamp + "<span class='ws-blank'>" + (day.date === today ? "Nothing recorded yet today" : "No time recorded<small>Listed as Vacation in the timesheet</small>") + "</span></button>";
@@ -1212,17 +1236,17 @@ function wsOpenEdit(sessionId, opener, gap = null) {
   const data = wsDayData();
   const segment = sessionId && data ? (data.sessions || []).find((s) => s.id === sessionId) : null;
   if (sessionId && !segment) return;
-  let date = ws.day.date || (ws.period === wsCurrentPeriod() ? wsDataToday() : ""), start = "", end = "", overnight = false, tooLong = false, now = "";
+  let date = ws.day.date || (ws.period === wsCurrentPeriod() ? wsDataToday() : ""), start = "", end = "", overnight = false, tooLong = false, now = "", span = null;
   if (segment) {
     const a = wsModel.zonedParts(segment.sessionStartUtc, segment.timezone);
     const b = wsModel.zonedParts(segment.sessionEndUtc, segment.timezone);
-    date = a.date; start = a.time; end = b.time;
+    date = a.date; start = a.time; end = b.time; span = [a.date, b.date];
     overnight = b.date !== a.date;
     now = overnight ? wsModel.dayLabel(a.date) + " " + start + " to " + wsModel.dayLabel(b.date) + " " + end : wsModel.dayLabel(a.date, true) + " / " + start + " - " + end;
     tooLong = overnight && (!wsModel.isNextDay(a.date, b.date) || Date.parse(segment.sessionEndUtc) - Date.parse(segment.sessionStartUtc) > 86400000);
   }
   if (!segment && gap) { start = gap.start; end = gap.end; }
-  ws.edit = { id: sessionId || "", armed: false, overlap: "" };
+  ws.edit = { id: sessionId || "", armed: false, overlap: "", span };
   const member = ws.day.userId ? wsMember(ws.day.userId) : null;
   const sub = [member ? member.name : "", segment ? "currently " + now : ws.day.date ? wsModel.dayLabel(ws.day.date, true) : ""].filter(Boolean).join(" / ");
   $("dlgEditBody").innerHTML = wsDialogHead("dlgEditTitle", segment ? "Edit session" : "Add time") +
@@ -1262,7 +1286,7 @@ async function wsSubmitEdit(event) {
   if (!overnight && end <= start) { wsFeedback("editMsg", "The finish time must be after the start time. If you finished after midnight, tick the box above."); return; }
   if (overnight && end >= start) { wsFeedback("editMsg", "A session can be at most 24 hours long."); return; }
   const body = { date, start, end, overnight, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone };
-  const editing = ws.edit && ws.edit.id;
+  const editing = ws.edit && ws.edit.id, span = ws.edit && ws.edit.span;
   if (editing ? !wsCanEdit() : !wsCanAdd()) return;
   if (editing) body.id = ws.edit.id;
   const clash = wsEditOverlap(date, start, end, overnight), key = date + start + end + overnight;
@@ -1275,7 +1299,7 @@ async function wsSubmitEdit(event) {
   const saved = await wsActiveView().edit(editing ? "PATCH" : "POST", body);
   if (saved && version === ws.version) {
     const elsewhere = ws.page === "timesheets" && date.slice(0, 7) !== ws.period;
-    wsCloseDialog("dlgEdit"); wsAfterEdit();
+    wsCloseDialog("dlgEdit"); wsAfterEdit("Saved.", span, [date, date]);
     wsToast((editing ? "Saved " : "Added ") + start + " to " + end + " on " + wsModel.dayLabel(date) + ".");
     if (elsewhere) { wsCloseDialog("dlgDay"); wsShowMonth(date.slice(0, 7)); }
   }
@@ -1288,14 +1312,19 @@ async function wsRemoveSession(button) {
     wsFeedback("editMsg", "This removes the session from the timesheet. Select Confirm removal to continue.", "err");
     return;
   }
+  const span = ws.edit.span;
   const removed = await wsActiveView().edit("DELETE", { id: ws.edit.id });
-  if (removed && version === ws.version) { wsCloseDialog("dlgEdit"); wsAfterEdit("Session removed."); wsToast("Session removed."); }
+  if (removed && version === ws.version) { wsCloseDialog("dlgEdit"); wsAfterEdit("Session removed.", span); wsToast("Session removed."); }
 }
-function wsAfterEdit(text = "Saved.") {
+/** Each span is the first and last date of a session as it was or as it is now. */
+function wsAfterEdit(text, ...spans) {
   if (ws.day) wsFeedback("dayMsg", text, "ok");
-  if (wsIsTeam()) wsLoadOverview(true);
+  // Time after midnight, weekly overtime and time zones reach at most into the month next to a session.
+  const touched = spans.filter(Boolean).map(([first, last]) => [wsModel.shiftPeriod(first.slice(0, 7), -1), wsModel.shiftPeriod(last.slice(0, 7), 1)]);
+  ws.months = new Map(Array.from(ws.months).filter(([period]) => !touched.some(([from, to]) => period >= from && period <= to)));
   ws.annualKey = "";
-  if (ws.page === "stats") wsLoadYear(true);
+  if (wsIsTeam()) wsLoadOverview(true);
+  if (ws.page === "stats") wsLoadYear();
 }
 let wsToastTimer = 0;
 function wsToast(text) {
@@ -1660,7 +1689,11 @@ $("dlgSettings").querySelector("[role=tablist]").addEventListener("keydown", (ev
   wsSelectSettings(event.key === "Home" ? "personal" : event.key === "End" ? "team" : settingsScope === "personal" ? "team" : "personal");
   $(settingsScope === "team" ? "settingsTeamTab" : "settingsPersonalTab").focus();
 });
-for (const id of ["dlgSettings", "dlgMember"]) $(id).addEventListener("close", wsInvalidateSettings);
+for (const id of ["dlgSettings", "dlgMember"]) $(id).addEventListener("close", () => {
+  wsInvalidateSettings();
+  // Overtime rules, the time zone or the team may have changed, and a save may still be running.
+  ws.months = new Map(); ws.annualKey = "";
+});
 function wsOpenSettings(opener, section) {
   $("dlgSettingsTitle").textContent = "Settings";
   wsSelectSettings(wsIsTeam() && section !== "setDesktop" ? "team" : "personal");
@@ -1820,8 +1853,11 @@ $("wsMain").addEventListener("pointerdown", (event) => {
 document.addEventListener("pointermove", (event) => {
   if (!wsBrush) return;
   const cell = document.elementFromPoint(event.clientX, event.clientY)?.closest(".ws-cal [data-date]");
-  if (cell) wsBrush.end = cell.dataset.date;
-  wsBrush.moved = wsBrush.moved || Math.hypot(event.clientX - wsBrush.x, event.clientY - wsBrush.y) > 5;
+  const moved = wsBrush.moved || Math.hypot(event.clientX - wsBrush.x, event.clientY - wsBrush.y) > 5;
+  // Compares the element, not its date, so a chart redrawn during the drag is marked again.
+  if (moved === wsBrush.moved && (!cell || cell === wsBrush.cell)) return;
+  if (cell) { wsBrush.cell = cell; wsBrush.end = cell.dataset.date; }
+  wsBrush.moved = moved;
   if (wsBrush.moved) {
     const first = [wsBrush.start, wsBrush.end].sort()[0], last = [wsBrush.start, wsBrush.end].sort()[1];
     document.querySelectorAll(".ws-cal button[data-date]").forEach((cell) => cell.classList.toggle("brushed", cell.dataset.date >= first && cell.dataset.date <= last));
@@ -1960,7 +1996,6 @@ window.addEventListener("popstate", () => {
 document.addEventListener("visibilitychange", () => {
   if (document.hidden || !ws.me || wsDialogs.length || $("workspace").classList.contains("hidden") || Date.now() - ws.loadedAt < 300000) return;
   if (!new URLSearchParams(location.search).get("month")) ws.period = wsCurrentPeriod();
-  ws.annualKey = "";
   wsLoadPage();
 });
 
@@ -1995,7 +2030,7 @@ async function startWorkspace(me, selectedTeam, push) {
   ws.settingsMember = ""; ws.messageTarget = ""; ws.busy = false;
   ws.me = me;
   $("managerTracking").hidden = !me.manager;
-  wsRefreshTracking().catch(() => {});
+  wsRefreshTracking(me.tracking).catch(() => {});
   meEmail = (me.user && me.user.email) || "";
   orgId = ""; orgName = ""; orgRole = ""; orgPlanKey = ""; orgCap = 0; memberCount = 0;
   const params = new URLSearchParams(location.search);
@@ -2010,12 +2045,12 @@ async function startWorkspace(me, selectedTeam, push) {
     orgCap = membership.cap || 0; memberCount = membership.memberCount || 1;
     if (isManagerRoleC(orgRole)) {
       ws.mode = orgPlanKey === "single" ? "personal" : "team";
-      emailMode = "manager"; canEditTimes = true;
+      emailMode = "manager";
     } else {
-      ws.mode = "worker"; emailMode = "member"; canEditTimes = me.editPermission === "full";
+      ws.mode = "worker"; emailMode = "member";
     }
   } else {
-    ws.mode = me.work?.teams.length ? "worker" : "personal"; emailMode = me.work?.teams.length ? "member" : "solo"; canEditTimes = true;
+    ws.mode = me.work?.teams.length ? "worker" : "personal"; emailMode = me.work?.teams.length ? "member" : "solo";
   }
   try {
     if (wsIsTeam()) localStorage.setItem(storageKey, orgId); else localStorage.removeItem(storageKey);

@@ -23,8 +23,9 @@ test("duty editor previews the assigned workweek and retries only failed files",
     return Response.json([{ ...JSON.parse(options.body), weekdays: "12347", documents: [] }]);
   };
   const script = WORKSPACE_SCRIPT.slice(WORKSPACE_SCRIPT.indexOf("const dutyKinds"), WORKSPACE_SCRIPT.indexOf("function wsTeamHtml"));
+  const ws = { mode: "worker", period: "2026-12", months: new Map([["2026-12", {}]]) };
   const open = runInNewContext(script + "\ndutyEditor", {
-    $, fetch, URLSearchParams, ws: { mode: "worker", period: "2026-12" },
+    $, fetch, URLSearchParams, ws,
     wsEsc: String, wsIsTeam: () => false, wsLoadPage() {}, wsOpenDialog() {},
     wsFeedback(id, text) { $(id).textContent = text; },
   });
@@ -45,6 +46,7 @@ test("duty editor previews the assigned workweek and retries only failed files",
   const submit = () => $("dutyForm").onsubmit({ preventDefault() {} });
   submit();
   await tick();
+  assert.equal(ws.months.size, 0, "saved dates change the hours, so loaded months are dropped");
   assert.match($("dutyMsg").textContent, /Upload failed/);
   assert.equal($("dutySave").textContent, "Upload 1 file");
   fail = false;

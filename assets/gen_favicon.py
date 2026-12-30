@@ -13,11 +13,15 @@ ts = (
     "// The clocked clock icon (same as the Windows tray icon), served at\n"
     "// /favicon.ico so browsers that fetch it directly get a real image.\n"
     'const PNG_B64 =\n  "' + b64 + '";\n\n'
-    "export function faviconResponse(): Response {\n"
+    "function decode(): Uint8Array {\n"
     "  const bin = atob(PNG_B64);\n"
     "  const bytes = new Uint8Array(bin.length);\n"
     "  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);\n"
-    "  return new Response(bytes, {\n"
+    "  return bytes;\n"
+    "}\n\n"
+    "let image: Uint8Array | undefined;\n\n"
+    "export function faviconResponse(): Response {\n"
+    "  return new Response(image ??= decode(), {\n"
     "    headers: {\n"
     '      "content-type": "image/png",\n'
     '      "cache-control": "public, max-age=86400",\n'

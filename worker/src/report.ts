@@ -1,6 +1,6 @@
 import { scopedRows, type SessionScope } from "./team-scope.js";
 import type { Env } from "./types";
-import { isManagerRole } from "./memberships.js";
+import { isManagerRole, type PrimaryMembership } from "./memberships.js";
 import { DEFAULT_TIME_POLICY, getTimePolicy, type TimePolicy } from "./time-policy.js";
 import { loadProjectTime, type Worked } from "./project-time.js";
 import { dutyEnabled } from "./worker-permissions.js";
@@ -13,6 +13,8 @@ import {
 import {
   formatDateLabel,
   formatHM,
+  isKnownTimeZone,
+  localDateString,
   localYMD,
   parseReportPeriod,
   reportBoundsUtc,
@@ -107,9 +109,12 @@ function splitSessions(
 ): { grouped: Map<string, LocalDayIntervals>; sessions: SessionSegment[] } {
   const sessions: SessionSegment[] = [];
   const byDay = new Map<string, LocalDayIntervals>();
+  const boundsByZone = new Map<string, { start: Date; end: Date }>();
   for (const row of rows) {
     const tz = validTimezoneOr(row.timezone, fallbackTz);
-    const { start, end } = reportBoundsUtc(period, tz);
+    const bounds = boundsByZone.get(tz) ?? reportBoundsUtc(period, tz);
+    boundsByZone.set(tz, bounds);
+    const { start, end } = bounds;
     const rawStart = Date.parse(row.start_utc);
     const rawEnd = Date.parse(row.end_utc);
     if (Number.isNaN(rawStart) || Number.isNaN(rawEnd) || rawEnd <= rawStart) continue;
@@ -119,8 +124,7 @@ function splitSessions(
     while (segStart < sessionEnd) {
       const midnight = nextLocalMidnightUtc(segStart, tz);
       const segEnd = midnight < sessionEnd ? midnight : sessionEnd;
-      const { y, m, d } = localYMD(segStart, tz);
-      const date = `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+      const date = localDateString(segStart, tz);
       const existing = byDay.get(date);
       const interval = {
         start: segStart.getTime(),
@@ -137,14 +141,15 @@ function splitSessions(
           intervals: [interval],
         });
       }
-      const startMin = localMinutesFromMidnight(segStart, tz);
-      const endMinRaw = localMinutesFromMidnight(segEnd, tz);
-      const endMin = endMinRaw === 0 && segEnd > segStart ? 1440 : endMinRaw;
+      const startTime = formatHM(segStart, tz);
+      const endTime = formatHM(segEnd, tz);
+      const startMin = minutesFromMidnight(startTime);
+      const endMin = minutesFromMidnight(endTime) || 1440;
       sessions.push({
         id: row.id,
         date,
-        start: formatHM(segStart, tz),
-        end: formatHM(segEnd, tz),
+        start: startTime,
+        end: endTime,
         minutes: Math.max(0, Math.round((segEnd.getTime() - segStart.getTime()) / 60000)),
         startMs: segStart.getTime(),
         endMs: segEnd.getTime(),
@@ -202,10 +207,7 @@ export async function timezoneForLocalDate(
   for (const row of res.results ?? []) {
     const tz = validTimezoneOr(row.timezone, "");
     if (!tz) continue;
-    const local = localYMD(new Date(row.start_utc), tz);
-    if (`${local.y}-${String(local.m).padStart(2, "0")}-${String(local.d).padStart(2, "0")}` === date) {
-      return tz;
-    }
+    if (localDateString(new Date(row.start_utc), tz) === date) return tz;
   }
   // Nothing recorded that day: the zone their computer last used beats the delivery setting.
   const latest = await env.DB.prepare(
@@ -217,13 +219,7 @@ export async function timezoneForLocalDate(
 }
 
 export function validTimezoneOr(timezone: string | null | undefined, fallback: string): string {
-  if (!timezone) return fallback;
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: timezone }).format(0);
-    return timezone;
-  } catch {
-    return fallback;
-  }
+  return timezone && isKnownTimeZone(timezone) ? timezone : fallback;
 }
 
 /** One local-day slice of a closed session for the dashboard timeline. */
@@ -277,16 +273,10 @@ export interface SessionRow {
   replaces_id: string | null;
 }
 
-/** Local wall-clock minutes since midnight in `tz` (0–1439). */
-function localMinutesFromMidnight(date: Date, tz: string): number {
-  const dtf = new Intl.DateTimeFormat("en-US", {
-    timeZone: tz,
-    hourCycle: "h23",
-    hour: "2-digit",
-    minute: "2-digit",
-  });
-  const p = Object.fromEntries(dtf.formatToParts(date).map((x) => [x.type, x.value]));
-  return Number(p.hour) * 60 + Number(p.minute);
+/** Minutes since midnight (0–1439) for a local "HH:MM". */
+function minutesFromMidnight(time: string): number {
+  const [hour, minute] = time.split(":").map(Number);
+  return hour * 60 + minute;
 }
 
 /** Quote a CSV field when it contains a comma, quote, or newline (the date
@@ -366,6 +356,8 @@ export interface Timesheet extends Awaited<ReturnType<typeof loadProjectTime>> {
   sessions: SessionSegment[];
   recordedDays: RecordedDay[];
   csv: string;
+  /** Worked minutes in the week of `weekOf`, when that was asked for. */
+  weekMinutes?: number;
 }
 
 export const SESSION_COLUMNS =
@@ -516,6 +508,10 @@ export async function buildTimesheet({
   now = new Date(),
   scope,
   organizationId,
+  weekOf,
+  membership,
+  policy: teamPolicy,
+  dutyOn,
 }: {
   env: Env;
   period: string;
@@ -525,28 +521,44 @@ export async function buildTimesheet({
   now?: Date;
   scope: SessionScope;
   organizationId?: string;
+  /** A Monday whose week is totalled from the same query. It may reach outside the period. */
+  weekOf?: string;
+  /** The primary membership when the caller has it: null for none, undefined to look it up. */
+  membership?: PrimaryMembership | null;
+  policy?: TimePolicy;
+  dutyOn?: boolean;
 }): Promise<Timesheet> {
   if (scope.kind === "team") organizationId ??= scope.organizationId ?? undefined;
-  const policy = organizationId ? await getTimePolicy(env, organizationId) : DEFAULT_TIME_POLICY;
+  const policy = teamPolicy ?? (organizationId ? await getTimePolicy(env, organizationId) : DEFAULT_TIME_POLICY);
   const { start, end } = periodQueryBounds(period);
-  if (policy.overtime.mode === "weekly") start.setUTCDate(start.getUTCDate() - 6);
+  const week = weekOf ? periodQueryBounds(weekOf) : { start, end };
+  const queryStart = new Date(Math.min(start.getTime(), week.start.getTime()));
+  const queryEnd = new Date(Math.max(end.getTime(), week.end.getTime()));
+  if (policy.overtime.mode === "weekly") {
+    start.setUTCDate(start.getUTCDate() - 6);
+    queryStart.setUTCDate(queryStart.getUTCDate() - 6);
+  }
 
   const res = await env.DB.prepare(
     `SELECT ${SESSION_COLUMNS} FROM sessions
       WHERE user_id = ? AND end_utc IS NOT NULL AND end_utc > ? AND start_utc < ?
       ORDER BY start_utc`,
   )
-    .bind(userId, start.toISOString(), end.toISOString())
+    .bind(userId, queryStart.toISOString(), queryEnd.toISOString())
     .all<SessionRow>();
+  // Project history depends on which rows it is given, so the wider week never reaches it.
+  const from = start.toISOString(), to = end.toISOString();
+  const rows = res.results.filter((row) => row.end_utc > from && row.start_utc < to);
 
   const { report, sessions, recordedDays, spanByDate, worked } =
-    summarizeMonth(scopedRows(res.results ?? [], scope), period, timezone, now, policy, await approvesOwnHours(env, userId, organizationId, res.results ?? []));
+    summarizeMonth(scopedRows(rows, scope), period, timezone, now, policy, await approvesOwnHours(env, userId, organizationId, rows));
+  const weekMinutes = weekOf ? summarizeMonth(scopedRows(res.results, scope), weekOf, timezone, now, policy).report.totalMinutes : undefined;
   if (scope.kind === "team") {
-    const joined = localYMD(new Date(scope.since), timezone);
-    const date = `${joined.y}-${String(joined.m).padStart(2, "0")}-${String(joined.d).padStart(2, "0")}`;
+    const date = localDateString(new Date(scope.since), timezone);
     report.days = report.days.filter((day) => day.date >= date);
   }
-  const ranges = await dutyEnabled(env, userId, organizationId) ? await listDuty(env, userId, organizationId) : [];
+  const enabled = dutyOn ?? await dutyEnabled(env, userId, organizationId, membership);
+  const ranges = enabled ? await listDuty(env, userId, organizationId, membership) : [];
   const duty = dutyDates(report.days, ranges);
   if (duty.length) report.tzav8 = duty;
   for (const day of report.days) {
@@ -554,9 +566,10 @@ export async function buildTimesheet({
     else if (ranges.some(r => r.start <= day.date && day.date <= r.end)) day.scheduledOff = true;
   }
   const { projects, projectSpans } = includeProjects
-    ? await loadProjectTime(env,userId,organizationId,scope.kind === "personal" && !organizationId,worked,report.totalMinutes - (report.paidLunchMinutes ?? 0),res.results ?? [])
+    ? await loadProjectTime(env,userId,organizationId,scope.kind === "personal" && !organizationId,worked,report.totalMinutes - (report.paidLunchMinutes ?? 0),rows)
     : {projects:[],projectSpans:[]};
-  return { report, sessions, recordedDays, projects, projectSpans, csv: renderCsv(report.days, spanByDate, projects, policy, duty) };
+  return { report, sessions, recordedDays, projects, projectSpans, csv: renderCsv(report.days, spanByDate, projects, policy, duty),
+    ...(weekMinutes === undefined ? {} : { weekMinutes }) };
 }
 
 function renderCsv(

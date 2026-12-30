@@ -2,8 +2,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isValidPeriod, parsePeriodParam } from "../.tmp-test/security.js";
 import { planCap, orgPlan, TEAM_SEAT_CAP } from "../.tmp-test/plans.js";
-import { rateLimitAllow } from "../.tmp-test/rate-limit.js";
+import { pruneRateLimits, rateLimitAllowDurable } from "../.tmp-test/rate-limit.js";
 import { MAX_SESSIONS_PER_REQUEST } from "../.tmp-test/ingest.js";
+import { recordQueries, testDatabase } from "./helpers/database.mjs";
 
 test("period validation accepts YYYY-MM only", () => {
   assert.equal(isValidPeriod("2026-06"), true);
@@ -26,11 +27,37 @@ test("unknown plan never grants a multi-seat org", () => {
   assert.equal(planCap("team"), TEAM_SEAT_CAP);
 });
 
-test("in-memory rate limiter trips after max", () => {
-  const key = "test-" + Math.random();
-  assert.equal(rateLimitAllow(key, 2, 60_000), true);
-  assert.equal(rateLimitAllow(key, 2, 60_000), true);
-  assert.equal(rateLimitAllow(key, 2, 60_000), false);
+test("the rate limiter blocks after max, starts over once the window ends and fails closed", async (t) => {
+  const { DB, sqlite } = testDatabase();
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  const queries = recordQueries(t, DB);
+  const allow = (key = "a") => rateLimitAllowDurable(DB, key, 2, 60_000);
+  const count = () => sqlite.prepare("SELECT count FROM rate_limit WHERE key='a'").get().count;
+  assert.deepEqual([await allow(), await allow(), await allow()], [true, true, false]);
+  assert.equal(queries.length, 3, "one statement per check");
+  assert.equal(await allow("b"), true, "keys are independent");
+  t.mock.timers.tick(59_999);
+  assert.equal(await allow(), false);
+  t.mock.timers.tick(1);
+  assert.equal(await allow(), true);
+  assert.equal(count(), 1);
+  const errors = t.mock.method(console, "error", () => {});
+  sqlite.close();
+  assert.equal(await allow(), false);
+  assert.equal(errors.mock.callCount(), 1);
+});
+
+test("pruning removes only finished rate-limit windows", async (t) => {
+  const { DB, sqlite } = testDatabase();
+  t.after(() => sqlite.close());
+  t.mock.timers.enable({ apis: ["Date"], now: 1_000_000 });
+  await rateLimitAllowDurable(DB, "done", 1, 1000);
+  await rateLimitAllowDurable(DB, "open", 1, 1001);
+  t.mock.timers.tick(1000);
+  await pruneRateLimits(DB);
+  assert.deepEqual(sqlite.prepare("SELECT key FROM rate_limit").all().map((row) => row.key), ["open"]);
+  assert.equal(await rateLimitAllowDurable(DB, "done", 1, 1000), true, "a pruned key starts a new window");
+  assert.equal(await rateLimitAllowDurable(DB, "open", 1, 1001), false);
 });
 
 test("security headers include HSTS only on https", async () => {
@@ -43,6 +70,17 @@ test("security headers include HSTS only on https", async () => {
   assert.ok(withHsts.headers.get("strict-transport-security")?.includes("max-age="));
   assert.equal(noHsts.headers.get("strict-transport-security"), null);
   assert.equal(withHsts.headers.get("x-content-type-options"), "nosniff");
+});
+
+test("JSON and CSV responses are never stored unless they say otherwise", async () => {
+  const { withSecurityHeaders } = await import("../.tmp-test/security.js");
+  const cache = (headers) => withSecurityHeaders(new Response("x", { headers })).headers.get("cache-control");
+  assert.equal(cache({ "content-type": "application/json" }), "no-store");
+  assert.equal(cache({ "content-type": "application/json; charset=utf-8" }), "no-store");
+  assert.equal(cache({ "content-type": "text/csv" }), "no-store");
+  assert.equal(cache({ "content-type": "application/json", "cache-control": "private, no-store" }), "private, no-store");
+  assert.equal(cache({ "content-type": "text/html; charset=utf-8" }), null);
+  assert.equal(cache({ "content-type": "image/png", "cache-control": "public, max-age=86400" }), "public, max-age=86400");
 });
 
 test("security headers preserve multiple Set-Cookie values", async () => {

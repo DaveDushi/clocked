@@ -1,6 +1,6 @@
 import type { Env } from "./types";
 import { silent, type Announce } from "./live.js";
-import { getPrimaryMembership, isManagerOf, isManagerRole } from "./memberships.js";
+import { getPrimaryMembership, isManagerOf, isManagerRole, type PrimaryMembership } from "./memberships.js";
 import { getSetting, setSetting } from "./settings.js";
 
 export type WorkerEditPermission = "full" | "add_only" | "none";
@@ -28,9 +28,10 @@ export async function teamDutyEnabled(env: Env, organizationId: string) {
   return (await getSetting(env, "org:" + organizationId + ":tzav8")) === "1";
 }
 
-export async function dutyEnabled(env: Env, userId: string, organizationId?: string) {
+/** Without a team, `membership` is the primary one; undefined looks it up and null means there is none. */
+export async function dutyEnabled(env: Env, userId: string, organizationId?: string, membership?: PrimaryMembership | null) {
   if (organizationId) return teamDutyEnabled(env, organizationId);
-  const primary = await getPrimaryMembership(env, userId);
+  const primary = membership === undefined ? await getPrimaryMembership(env, userId) : membership;
   return !primary || (primary.plan === "single" && isManagerRole(primary.role)) || teamDutyEnabled(env, primary.organizationId);
 }
 

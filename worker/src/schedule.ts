@@ -1,4 +1,4 @@
-import { localYMD, wallToUtc } from "./time.js";
+import { isKnownTimeZone, localYMD, wallToUtc } from "./time.js";
 import { createWorkspaceModel } from "./workspace-model.js";
 
 const calendar = createWorkspaceModel();
@@ -38,13 +38,7 @@ export function isValidSendTime(value: unknown): value is string {
 }
 
 export function isValidTimeZone(value: unknown): value is string {
-  if (typeof value !== "string" || value.length === 0 || value.length > 100) return false;
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: value }).format(0);
-    return true;
-  } catch {
-    return false;
-  }
+  return typeof value === "string" && value.length > 0 && value.length <= 100 && isKnownTimeZone(value);
 }
 
 /**

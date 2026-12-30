@@ -80,11 +80,15 @@ export async function capMobileSessions(env: Env, now = Date.now(), userId?: str
 /** `since` is the phone's local midnight, sent so the reply can carry the whole day on every device. */
 async function respond(env: Env, userId: string, now: number, since: string | null): Promise<Response> {
   // A phone whose clock runs ahead still gets its sessions, without the day.
-  const today = since ? await workedSince(env, userId, Number(since), now) : null;
-  const rows = await env.DB.prepare(`${MOBILE_ROWS}
-      AND (m.end_ms IS NULL OR (s.id IS NOT NULL AND (m.end_ms >= ? OR (m.capped = 1 AND s.id = m.id))))
+  const [today, rows] = await Promise.all([
+    since ? workedSince(env, userId, Number(since), now) : null,
+    // The first condition is implied by the second. It needs only `m`, so old rows are dropped before the join.
+    env.DB.prepare(`${MOBILE_ROWS}
+      AND (m.end_ms IS NULL OR m.end_ms >= ?2 OR m.capped = 1)
+      AND (m.end_ms IS NULL OR (s.id IS NOT NULL AND (m.end_ms >= ?2 OR (m.capped = 1 AND s.id = m.id))))
     ORDER BY m.start_ms DESC`)
-    .bind(userId, now - RECENT_MS).all<MobileRow>();
+      .bind(userId, now - RECENT_MS).all<MobileRow>(),
+  ]);
   return Response.json({ sessions: rows.results.map(toSession), ...(today && { today }) }, { headers: { "cache-control": "no-store" } });
 }
 

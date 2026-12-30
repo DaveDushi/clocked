@@ -1,4 +1,5 @@
 import { isValidTimeZone } from "./schedule.js";
+import { sanitizeSessionReason } from "./security.js";
 import type { Env, SessionIn } from "./types";
 
 /** Max sessions accepted in a single POST /sessions (DoS / cost guard). */
@@ -7,32 +8,6 @@ export const MAX_SESSIONS_PER_REQUEST = 500;
 const MAX_FUTURE_MS = 24 * 60 * 60 * 1000;
 /** Reject sessions older than this (bad client clocks / junk). */
 const MAX_AGE_MS = 3 * 365 * 24 * 60 * 60 * 1000;
-
-const KNOWN_REASONS = new Set([
-  "start",
-  "resume",
-  "unlock",
-  "active",
-  "call",
-  "manual",
-  "idle",
-  "lock",
-  "suspend",
-  "shutdown",
-  "quit",
-  "crash",
-  "app",
-]);
-
-/** Keep report reasons short and token-like (mirrors security.sanitizeSessionReason). */
-function sanitizeSessionReason(raw: unknown): string | null {
-  if (raw == null || typeof raw !== "string") return null;
-  const s = raw.trim().toLowerCase().slice(0, 32);
-  if (!s) return null;
-  if (KNOWN_REASONS.has(s)) return s;
-  if (/^[a-z][a-z0-9_]{0,31}$/.test(s)) return s;
-  return null;
-}
 
 /**
  * POST /sessions — validate and upsert synced sessions (idempotent by id).
@@ -43,11 +18,13 @@ function sanitizeSessionReason(raw: unknown): string | null {
  * already equals the caller — never reassigned across accounts.
  *
  * Returns `accepted` ids so the desktop client only marks those as synced.
+ * `extra` adds fields to a 200 reply and runs once the sessions are stored.
  */
 export async function handleIngest(
   req: Request,
   env: Env,
   userId: string | null,
+  extra: () => Promise<Record<string, unknown>> = async () => ({}),
 ): Promise<Response> {
   let body: unknown;
   try {
@@ -73,32 +50,18 @@ export async function handleIngest(
     return json({ error: "no valid sessions", accepted: [] as string[], upserted: 0 }, 400);
   }
 
-  // Bulk ownership lookup (avoid N+1).
+  // Who owns each id already, and which ids were deleted by a manager or the user.
   const ownerById = new Map<string, string | null>();
   const deletedIds = new Set<string>();
-  const chunk = 80;
-  for (let i = 0; i < valid.length; i += chunk) {
-    const slice = valid.slice(i, i + chunk);
-    const placeholders = slice.map(() => "?").join(",");
-    const res = await env.DB.prepare(
-      `SELECT id, user_id FROM sessions WHERE id IN (${placeholders})`,
-    )
-      .bind(...slice.map((s) => s.id))
-      .all<{ id: string; user_id: string | null }>();
-    for (const row of res.results ?? []) {
-      ownerById.set(row.id, row.user_id);
-    }
-    // Manager/user deletions must not be resurrected by a later desktop sync.
-    try {
-      const del = await env.DB.prepare(
-        `SELECT id FROM session_deletions WHERE id IN (${placeholders})`,
-      )
-        .bind(...slice.map((s) => s.id))
-        .all<{ id: string }>();
-      for (const row of del.results ?? []) deletedIds.add(row.id);
-    } catch {
-      /* migration 0010 not applied yet */
-    }
+  const known = await env.DB.prepare(
+    `SELECT id, user_id, 0 AS gone FROM sessions WHERE id IN (SELECT value FROM json_each(?1))
+     UNION ALL SELECT id, NULL, 1 FROM session_deletions WHERE id IN (SELECT value FROM json_each(?1))`,
+  )
+    .bind(JSON.stringify(valid.map((s) => s.id)))
+    .all<{ id: string; user_id: string | null; gone: number }>();
+  for (const row of known.results ?? []) {
+    if (row.gone) deletedIds.add(row.id);
+    else ownerById.set(row.id, row.user_id);
   }
 
   const accepted: string[] = [];
@@ -117,10 +80,12 @@ export async function handleIngest(
       if (owner != null && userId == null) continue; // legacy global token cannot steal
     }
 
+    // Checked again here so a deletion that lands after the lookup is not undone.
     stmts.push(
       env.DB.prepare(
         `INSERT INTO sessions (id, start_utc, end_utc, start_reason, end_reason, timezone, user_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7
+          WHERE NOT EXISTS (SELECT 1 FROM session_deletions WHERE id = ?1)
          ON CONFLICT(id) DO UPDATE SET
            start_utc    = excluded.start_utc,
            end_utc      = excluded.end_utc,
@@ -144,14 +109,14 @@ export async function handleIngest(
   if (stmts.length === 0) {
     // All rejected, or only tombstoned (still return accepted so client settles).
     if (accepted.length > 0) {
-      return json({ ok: true, upserted: 0, accepted });
+      return json({ ok: true, upserted: 0, accepted, ...await extra() });
     }
     return json({ error: "no sessions accepted", accepted: [], upserted: 0 }, 409);
   }
 
   await env.DB.batch(stmts);
 
-  return json({ ok: true, upserted: stmts.length, accepted });
+  return json({ ok: true, upserted: stmts.length, accepted, ...await extra() });
 }
 
 const MAX_REASON_LEN = 64;
@@ -159,7 +124,7 @@ const MAX_ID_LEN = 128;
 /** Reject absurd multi-year spans (likely bad client data). */
 const MAX_DURATION_MS = 1000 * 60 * 60 * 24 * 40; // 40 days
 /** Desktop uses UUID v4; accept UUID-ish ids (with optional common prefixes). */
-const ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
+export const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
 
 function isValid(s: unknown): s is SessionIn {
   const o = s as Record<string, unknown>;
@@ -171,7 +136,7 @@ function isValid(s: unknown): s is SessionIn {
   ) {
     return false;
   }
-  if (o.id.length === 0 || o.id.length > MAX_ID_LEN || !ID_RE.test(o.id)) return false;
+  if (o.id.length === 0 || o.id.length > MAX_ID_LEN || !SESSION_ID.test(o.id)) return false;
   const start = Date.parse(o.start_utc);
   const end = Date.parse(o.end_utc);
   if (Number.isNaN(start) || Number.isNaN(end) || end <= start) return false;

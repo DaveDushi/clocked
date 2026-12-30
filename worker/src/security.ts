@@ -48,10 +48,15 @@ export function withSecurityHeaders(res: Response, req?: Request): Response {
     headers.set("Strict-Transport-Security", "max-age=31536000; includeSubDomains");
   }
 
+  const ct = headers.get("content-type") ?? "";
+  // Timesheets and account details travel as JSON and CSV, so no cache may keep them by default.
+  if (!headers.has("cache-control") && /^(application\/json|text\/csv)/i.test(ct)) {
+    headers.set("Cache-Control", "no-store");
+  }
+
   // HTML is a large inline app; full script CSP would need nonces across the
   // dashboard template — frame-ancestors + baseline directives are the win.
   if (!headers.has("content-security-policy")) {
-    const ct = headers.get("content-type") ?? "";
     if (ct.includes("text/html")) {
       headers.set(
         "Content-Security-Policy",
@@ -77,14 +82,6 @@ export function isValidPeriod(period: string): boolean {
 export function parsePeriodParam(raw: string | null): string | null {
   if (raw == null || raw === "") return null;
   return isValidPeriod(raw) ? raw : null;
-}
-
-/** Client-safe error body — never forward upstream exception text. */
-export function publicError(message: string, status: number): Response {
-  return new Response(JSON.stringify({ error: message }), {
-    status,
-    headers: { "content-type": "application/json" },
-  });
 }
 
 /**

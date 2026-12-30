@@ -36,8 +36,6 @@
     // resend (default), cloudflare, or ses. See README for setup.
     "EMAIL_PROVIDER": "cloudflare",
     "REPORT_TZ": "America/New_York",
-    // Legacy fallback only; per-user mail_to / account email is preferred.
-    "MAIL_TO": "",
     "MAIL_FROM": "timesheet@clocked.easytomanage.com",
     // Public base URL of this worker (used by better-auth for the dashboard login).
     "BETTER_AUTH_URL": "https://clocked.easytomanage.com"

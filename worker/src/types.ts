@@ -22,8 +22,6 @@ export interface Env extends EmailEnvironment {
   ALLOW_LEGACY_BEARER_TOKEN?: string;
   /** IANA timezone used for report day names and calendar boundaries. */
   REPORT_TZ: string;
-  /** Default timesheet recipient; overridden by the `mail_to` setting if set. */
-  MAIL_TO: string;
   /** better-auth signing secret (wrangler secret). */
   BETTER_AUTH_SECRET: string;
   /** Public base URL of this worker, e.g. https://clocked-worker.<sub>.workers.dev */
@@ -42,6 +40,12 @@ export interface Env extends EmailEnvironment {
   X_ACCESS_TOKEN_SECRET?: string;
   /** Optional bearer for POST /api/marketing/run (manual trigger). */
   MARKETING_AGENT_SECRET?: string;
+}
+
+export interface SessionUser {
+  id: string;
+  email: string;
+  emailVerified: boolean;
 }
 
 export interface SessionIn {

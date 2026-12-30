@@ -1,5 +1,5 @@
 import { mergeTimeIntervals, type TimeInterval } from "./session-intervals.js";
-import { localYMD } from "./time.js";
+import { localDateString, localYMD } from "./time.js";
 import { periodQueryBounds, SESSION_COLUMNS, summarizeMonth, type RecordedDay, type SessionRow, type SessionSegment } from "./report.js";
 import type { Env } from "./types";
 
@@ -36,10 +36,6 @@ export interface YearRecap {
 }
 
 export type YearRecapResult = YearRecap | { ready: false; year: number; activeDays: number };
-
-function isoDate({ y, m, d }: { y: number; m: number; d: number }): string {
-  return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-}
 
 function addDays(date: string, days: number): string {
   return new Date(Date.parse(date + "T00:00:00Z") + days * DAY_MS).toISOString().slice(0, 10);
@@ -141,11 +137,11 @@ export function summarizeYear({ rows, duty, year, timezone, now }: {
     count: days.reduce((sum, day) => sum + day.breaks.length, 0),
     minutes: days.reduce((sum, day) => sum + day.breakMinutes, 0),
   };
-  const today = localYMD(now, timezone);
+  const today = localDateString(now, timezone);
   return {
     ready: true,
     year,
-    through: today.y === year ? isoDate(today) : null,
+    through: today.startsWith(year + "-") ? today : null,
     totalMinutes: months.reduce((sum, minutes) => sum + minutes, 0),
     activeDays: days.length,
     activeDates: days.map((day) => day.date),

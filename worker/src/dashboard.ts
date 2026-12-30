@@ -1,6 +1,7 @@
 import { createTimesheetView } from "./timesheet-view.js";
 import { LANDING_MARKUP, LANDING_STYLE } from "./landing.js";
 import { FONT_HEAD } from "./font-head.js";
+import { htmlResponder } from "./html-response.js";
 import { WORKSPACE_MARKUP } from "./workspace-markup.js";
 import { WORKSPACE_SCRIPT } from "./workspace-script.js";
 import { WORKSPACE_STYLE } from "./workspace-style.js";
@@ -67,54 +68,13 @@ ${FONT_HEAD}
   #appMain { animation:fadein .2s ease; }
   @keyframes fadein { from { opacity:0; transform:translateY(4px); } to { opacity:1; transform:none; } }
 
-  /* ---------- dashboard nav ---------- */
-  .dash-nav {
-    display:flex; gap:4px; margin:0 0 18px; padding:4px;
-    background:#0b0d13; border:1px solid var(--border); border-radius:14px;
-    overflow-x:auto; -webkit-overflow-scrolling:touch;
-  }
-  .dash-nav button {
-    flex:1; min-width:0; padding:10px 12px; border-radius:10px; font-weight:500;
-    background:transparent; color:var(--muted); box-shadow:none; font-size:13.5px;
-  }
-  .dash-nav button:hover { color:var(--fg); transform:none; box-shadow:none; }
-  .dash-nav button.active {
-    background:linear-gradient(180deg, var(--amber), var(--amber2)); color:#221503; font-weight:700;
-    box-shadow:0 2px 10px rgba(242,169,80,.25);
-  }
-  .dash-panel { display:none; }
-  .dash-panel.active { display:block; animation:fadein .18s ease; }
-
-  .section-head { display:flex; align-items:baseline; justify-content:space-between; gap:12px; margin-bottom:12px; }
-  .section-head h3 { margin:0; font-size:16px; }
-  .section-head .hint { margin:0; color:var(--muted); font-size:13px; }
-  details.soft {
-    border:1px solid var(--border); border-radius:12px; background:#0b0d13; padding:0 14px; margin-top:14px;
-  }
-  details.soft > summary {
-    cursor:pointer; list-style:none; padding:12px 0; font-size:13.5px; font-weight:600; color:var(--fg);
-    display:flex; align-items:center; justify-content:space-between; gap:8px;
-  }
-  details.soft > summary::-webkit-details-marker { display:none; }
-  details.soft > summary::after { content:"+"; color:var(--muted); font-family:var(--mono); font-weight:500; }
-  details.soft[open] > summary::after { content:"–"; }
-  details.soft .soft-body { padding:0 0 14px; }
-  .hours-toolbar { display:flex; align-items:flex-end; gap:10px; flex-wrap:wrap; }
-  .hours-toolbar .month-field { flex:1; min-width:160px; }
   .inline-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
-  .token-help { font-size:12.5px; color:var(--muted); margin:10px 0 0; line-height:1.5; }
 
   /* ---------- header ---------- */
   .top { display:flex; align-items:center; gap:12px; margin-bottom:4px; }
   .top .spacer { flex:1; }
   .wordmark { font-size:21px; font-weight:700; letter-spacing:.04em; }
   .wordmark small { color:var(--amber); }
-  #now {
-    font-family:var(--mono); font-size:13px; color:var(--muted);
-    padding:5px 10px; border:1px solid var(--border); border-radius:999px;
-    background:rgba(255,255,255,.02); font-variant-numeric:tabular-nums;
-  }
-  #now b { color:var(--amber); font-weight:500; }
 
   /* animated clock-face logo */
   .logo {
@@ -157,18 +117,6 @@ ${FONT_HEAD}
   .card h3 { margin:0 0 4px; font-size:15px; letter-spacing:.02em; }
   .card .hint { color:var(--muted); font-size:13px; margin:0 0 14px; }
 
-  /* ---------- stat tiles ---------- */
-  .stats { display:grid; grid-template-columns:repeat(3,1fr); gap:12px; margin-bottom:16px; }
-  .tile {
-    background:linear-gradient(180deg, var(--panel), var(--panel2));
-    border:1px solid var(--border); border-radius:16px; padding:14px 16px;
-    box-shadow:inset 0 1px 0 rgba(255,255,255,.04);
-  }
-  .tile label { display:block; font-size:11px; letter-spacing:.12em; text-transform:uppercase; color:var(--faint); margin-bottom:4px; }
-  .tile b { font-family:var(--mono); font-size:24px; font-weight:600; font-variant-numeric:tabular-nums; }
-  .tile.big b { color:var(--amber); text-shadow:0 0 12px rgba(242,169,80,.22); }
-  @media (max-width:480px) { .tile b { font-size:19px; } }
-
   /* ---------- forms ---------- */
   label { display:block; font-size:12px; letter-spacing:.1em; text-transform:uppercase; color:var(--faint); margin-bottom:7px; }
   input, textarea, select {
@@ -189,17 +137,6 @@ ${FONT_HEAD}
   .recipient { display:flex; gap:8px; align-items:center; }
   .recipient input { flex:1; }
   .recipient .del { width:42px; padding:10px 0; font-size:18px; line-height:1; }
-  .mentries { margin-top:14px; display:flex; flex-direction:column; gap:8px; }
-  .mentries:empty { margin-top:0; }
-  .mentries-head { font-size:11px; letter-spacing:.12em; text-transform:uppercase; color:var(--faint); }
-  .mentries-scroll { display:flex; flex-direction:column; gap:6px; max-height:196px; overflow-y:auto; overscroll-behavior:contain; padding-right:4px; }
-  .mentries-scroll::-webkit-scrollbar { width:9px; }
-  .mentries-scroll::-webkit-scrollbar-track { background:transparent; }
-  .mentries-scroll::-webkit-scrollbar-thumb { background:var(--border); border-radius:9px; }
-  .mentries-scroll { scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
-  .mentry { display:flex; align-items:center; gap:10px; padding:7px 12px; border:1px solid var(--border); border-radius:9px; background:#0b0d13; }
-  .mentry span { flex:1; min-width:0; font-family:var(--mono); font-size:13px; color:var(--fg); font-variant-numeric:tabular-nums; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  .mentry .del { flex:none; width:34px; padding:6px 0; font-size:16px; line-height:1; }
   .schedule { display:flex; flex-direction:column; gap:9px; margin:2px 0 12px; }
   .check { display:flex; align-items:center; gap:9px; margin:0; text-transform:none; letter-spacing:0; font-size:14px; color:var(--fg); cursor:pointer; }
   .check input { width:auto; margin:0; accent-color:var(--amber); }
@@ -229,19 +166,9 @@ ${FONT_HEAD}
     font-weight:500; box-shadow:none;
   }
   button.ghost:hover, a.btn.ghost:hover { color:var(--fg); border-color:var(--faint); box-shadow:none; }
-  button.nav { width:42px; padding:10px 0; font-family:var(--mono); font-size:16px; line-height:1.2; }
-  .downloadCta { margin-top:18px; gap:10px; flex-wrap:wrap; justify-content:center; }
-  .downloadCta .hintline { flex-basis:100%; color:var(--muted); font-size:12px; }
   :focus-visible { outline:2px solid var(--amber); outline-offset:2px; }
 
   /* ---------- hours table ---------- */
-  /* Show seven calendar days at a time. Current month auto-scrolls to today,
-     leaving the previous week visible and older days available by scrolling up. */
-  .tablewrap { margin-top:16px; max-height:318px; overflow-y:auto; overscroll-behavior:contain; }
-  .tablewrap::-webkit-scrollbar { width:9px; }
-  .tablewrap::-webkit-scrollbar-track { background:transparent; }
-  .tablewrap::-webkit-scrollbar-thumb { background:var(--border); border-radius:9px; }
-  .tablewrap { scrollbar-width:thin; scrollbar-color:var(--border) transparent; }
   table { width:100%; border-collapse:collapse; }
   thead th { position:sticky; top:0; z-index:1; background:var(--panel2); }
   th,td { text-align:left; padding:9px 6px; border-bottom:1px solid var(--border); }
@@ -250,115 +177,7 @@ ${FONT_HEAD}
   tbody tr:hover { background:rgba(255,255,255,.025); }
   th { font-size:11px; color:var(--faint); font-weight:600; text-transform:uppercase; letter-spacing:.12em; }
   td.num, th.num { text-align:right; font-family:var(--mono); font-size:14px; font-variant-numeric:tabular-nums; white-space:nowrap; }
-  td.day { white-space:nowrap; width:1%; }
-  td.day .dow { display:inline-block; width:3.2em; color:var(--muted); font-size:13px; }
-  td.day .dow.wk { color:var(--amber); opacity:.85; }
-  td.day b { font-family:var(--mono); font-weight:500; }
-  td.barcell { width:99%; padding-right:14px; }
-  .track { height:6px; border-radius:3px; background:rgba(255,255,255,.05); overflow:hidden; }
-  .bar {
-    height:100%; border-radius:3px; min-width:3px;
-    background:linear-gradient(90deg, var(--amber), var(--amber2));
-    box-shadow:0 0 6px rgba(242,169,80,.22);
-    animation:grow .5s cubic-bezier(.2,.7,.2,1) backwards;
-  }
-  @keyframes grow { from { width:0; } }
   tr.empty td { color:var(--muted); padding:22px 6px; text-align:center; }
-  tbody tr.day-row { cursor:pointer; }
-  tbody tr.day-row:hover { background:rgba(242,169,80,.06); }
-  tbody tr.day-row.selected { background:rgba(242,169,80,.1); }
-  tbody tr.day-row.selected td { border-bottom-color:rgba(242,169,80,.25); }
-
-  /* ---------- day timeline ---------- */
-  .timeline-panel {
-    margin-top:16px; border:1px solid var(--border); border-radius:12px;
-    background:#0b0d13; overflow:hidden;
-  }
-  .timeline-panel.hidden { display:none; }
-  .timeline-head {
-    display:flex; align-items:center; justify-content:space-between; gap:10px;
-    padding:12px 14px; border-bottom:1px solid var(--border);
-  }
-  .timeline-head b { font-size:13.5px; letter-spacing:.02em; }
-  .timeline-head .sub { font-size:12.5px; color:var(--muted); font-weight:400; margin-left:8px; }
-  /* 24h clock face: one full turn = midnight→midnight */
-  .timeline-body {
-    display:grid; grid-template-columns:minmax(200px, 240px) 1fr; gap:0; align-items:stretch;
-  }
-  @media (max-width:560px) {
-    .timeline-body { grid-template-columns:1fr; }
-  }
-  .timeline-clock-wrap {
-    display:flex; flex-direction:column; align-items:center; justify-content:center;
-    padding:18px 14px 16px; border-right:1px solid var(--border); gap:10px;
-  }
-  @media (max-width:560px) {
-    .timeline-clock-wrap { border-right:0; border-bottom:1px solid var(--border); padding-bottom:14px; }
-  }
-  .timeline-clock {
-    width:200px; height:200px; display:block;
-    filter:drop-shadow(0 0 18px rgba(242,169,80,.12));
-  }
-  .timeline-clock .face-ring { fill:none; stroke:rgba(255,255,255,.06); stroke-width:14; }
-  .timeline-clock .face-rim { fill:none; stroke:var(--border); stroke-width:1.5; }
-  .timeline-clock .face-hub {
-    fill:var(--bg); stroke:var(--amber); stroke-width:2;
-  }
-  .timeline-clock .tick { stroke:rgba(233,234,240,.22); stroke-width:1.5; stroke-linecap:round; }
-  .timeline-clock .tick.major { stroke:rgba(233,234,240,.45); stroke-width:2; }
-  .timeline-clock .hour-label {
-    fill:var(--faint); font-family:var(--mono); font-size:9px; text-anchor:middle; dominant-baseline:central;
-    letter-spacing:.04em;
-  }
-  .timeline-clock .arc {
-    fill:none; stroke:url(#clockArcGrad); stroke-width:14; stroke-linecap:butt;
-  }
-  .timeline-clock .arc.manual { stroke:#5aa8e8; }
-  .timeline-clock .center-total {
-    fill:var(--amber); font-family:var(--mono); font-size:18px; font-weight:600;
-    text-anchor:middle; dominant-baseline:central;
-  }
-  .timeline-clock .center-label {
-    fill:var(--faint); font-family:var(--mono); font-size:8px; letter-spacing:.14em;
-    text-anchor:middle; dominant-baseline:central; text-transform:uppercase;
-  }
-  .timeline-clock-legend {
-    display:flex; gap:12px; font-size:11px; color:var(--muted); font-family:var(--mono);
-  }
-  .timeline-clock-legend span { display:inline-flex; align-items:center; gap:5px; }
-  .timeline-clock-legend i {
-    display:inline-block; width:10px; height:10px; border-radius:50%;
-    background:linear-gradient(180deg, var(--amber), var(--amber2));
-  }
-  .timeline-clock-legend i.manual { background:#5aa8e8; }
-  .timeline-list {
-    display:flex; flex-direction:column; gap:0; max-height:280px; overflow-y:auto;
-    min-height:0;
-  }
-  .timeline-item {
-    display:grid; grid-template-columns:88px 1fr auto; gap:10px; align-items:center;
-    padding:10px 14px; border-top:1px solid var(--border); font-size:13px;
-  }
-  .timeline-item:first-child { border-top:0; }
-  .timeline-item .t {
-    font-family:var(--mono); font-variant-numeric:tabular-nums; color:var(--fg); font-size:12.5px;
-  }
-  .timeline-item .reasons { display:flex; flex-wrap:wrap; gap:6px; align-items:center; min-width:0; }
-  .reason-pill {
-    font-family:var(--mono); font-size:11px; letter-spacing:.04em;
-    padding:2px 8px; border-radius:999px; border:1px solid var(--border);
-    color:var(--muted); background:rgba(255,255,255,.02); white-space:nowrap;
-  }
-  .reason-pill.in { color:var(--ok); border-color:rgba(91,214,162,.35); background:rgba(91,214,162,.08); }
-  .reason-pill.out { color:var(--amber); border-color:rgba(242,169,80,.35); background:rgba(242,169,80,.08); }
-  .timeline-item .dur {
-    font-family:var(--mono); font-size:12.5px; color:var(--muted); font-variant-numeric:tabular-nums;
-  }
-  .timeline-empty { padding:18px 14px; color:var(--muted); font-size:13.5px; text-align:center; }
-  .timeline-hint { margin:10px 0 0; font-size:12.5px; color:var(--faint); }
-
-  .total { display:flex; justify-content:space-between; align-items:baseline; margin-top:14px; padding-top:14px; border-top:1px solid var(--border); }
-  .total b { font-family:var(--mono); font-size:26px; font-weight:600; color:var(--amber); text-shadow:0 0 12px rgba(242,169,80,.2); font-variant-numeric:tabular-nums; }
 
   /* ---------- landing / auth ---------- */
   #auth { max-width:400px; margin:0 auto; }
@@ -391,8 +210,6 @@ ${FONT_HEAD}
   }
   .banner b { color:var(--ok); }
   code.inline { font-family:var(--mono); font-size:13px; color:var(--fg); background:#0b0d13; border:1px solid var(--border); border-radius:6px; padding:1px 6px; }
-  .steps { margin:12px 0 0; padding-left:18px; color:var(--muted); font-size:13px; line-height:1.6; }
-  .steps code { color:var(--fg); }
   .setupbox { display:flex; gap:10px; align-items:center; flex-wrap:wrap; margin-bottom:12px; }
   .setupbox .muted { font-size:13px; flex:1; min-width:220px; }
 
@@ -415,10 +232,6 @@ ${FONT_HEAD}
   .hidden { display:none; }
 
   /* CSV preview panel */
-  .preview { margin-top:14px; border:1px solid var(--border); border-radius:12px; background:var(--panel2); overflow:hidden; }
-  .pv-head { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:10px 12px; border-bottom:1px solid var(--border); }
-  .pv-head b { font-size:13px; letter-spacing:.02em; }
-  .pv-head button { padding:5px 12px; font-size:13px; }
   .pv-scroll { max-height:340px; overflow:auto; }
   table.pv { border-collapse:collapse; width:100%; font-family:var(--mono); font-size:12px; }
   table.pv th, table.pv td { text-align:left; padding:6px 12px; border-bottom:1px solid var(--border); white-space:nowrap; }
@@ -426,19 +239,8 @@ ${FONT_HEAD}
   table.pv td { color:var(--fg); }
   table.pv tr.pv-total td { font-weight:700; color:var(--amber); border-bottom:0; }
   table.pv tr.pv-vac td { color:var(--muted); }
-  .pv-empty { padding:16px; color:var(--muted); font-size:14px; }
 
-  /* ---------- team / roster ---------- */
-  #teamSection { margin-top:18px; padding-top:16px; border-top:1px solid var(--border); }
-  #teamSection.hidden { display:none; }
-  .roster { display:flex; flex-direction:column; gap:8px; margin-top:14px; }
-  .rosterrow { display:flex; align-items:center; gap:10px; padding:8px 10px; border:1px solid var(--border); border-radius:10px; background:var(--panel2); }
-  .rosterrow .rname { font-weight:500; }
-  .rosterrow .remail { font-size:12px; }
-  .rosterrow .rspacer { flex:1; }
-  .rosterrow button { padding:6px 10px; font-size:13px; }
-  .badge { font-size:10px; letter-spacing:.1em; text-transform:uppercase; padding:3px 8px; border-radius:999px; border:1px solid var(--border); color:var(--muted); }
-  .badge.mgr { color:var(--amber); border-color:rgba(242,169,80,.4); }
+  /* ---------- invitation link ---------- */
   .invitelink { display:flex; gap:8px; margin-top:10px; }
   .invitelink.hidden { display:none; }
   .invitelink input { flex:1; font-family:var(--mono); font-size:12px; }
@@ -650,8 +452,6 @@ ${WORKSPACE_MARKUP}
 const createTimesheetView = (${createTimesheetView.toString()});
 const $ = (id) => document.getElementById(id);
 const api = (path, opts={}) => fetch(path, { credentials:"same-origin", headers:{"content-type":"application/json"}, ...opts });
-const fmt = (min) => { const h = Math.floor(min/60), m = min%60; return h + ":" + String(m).padStart(2,"0"); };
-const pad = (n) => String(n).padStart(2,"0");
 
 const siteTitle = document.title;
 function show(loggedIn) {
@@ -949,12 +749,17 @@ async function afterLogin(fresh) {
     setAccessStage("verify");
     return;
   }
+  // Accepting an invitation clears it from the address and changes what the account can open.
+  const params = new URLSearchParams(location.search);
+  const invited = params.has("invitation") || params.has("individualInvitation");
   if (!(await acceptPendingInvite())) {
     setAccessStage("approval");
     return;
   }
-  me = await fetchMe();
-  if (!me || !me.user) { show(false); return; }
+  if (invited) {
+    me = await fetchMe();
+    if (!me || !me.user) { show(false); return; }
+  }
   if (!me.user.approved) {
     setAccessStage("approval");
     return;
@@ -1047,10 +852,17 @@ if ($("resendVerifyGate")) {
       return;
     }
     // better-auth requires email in the body (optional callbackURL).
-    const r = await api("/api/auth/send-verification-email", {
-      method: "POST",
-      body: JSON.stringify({ email: email, callbackURL: invitationCallbackURL() }),
-    });
+    let r;
+    try {
+      r = await api("/api/auth/send-verification-email", {
+        method: "POST",
+        body: JSON.stringify({ email: email, callbackURL: invitationCallbackURL() }),
+      });
+    } catch {
+      $("verifyGateMsg").textContent = "Could not reach clocked. Check your connection and try again.";
+      $("verifyGateMsg").className = "msg err";
+      return;
+    }
     const d = await r.json().catch(() => ({}));
     $("verifyGateMsg").textContent = r.ok
       ? "Verification email sent — check your inbox."
@@ -1063,10 +875,9 @@ if ($("resendVerifyGate")) {
 // A manager (org role owner/admin) sees the Team card: invite members and open
 // any member's timesheet. Membership actions hit better-auth's own
 // /api/auth/organization/* endpoints; hours reads hit our guarded /api/team/*.
-let orgId = "", orgName = "", orgRole = "", meEmail = "", openMemberId = "", openMemberName = "";
+let orgId = "", orgName = "", orgRole = "", meEmail = "";
 let orgCap = 0, orgPlanKey = "", memberCount = 0;
 let emailMode = "solo"; // "solo" | "manager" | "member" — who controls timesheet delivery
-let canEditTimes = true; // false for team workers (non-managers)
 
 function isManagerRoleC(role) {
   return String(role || "").split(",").some((r) => { const t = r.trim(); return t === "owner" || t === "admin"; });
@@ -1168,8 +979,8 @@ $("sendOperatorInvite").onclick = async () => {
   } finally { $("sendOperatorInvite").disabled = false; }
 };
 $("copyOperatorInvite").onclick = async () => {
-  await navigator.clipboard.writeText($("operatorInviteLink").value);
-  $("operatorInviteMsg").textContent = "Invite link copied.";
+  try { await navigator.clipboard.writeText($("operatorInviteLink").value); $("operatorInviteMsg").textContent = "Invite link copied."; }
+  catch { $("operatorInviteMsg").textContent = "Select the link and copy it manually."; }
 };
 
 let inactivityLoadVersion = 0;
@@ -1399,10 +1210,17 @@ if (resendBtn) resendBtn.onclick = async () => {
     $("tokenMsg").className = "msg err";
     return;
   }
-  const r = await api("/api/auth/send-verification-email", {
-    method: "POST",
-    body: JSON.stringify({ email, callbackURL: invitationCallbackURL() }),
-  });
+  let r;
+  try {
+    r = await api("/api/auth/send-verification-email", {
+      method: "POST",
+      body: JSON.stringify({ email, callbackURL: invitationCallbackURL() }),
+    });
+  } catch {
+    $("tokenMsg").textContent = "Could not reach clocked. Check your connection and try again.";
+    $("tokenMsg").className = "msg err";
+    return;
+  }
   const d = await r.json().catch(() => ({}));
   $("tokenMsg").textContent = r.ok
     ? "Verification email sent — check your inbox."
@@ -1426,8 +1244,13 @@ $("mintToken").onclick = async () => {
     return;
   }
   $("mintToken").disabled = true;
-  const r = await api("/api/tokens", { method:"POST", body:JSON.stringify({ name }) });
-  $("mintToken").disabled = false;
+  let r;
+  try { r = await api("/api/tokens", { method:"POST", body:JSON.stringify({ name }) }); }
+  catch {
+    $("tokenMsg").textContent = "Could not reach clocked. Check your connection and try again.";
+    $("tokenMsg").className = "msg err";
+    return;
+  } finally { $("mintToken").disabled = false; }
   const d = await r.json().catch(() => ({}));
   if (!r.ok) {
     $("tokenMsg").textContent = d.error || "Could not create a token.";
@@ -1441,19 +1264,22 @@ $("mintToken").onclick = async () => {
   await loadTokenList();
 };
 let revokeArmedId = "";
+const revokeTimers = {};
 $("tokenList").onclick = async (event) => {
   const button = event.target.closest("button.revoke-token");
   if (!button) return;
   const id = button.dataset.tokenId || "";
   if (!id) return;
+  clearTimeout(revokeTimers[id]);
+  const label = button.getAttribute("aria-label").replace("Confirm disconnecting", "Disconnect");
   if (revokeArmedId !== id) {
     revokeArmedId = id;
-    const label = button.getAttribute("aria-label"), note = "This device will stop syncing until it signs in again. Select Confirm to disconnect it.";
+    const note = "This device will stop syncing until it signs in again. Select Confirm to disconnect it.";
     button.textContent = "Confirm";
     button.setAttribute("aria-label", label.replace("Disconnect", "Confirm disconnecting"));
     $("tokenMsg").textContent = note;
     $("tokenMsg").className = "msg";
-    setTimeout(() => {
+    revokeTimers[id] = setTimeout(() => {
       if (revokeArmedId === id) revokeArmedId = "";
       if (button.isConnected) { button.textContent = "Disconnect"; button.setAttribute("aria-label", label); }
       if ($("tokenMsg").textContent === note) $("tokenMsg").textContent = "";
@@ -1462,11 +1288,12 @@ $("tokenList").onclick = async (event) => {
   }
   revokeArmedId = "";
   button.disabled = true;
-  const r = await api("/api/tokens/" + encodeURIComponent(id), { method:"DELETE" });
-  const d = await r.json().catch(() => ({}));
-  if (!r.ok) {
+  const r = await api("/api/tokens/" + encodeURIComponent(id), { method:"DELETE" }).catch(() => null);
+  const d = r ? await r.json().catch(() => ({})) : { error: "Could not reach clocked. Check your connection and try again." };
+  if (!r || !r.ok) {
     button.disabled = false;
     button.textContent = "Disconnect";
+    button.setAttribute("aria-label", label);
     $("tokenMsg").textContent = d.error || "Could not disconnect that device.";
     $("tokenMsg").className = "msg err";
     return;
@@ -1481,13 +1308,19 @@ const exportBtn = $("exportData");
 if (exportBtn) exportBtn.onclick = async () => {
   const msg = $("privacyMsg");
   if (msg) { msg.textContent = "Preparing export…"; msg.className = "msg"; }
-  const r = await api("/api/export");
-  if (!r.ok) {
-    const d = await r.json().catch(() => ({}));
-    if (msg) { msg.textContent = d.error || "Export failed."; msg.className = "msg err"; }
+  let blob;
+  try {
+    const r = await api("/api/export");
+    if (!r.ok) {
+      const d = await r.json().catch(() => ({}));
+      if (msg) { msg.textContent = d.error || "Export failed."; msg.className = "msg err"; }
+      return;
+    }
+    blob = await r.blob();
+  } catch {
+    if (msg) { msg.textContent = "Could not reach clocked. Check your connection and try again."; msg.className = "msg err"; }
     return;
   }
-  const blob = await r.blob();
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
   a.download = "clocked-export.json";
@@ -1496,10 +1329,11 @@ if (exportBtn) exportBtn.onclick = async () => {
   if (msg) { msg.textContent = "Download started."; msg.className = "msg ok"; }
 };
 
-let deleteArmed = false;
+let deleteArmed = false, deleteTimer;
 const deleteBtn = $("deleteData");
 if (deleteBtn) deleteBtn.onclick = async () => {
   const msg = $("privacyMsg");
+  clearTimeout(deleteTimer);
   if (!deleteArmed) {
     deleteArmed = true;
     deleteBtn.textContent = "Confirm delete";
@@ -1507,7 +1341,7 @@ if (deleteBtn) deleteBtn.onclick = async () => {
       msg.textContent = "This erases your hours, personal projects and project assignments from the cloud and disconnects your devices. Hours stored on your computers stay there. Select Confirm delete to continue.";
       msg.className = "msg";
     }
-    setTimeout(() => {
+    deleteTimer = setTimeout(() => {
       if (!deleteArmed) return;
       deleteArmed = false;
       deleteBtn.textContent = "Delete cloud data";
@@ -1518,11 +1352,16 @@ if (deleteBtn) deleteBtn.onclick = async () => {
   deleteArmed = false;
   deleteBtn.textContent = "Delete cloud data";
   deleteBtn.disabled = true;
-  const r = await api("/api/account/delete", {
-    method: "POST",
-    body: JSON.stringify({ confirm: "DELETE" }),
-  });
-  deleteBtn.disabled = false;
+  let r;
+  try {
+    r = await api("/api/account/delete", {
+      method: "POST",
+      body: JSON.stringify({ confirm: "DELETE" }),
+    });
+  } catch {
+    if (msg) { msg.textContent = "Could not reach clocked. Check your connection and try again."; msg.className = "msg err"; }
+    return;
+  } finally { deleteBtn.disabled = false; }
   if (r.ok) {
     if (msg) {
       msg.textContent = "Cloud data deleted. Sign in again from the desktop app to sync.";
@@ -1715,7 +1554,7 @@ $("signout").onclick = async () => {
   show(false);
   setMode("signin");
   orgId = ""; orgName = ""; orgRole = ""; meEmail = "";
-  orgPlanKey = ""; canEditTimes = true; emailMode = "solo";
+  orgPlanKey = ""; emailMode = "solo";
   window.location.assign(invitationCallbackURL());
 };
 $("addRecipient").onclick = () => { addRecipientRow(""); $("recipients").lastElementChild.querySelector("input").focus(); };
@@ -1777,9 +1616,8 @@ init().catch((error) => {
 </body>
 </html>`;
 
-export function dashboardResponse(): Response {
-  return new Response(HTML, {
-    status: 200,
-    headers: { "content-type": "text/html; charset=utf-8" },
-  });
+const respond = htmlResponder(HTML);
+
+export function dashboardResponse(req?: Request): Response {
+  return respond(req);
 }

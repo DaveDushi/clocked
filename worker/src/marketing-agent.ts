@@ -504,5 +504,3 @@ ${items}
     },
   });
 }
-
-export { json as marketingJson };

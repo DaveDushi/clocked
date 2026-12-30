@@ -21,6 +21,9 @@ export function createWorkspaceModel() {
   };
   const WORK_SHADES = ["#49351d", "#705025", "#a57732", "#cf9845", "#f2b653"];
   const WORK_LEVELS = ["Under 2 hours", "2 to under 4 hours", "4 to under 6 hours", "6 to under 8 hours", "8 hours or more"];
+  let monthFormat: Intl.DateTimeFormat | undefined;
+  let longDayFormat: Intl.DateTimeFormat | undefined;
+  let shortDayFormat: Intl.DateTimeFormat | undefined;
 
   const model = {
     WORK_SHADES,
@@ -125,8 +128,8 @@ export function createWorkspaceModel() {
 
     monthLabel(period: string): string {
       const [y, m] = period.split("-").map(Number);
-      return new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long", year: "numeric" })
-        .format(new Date(Date.UTC(y, m - 1, 1)));
+      monthFormat ??= new Intl.DateTimeFormat("en-US", { timeZone: "UTC", month: "long", year: "numeric" });
+      return monthFormat.format(new Date(Date.UTC(y, m - 1, 1)));
     },
 
     /** Current month first (in progress), then `count - 1` earlier months. */
@@ -145,10 +148,10 @@ export function createWorkspaceModel() {
 
     dayLabel(date: string, long = false): string {
       const [y, m, d] = date.split("-").map(Number);
-      return new Intl.DateTimeFormat("en-US", long
-        ? { timeZone: "UTC", weekday: "long", month: "long", day: "numeric" }
-        : { timeZone: "UTC", weekday: "short", month: "short", day: "numeric" })
-        .format(new Date(Date.UTC(y, m - 1, d)));
+      const format = long
+        ? longDayFormat ??= new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "long", month: "long", day: "numeric" })
+        : shortDayFormat ??= new Intl.DateTimeFormat("en-US", { timeZone: "UTC", weekday: "short", month: "short", day: "numeric" });
+      return format.format(new Date(Date.UTC(y, m - 1, d)));
     },
 
     daysInMonth(period: string): number {

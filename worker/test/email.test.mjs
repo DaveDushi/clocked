@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { sendEmail } from "../.tmp-test/email-provider.js";
-import { sendAuthEmail, sendAccessRequest, buildAndSendReport, ADMIN_INBOX } from "../.tmp-test/email.js";
-import { testDatabase } from "./helpers/database.mjs";
+import { sendAuthEmail, sendAccessRequest, buildAndSendReport, buildTeamReport, sendScheduledReports, ADMIN_INBOX } from "../.tmp-test/email.js";
+import { recordQueries, testDatabase } from "./helpers/database.mjs";
 
 const message = {
   to: ["alice@example.test", "bob@example.test"],
@@ -75,6 +75,22 @@ for (const rejected of ["alice@example.test", "bob@example.test"]) {
     assert.deepEqual(attempted, [["alice@example.test"], ["bob@example.test"]]);
   });
 }
+
+test("Cloudflare reports a partial send only when every refusal is one a retry cannot change", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const send = (codes, to = message.to) => sendEmail({ ...sender, EMAIL_PROVIDER: "cloudflare", EMAIL: { async send(value) {
+    const code = codes[to.indexOf(value.to[0])];
+    if (code) throw Object.assign(new Error("rejected"), { code });
+    return { messageId: "id" };
+  } } }, { ...message, to });
+  const failure = { ok: false, error: "email send failed" };
+  for (const code of ["E_RECIPIENT_SUPPRESSED", "E_RECIPIENT_NOT_ALLOWED", "E_RECIPIENT_PLAN_RESTRICTED", "E_VALIDATION_ERROR"]) {
+    assert.deepEqual(await send([null, code]), { ...failure, partial: true }, code);
+    assert.deepEqual(await send([code, code]), failure, "nobody got it");
+  }
+  assert.deepEqual(await send([null, "E_DAILY_LIMIT_EXCEEDED"]), failure);
+  assert.deepEqual(await send([null, "E_RECIPIENT_SUPPRESSED", "E_INTERNAL_SERVER_ERROR"], [...message.to, "carol@example.test"]), failure);
+});
 
 test("SES sends a SigV4-signed v2 request with attachments and temporary credentials", async (t) => {
   const requests = captureFetch(t);
@@ -167,6 +183,71 @@ test("reports record only successful sends, skip repeats and allow forced sends"
   assert.equal(messages.length, 3);
   assert.equal(messages[2].attachments[0].filename, "clocked-2026-09.csv");
   assert.match(Buffer.from(messages[2].attachments[0].content).toString("utf8"), /September/);
+});
+
+function teamFixture(t, ids) {
+  const { DB, sqlite } = testDatabase();
+  t.after(() => sqlite.close());
+  sqlite.exec(`INSERT INTO organization(id,name,slug,metadata,createdAt) VALUES('team','Team','team','{"plan":"team"}',1)`);
+  for (const id of ids) {
+    sqlite.prepare("INSERT INTO user(id,name,email,emailVerified,createdAt,updatedAt) VALUES(?,?,?,1,1,1)")
+      .run(id, id, id + "@example.test");
+    sqlite.prepare("INSERT INTO member(id,organizationId,userId,role,createdAt) VALUES(?,'team',?,?,1)")
+      .run(id, id, id === ids[0] ? "owner" : "member");
+    sqlite.prepare("INSERT INTO sessions(id,user_id,start_utc,end_utc) VALUES(?,?,'2026-09-02T09:00:00Z','2026-09-02T10:00:00Z')")
+      .run(id, id);
+  }
+  const messages = [];
+  const env = { ...sender, DB, EMAIL_PROVIDER: "cloudflare", EMAIL: { async send(message) { messages.push(message); } } };
+  const queries = recordQueries(t, DB);
+  const report = (userIds, force = false) => buildTeamReport(env, "2026-09", {
+    userIds, force, organizationId: "team", timezone: "UTC", to: ["payroll@example.test"],
+  });
+  return { env, sqlite, queries, messages, report };
+}
+
+test("scheduled team reports read the policy, work history and delivery records once per bundle", async t => {
+  const ids = ["alice", "bob", "charlie"];
+  const { env, queries, messages, report, sqlite } = teamFixture(t, ids);
+  await sendScheduledReports(env, new Date("2026-10-01T06:00:00Z"));
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].attachments.length, 3);
+  for (const table of ["sent_reports", "org_time_policy", "work_change"]) {
+    assert.equal(queries.filter(sql => sql.startsWith("SELECT") && sql.includes(table)).length, 1, table);
+  }
+  queries.length = 0;
+  assert.equal((await report(ids.slice(0, 1), true)).ok, true);
+  const one = queries.length;
+  queries.length = 0;
+  assert.equal((await report(ids, true)).ok, true);
+  assert.equal(queries.length, one + 2);
+  assert.equal(queries.some(sql => sql.includes("sent_reports")), false);
+  sqlite.exec("UPDATE sessions SET edited_by=user_id WHERE user_id='bob'");
+  queries.length = 0;
+  assert.equal((await report(ids, true)).ok, true);
+  assert.equal(queries.length, one + 3);
+});
+
+test("a member who leaves between selection and loading work history stops the report", async t => {
+  const { env, sqlite, report } = teamFixture(t, ["alice", "bob"]);
+  const { prepare } = env.DB;
+  t.mock.method(env.DB, "prepare", sql => {
+    if (sql.includes("work_change")) sqlite.exec("DELETE FROM member WHERE userId='bob'");
+    return prepare(sql);
+  });
+  assert.deepEqual(await report(["alice", "bob"]), { ok: false, error: "user is not in your organization" });
+  assert.deepEqual(await report(["alice", "bob"]), { ok: false, error: "selection includes someone outside your team" });
+});
+
+test("team attachment numbers follow the selection across batches and omit already sent members", async t => {
+  const ids = ["a", "b", "c", "d", "e", "f", "g"];
+  const { sqlite, report } = teamFixture(t, ids);
+  sqlite.exec("INSERT INTO sent_reports(period,userId,scope,sent_utc) VALUES('2026-09','c','team','now')");
+  const result = await report(["b", "c", "f", "e", "a", "g", "d"]);
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.userIds, ["b", "f", "e", "a", "g", "d"]);
+  assert.deepEqual(result.message.attachments.map(file => file.filename),
+    result.userIds.map((id, i) => `clocked-2026-09-${i + 1}-${id}.csv`));
 });
 
 test("large Cloudflare CSV attachments preserve their UTF-8 bytes", async () => {
