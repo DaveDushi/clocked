@@ -7,6 +7,7 @@ import { rateLimitAllowDurable } from "./rate-limit.js";
 import { buildTimesheet, vacationDates, weekStart } from "./report.js";
 import { parsePeriodParam } from "./security.js";
 import { readSent } from "./sent-log.js";
+import { mergeTimeIntervals } from "./session-intervals.js";
 import { workScope } from "./team-scope.js";
 import { localYMD, previousMonthPeriod } from "./time.js";
 import type { Env } from "./types";
@@ -93,6 +94,23 @@ export async function handleOwnManualSession(req: Request, url: URL, env: Env, u
   const { schedule } = target.selected ? await getTeamDelivery(env, target.selected)
     : await getEffectiveDelivery(env, { userId: user.id, email: user.email });
   return handleManualSession(req, url, env, user.id, user.id, schedule.timezone, workScope(work.changes, target.selected || null), announce);
+}
+
+/**
+ * GET /desktop/today?since=<instant>: the account's worked time on every device
+ * from the start of the computer's day, so its total matches the timesheet.
+ */
+export async function handleDesktopToday(url: URL, env: Env, userId: string, now = Date.now()): Promise<Response> {
+  const since = Date.parse(url.searchParams.get("since") ?? "");
+  // A local day is at most 25 hours long.
+  if (!(since <= now && now - since <= 26 * 3_600_000)) return json({ error: "invalid since" }, 400);
+  const rows = await env.DB.prepare(
+    "SELECT start_utc, end_utc FROM sessions WHERE user_id = ? AND end_utc IS NOT NULL AND end_utc > ?",
+  ).bind(userId, new Date(since).toISOString()).all<{ start_utc: string; end_utc: string }>();
+  const spans = mergeTimeIntervals((rows.results ?? []).map((row) => ({
+    start: Math.max(Date.parse(row.start_utc), since), end: Date.parse(row.end_utc),
+  })));
+  return json({ spans: spans.map(({ start, end }) => [start, end]) });
 }
 
 /**

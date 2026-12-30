@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { handleHours, handleMobileHours, handleOwnManualSession } from "../.tmp-test/hours.js";
+import { handleDesktopToday, handleHours, handleMobileHours, handleOwnManualSession } from "../.tmp-test/hours.js";
 import { setSetting } from "../.tmp-test/settings.js";
 import { testDatabase } from "./helpers/database.mjs";
 
@@ -59,6 +59,24 @@ test("the phone and the dashboard return the same month", async (t) => {
   delete phone.today; delete web.today;
   assert.deepEqual(phone, web);
   assert.equal(phone.weekMinutes, undefined);
+});
+
+test("a computer's day counts every device once, from its own midnight", async (t) => {
+  const { env, sqlite } = fixture(t);
+  const add = sqlite.prepare("INSERT INTO sessions(id,user_id,start_utc,end_utc,start_reason,end_reason) VALUES(?,'alice',?,?,'unlock','lock')");
+  add.run("late", "2026-09-01T23:00:00.000Z", "2026-09-02T01:00:00.000Z");
+  add.run("laptop", "2026-09-02T09:00:00.000Z", "2026-09-02T12:00:00.000Z");
+  add.run("phone", "2026-09-02T11:00:00.000Z", "2026-09-02T13:00:00.000Z");
+  sqlite.exec("INSERT INTO sessions(id,user_id,start_utc,end_utc,start_reason,end_reason) VALUES('theirs','bob','2026-09-02T14:00:00.000Z','2026-09-02T15:00:00.000Z','unlock','lock')");
+  const today = async (since) => {
+    const url = new URL("https://clocked.test/desktop/today?since=" + since);
+    const response = await handleDesktopToday(url, env, "alice", NOW.getTime());
+    return response.status === 200 ? (await response.json()).spans.map((span) => span.map((ms) => new Date(ms).toISOString().slice(11, 16))) : response.status;
+  };
+  assert.deepEqual(await today("2026-09-02T00:00:00Z"), [["00:00", "01:00"], ["09:00", "13:00"]]);
+  assert.equal(await today("2026-08-30T00:00:00Z"), 400);
+  assert.equal(await today("2026-09-03T00:00:00Z"), 400);
+  assert.equal(await today(""), 400);
 });
 
 test("only the token's account is returned and bad periods are refused", async (t) => {

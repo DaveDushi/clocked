@@ -38,7 +38,7 @@ import { handleIngest } from "./ingest";
 import { announcer, closeLive, pushActivities, type Background } from "./live";
 import { handleLive } from "./live-connect";
 import { buildTimesheet } from "./report";
-import { handleHours, handleMobileHours, handleOwnManualSession, ownReport, resolvePeriod } from "./hours";
+import { handleDesktopToday, handleHours, handleMobileHours, handleOwnManualSession, ownReport, resolvePeriod } from "./hours";
 import { handleManagerTimePolicy } from "./time-policy.js";
 import { breakStats } from "./break-stats";
 import { handleDocument } from "./tzav8-documents";
@@ -629,11 +629,12 @@ async function handleFetch(req: Request, env: Env, ctx?: Background): Promise<Re
       headers: { "cache-control": "no-store" },
     });
   }
-  if (req.method === "GET" && ["/desktop/working-hours", "/desktop/inactivity"].includes(url.pathname)) {
+  if (req.method === "GET" && ["/desktop/working-hours", "/desktop/inactivity", "/desktop/today"].includes(url.pathname)) {
     const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
     const userId = await userIdForToken(env, bearer);
     if (!userId) return json({ error: "unauthorized" }, 401);
     if (!(await isApproved(env, userId))) return json({ error: "account pending approval" }, 403);
+    if (url.pathname === "/desktop/today") return handleDesktopToday(url, env, userId);
     return new Response(JSON.stringify(url.pathname === "/desktop/inactivity"
       ? { policy: await effectiveInactivity(env, userId) } : await effectiveWorkingHours(env, userId)), {
       headers: { "content-type": "application/json", "cache-control": "no-store" },

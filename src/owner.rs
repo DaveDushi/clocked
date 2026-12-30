@@ -94,6 +94,7 @@ fn parked_key(email: &str) -> String {
 
 fn switch(tx: &Connection, old: &str, new: &str, now: DateTime<Utc>) -> rusqlite::Result<()> {
     db::switch_account(tx, old, new, now)?;
+    db::clear_today_everywhere(tx)?;
     let parked = Parked {
         endpoint: db::meta_get(tx, ENDPOINT_KEY)?,
         projects: projects::park(tx)?,

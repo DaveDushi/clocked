@@ -438,7 +438,7 @@ pub fn view(conn: &Connection) -> rusqlite::Result<View> {
     })
 }
 
-/// Whole minutes worked today on this computer.
+/// Whole minutes worked today, on every device.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub struct Today {

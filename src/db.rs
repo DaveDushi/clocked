@@ -337,14 +337,62 @@ pub fn recover_crashed(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Resul
     Ok(true)
 }
 
-/// The parts of sessions that fall in the local calendar day containing `now`
-/// (open session counted up to `now`).
+const OTHER_DEVICES_KEY: &str = "today_everywhere";
+
+/// Remember the account's worked time on every device, as the Worker last
+/// reported it in milliseconds.
+pub fn set_today_everywhere(conn: &Connection, spans: &[(i64, i64)]) -> rusqlite::Result<()> {
+    let raw = serde_json::to_string(spans).expect("plain data");
+    meta_set(conn, OTHER_DEVICES_KEY, &raw)
+}
+
+/// Forget it, when the account it describes is no longer the one signed in.
+pub fn clear_today_everywhere(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM meta WHERE key = ?1", [OTHER_DEVICES_KEY])?;
+    Ok(())
+}
+
+/// The time worked in the local calendar day containing `now` on any of the
+/// account's devices, each moment once. This computer's sessions count as they
+/// happen (the open one up to `now`), other devices' as of the last sync.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn today_spans(
     conn: &Connection,
     now: DateTime<Utc>,
 ) -> rusqlite::Result<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
     let day_start = local_day_start(now);
+    let mut spans = local_today_spans(conn, now, day_start)?;
+    let elsewhere: Vec<(i64, i64)> = meta_get(conn, OTHER_DEVICES_KEY)?
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    for (start, end) in elsewhere {
+        let (Some(start), Some(end)) = (
+            DateTime::from_timestamp_millis(start),
+            DateTime::from_timestamp_millis(end),
+        ) else {
+            continue;
+        };
+        let (start, end) = (start.max(day_start), end.min(now));
+        if end > start {
+            spans.push((start, end));
+        }
+    }
+    spans.sort();
+    let mut merged: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    Ok(merged)
+}
+
+fn local_today_spans(
+    conn: &Connection,
+    now: DateTime<Utc>,
+    day_start: DateTime<Utc>,
+) -> rusqlite::Result<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
 
     let mut stmt = conn.prepare(
         "SELECT start_utc, end_utc FROM sessions
@@ -368,7 +416,7 @@ pub fn today_spans(
     Ok(spans)
 }
 
-/// Total seconds present so far today.
+/// Total seconds worked so far today, on every device.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn today_total_secs(conn: &Connection, now: DateTime<Utc>) -> rusqlite::Result<i64> {
     let spans = today_spans(conn, now)?;
@@ -455,6 +503,30 @@ mod tests {
 
     fn t(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    }
+
+    #[test]
+    fn today_counts_other_devices_once_and_only_today() {
+        let c = mem();
+        let midnight = local_day_start(t("2026-06-29T12:00:00Z"));
+        let at = |minutes: i64| midnight + chrono::Duration::minutes(minutes);
+        let ms = |minutes: i64| at(minutes).timestamp_millis();
+        insert_closed(&c, "manual", at(540), at(600)).unwrap();
+        clock_in(&c, "unlock", at(700)).unwrap();
+        assert_eq!(today_total_secs(&c, at(720)).unwrap(), 80 * 60);
+
+        // Yesterday evening into today, an overlap with this computer, and a
+        // session the other device has reported past this computer's clock.
+        set_today_everywhere(&c, &[(ms(-60), ms(30)), (ms(570), ms(630)), (ms(710), ms(900))])
+            .unwrap();
+        assert_eq!(
+            today_spans(&c, at(720)).unwrap(),
+            [(at(0), at(30)), (at(540), at(630)), (at(700), at(720))]
+        );
+        assert_eq!(today_total_secs(&c, at(720)).unwrap(), 140 * 60);
+
+        clear_today_everywhere(&c).unwrap();
+        assert_eq!(today_total_secs(&c, at(720)).unwrap(), 80 * 60);
     }
 
     #[test]

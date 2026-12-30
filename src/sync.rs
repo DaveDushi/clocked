@@ -345,6 +345,10 @@ fn run(
 
     // Upload presence before spending time on policy downloads.
     let sessions = push_sessions(&client, &conn, cfg, endpoint);
+    // After the upload, so the reply already covers this computer's latest time.
+    if let Err(e) = pull_today(&client, &conn, cfg, endpoint, chrono::Utc::now()) {
+        crate::logln!("could not read today's time on other devices: {e}");
+    }
     // Refresh settings independently of the frequent time uploads, including when uploads fail.
     let account = crate::working_hours::account_key(cfg);
     let refresh_at = Instant::now();
@@ -418,6 +422,37 @@ fn push_sessions(
     }
     crate::db::mark_uploaded(conn, &pending, &ids)?;
     Ok(ids.len())
+}
+
+/// Fetch the account's worked time today on every device, so this computer's
+/// total includes the others'.
+fn pull_today(
+    client: &reqwest::blocking::Client,
+    conn: &rusqlite::Connection,
+    cfg: &Config,
+    endpoint: &str,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let since = crate::db::local_day_start(now).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let request = client
+        .get(format!("{endpoint}/desktop/today"))
+        .query(&[("since", since)]);
+    let response = crate::live::send(cfg, request)?;
+    match response.status().as_u16() {
+        404 => return Ok(()), // Older self-hosted Workers do not have this endpoint.
+        401 | 403 => {
+            crate::db::clear_today_everywhere(conn)?;
+            return Err("access denied".into());
+        }
+        _ => {}
+    }
+    #[derive(serde::Deserialize)]
+    struct Today {
+        spans: Vec<(i64, i64)>,
+    }
+    let body: Today = response.error_for_status()?.json()?;
+    crate::db::set_today_everywhere(conn, &body.spans)?;
+    Ok(())
 }
 
 #[cfg(test)]
