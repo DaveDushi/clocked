@@ -573,7 +573,8 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
     if !configured {
         let _ = AppendMenuW(menu, MF_STRING, IDM_SIGN_IN, w!("Sign in"));
     }
-    let pause_label = if (*ptr).core.is_manual() {
+    let manual = (*ptr).core.is_manual();
+    let pause_label = if manual {
         if clocked_in {
             w!("Clock out")
         } else {
@@ -625,6 +626,9 @@ unsafe fn show_menu(hwnd: HWND, ptr: *mut AppState) {
             (*ptr).set_rail_hidden(!hidden);
         }
         IDM_PAUSE => {
+            if manual && (*ptr).core.is_clocked_in() != clocked_in {
+                return;
+            }
             let effects = (*ptr).core.toggle_pause();
             apply_effects(ptr, effects);
         }

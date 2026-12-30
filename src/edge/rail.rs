@@ -792,6 +792,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn manual_status_follows_the_clock() {
+        let mut rail = open(&["A"], true);
+        rail.manual = true;
+        rail.tracking = true;
+        assert!(status(&open_content(&rail)).starts_with("Clocked in"));
+        rail.tracking = false;
+        assert!(status(&open_content(&rail)).starts_with("Clocked out"));
+    }
+
     fn row_names(rail: &Rail) -> Vec<String> {
         open_content(rail)
             .rows
