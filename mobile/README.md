@@ -60,6 +60,7 @@ Check these by hand on a phone, because Simulator cannot prove them:
 
 ## Session rules
 
+- The Clock tab and the small and rectangular widgets show the day's total on all your devices whenever it is more than the running session. Time from computers is as of the last refresh, so it can trail a computer that is working now. The Live Activity shows only the phone's session.
 - The phone and laptop run independently. Closed intervals enter the existing timesheet calculation, which counts their union. Corrections preserve the server-timed phone record.
 - Add **Pause or Resume** as a separate Lock Screen control alongside **Clocked**. When off the clock it offers Clock In.
 - Tap Pause in the app, Live Activity, small Home Screen widget or rectangular Lock Screen widget. The circular widget only clocks in and out. The timer freezes until Resume. Pause and Resume show at once and the server's times replace the phone's when they arrive. If the server refuses or cannot be reached, the change is undone and Clocked shows the error. Clock Out during a break ends work at the pause. Each stretch of work appears separately in history and reports. Breaks do not extend the eight-hour limit.

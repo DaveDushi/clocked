@@ -611,7 +611,11 @@ actor ClockService {
     }
 
     private func request(token: String, change: Change?, timeout: TimeInterval = 10) async throws -> SessionList {
-        var request = URLRequest(url: Self.serverURL.appending(path: "mobile/sessions"), timeoutInterval: timeout)
+        // Naming this phone's midnight asks for the day's time on every device as well.
+        var url = Self.serverURL.appending(path: "mobile/sessions")
+        let midnight = Int64(Calendar.current.startOfDay(for: .now).timeIntervalSince1970 * 1000)
+        url.append(queryItems: [URLQueryItem(name: "since", value: String(midnight))])
+        var request = URLRequest(url: url, timeoutInterval: timeout)
         request.setValue("Bearer " + token, forHTTPHeaderField: "Authorization")
         if let change {
             request.httpMethod = "POST"

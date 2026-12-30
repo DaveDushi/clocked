@@ -26,6 +26,7 @@ private struct ClockScreen: View {
     @Environment(\.scenePhase) private var phase
     @State private var connected = SessionStore.isConnected
     @State private var sessions = SessionStore.sessions(at: .now)
+    @State private var list = SessionStore.list
     @State private var projects = SessionStore.projects
     @State private var showingProjects = false
     @State private var message = SessionStore.lastError
@@ -190,6 +191,14 @@ private struct ClockScreen: View {
         let current = active
         return VStack(spacing: 28) {
             SessionDial(session: current)
+            // Each minute, so time on this phone and the change of day both show.
+            if list?.todayLabel(at: .now, beside: current) != nil {
+                TimelineView(.everyMinute) { context in
+                    Text(list?.todayLabel(at: context.date, beside: current).map { $0 + " on all your devices" } ?? "")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            }
             if let projects, let scope = projects.current, projects.enabled || !scope.available.isEmpty {
                 ProjectCard(scope: scope, session: current, showAll: { showingProjects = true }) { id in
                     selectProject(id, scope: scope.scope)
@@ -327,6 +336,7 @@ private struct ClockScreen: View {
         projects = SessionStore.projects
         connected = SessionStore.isConnected
         sessions = SessionStore.sessions(at: .now)
+        list = SessionStore.list
         message = SessionStore.lastError
     }
 

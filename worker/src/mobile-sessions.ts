@@ -1,3 +1,4 @@
+import { workedSince } from "./hours.js";
 import { silent, type Announce } from "./live.js";
 import { isManagerRole } from "./memberships.js";
 import { isValidTimeZone } from "./schedule.js";
@@ -76,12 +77,15 @@ export async function capMobileSessions(env: Env, now = Date.now(), userId?: str
     : env.DB.prepare(sql + " AND user_id = ?").bind(limit, userId)).run();
 }
 
-async function respond(env: Env, userId: string, now: number): Promise<Response> {
+/** `since` is the phone's local midnight, sent so the reply can carry the whole day on every device. */
+async function respond(env: Env, userId: string, now: number, since: string | null): Promise<Response> {
+  // A phone whose clock runs ahead still gets its sessions, without the day.
+  const today = since ? await workedSince(env, userId, Number(since), now) : null;
   const rows = await env.DB.prepare(`${MOBILE_ROWS}
       AND (m.end_ms IS NULL OR (s.id IS NOT NULL AND (m.end_ms >= ? OR (m.capped = 1 AND s.id = m.id))))
     ORDER BY m.start_ms DESC`)
     .bind(userId, now - RECENT_MS).all<MobileRow>();
-  return Response.json({ sessions: rows.results.map(toSession) }, { headers: { "cache-control": "no-store" } });
+  return Response.json({ sessions: rows.results.map(toSession), ...(today && { today }) }, { headers: { "cache-control": "no-store" } });
 }
 
 function findSession(env: Env, userId: string, id: string): Promise<MobileRow | null> {
@@ -193,5 +197,5 @@ export async function handleMobileSessions(
     if (result instanceof Response) return result;
     if (result) announce([userId], ["sessions"], { urgent: true });
   }
-  return respond(env, userId, now);
+  return respond(env, userId, now, new URL(req.url).searchParams.get("since"));
 }
